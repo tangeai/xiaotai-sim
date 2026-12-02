@@ -258,7 +258,7 @@ received/<device_id>/ai_<timestamp>.wav   # 仅 alaw/PCM
 
 ## TiRTC SDK 核心 API
 
-SDK API 定义和媒体帧字段以目标平台 SDK 的 [`tiRTC.h`](../sdk/linux-x86_64/2.5.0/include/tirtc/tiRTC.h) 为准。本实现的关键约束是：
+SDK API 定义和媒体帧字段以目标平台 SDK 的 [`tiRTC.h`](../sdk/linux-x86_64/2.6.3/include/tirtc/tiRTC.h) 为准。本实现的关键约束是：
 
 1. `tirtc_runtime` 是 SDK 生命周期和 `TIRTCCALLBACKS` 的唯一所有者。
 2. 仅 `TIRTC_OPT_MAX_SEND_BUFFER` 在 `TiRtcInit` 前设置；初始化成功后设置设备密钥、Client ID 和其他普通选项，再调用一次 `TiRtcStart(device_id, &callbacks)`。

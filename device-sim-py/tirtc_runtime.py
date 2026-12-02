@@ -62,6 +62,7 @@ class TiRtcRuntime:
         self._accepts_inbound: Dict[ServiceKind, bool] = {}
         self._service_guards: Dict[ServiceKind, SdkCallbackGuard] = {}
         self._connections: Dict[int, _ConnectionOwner] = {}
+        self._early_stream_subscriptions: dict[int, set[int]] = {}
         self._callback_guard = SdkCallbackGuard()
         self._sdk_log_work = CallbackWorkQueue(
             "tirtc-sdk-log",
@@ -208,6 +209,7 @@ class TiRtcRuntime:
             submitted = self._start_submitted
             initialized = self._initialized
             self._active_service = None
+            self._early_stream_subscriptions.clear()
             self._next_generation += 1
             self._active_generation = self._next_generation
 
@@ -297,6 +299,7 @@ class TiRtcRuntime:
             ):
                 return False
             self._active_service = None
+            self._early_stream_subscriptions.clear()
             self._next_generation += 1
             self._active_generation = self._next_generation
         self._info(
@@ -341,6 +344,7 @@ class TiRtcRuntime:
             owner = self._connections.get(handle)
             if remove:
                 self._connections.pop(handle, None)
+                self._early_stream_subscriptions.pop(handle, None)
                 self._rejected_connections.discard(handle)
                 self._connections_changed.notify_all()
             if owner is None:
@@ -384,6 +388,12 @@ class TiRtcRuntime:
                 self._connections[handle] = _ConnectionOwner(
                     service, generation)
                 handler = self._handlers[service]
+                # Register the pending viewer before subscription callbacks can see its owner.
+                if service == ServiceKind.STREAM:
+                    self._call_void(handler.on_conn_accepted, hconn)
+                    for stream_id in self._early_stream_subscriptions.pop(handle, ()):
+                        self._subscription(hconn, stream_id, video=stream_id == sdk.VIDEO_STREAM_ID,
+                                           enable=True)
             else:
                 handler = None
         if handler is None:
@@ -396,10 +406,13 @@ class TiRtcRuntime:
         self._debug(
             f"入站连接已绑定 service={service.value} "
             f"generation={generation} hconn={handle:#x}")
-        self._call_void(handler.on_conn_accepted, hconn)
+        if service != ServiceKind.STREAM:
+            self._call_void(handler.on_conn_accepted, hconn)
 
     def _on_conn_error(self, hconn, error) -> None:
-        handler, owner = self._current_handler(hconn)
+        with self._lock:
+            self._early_stream_subscriptions.pop(self._handle_value(hconn), None)
+            handler, owner = self._current_handler(hconn)
         if handler is not None:
             self._call_void(handler.on_conn_error, hconn, error)
             return
@@ -444,39 +457,60 @@ class TiRtcRuntime:
             "on_request_key_frame", hconn, stream_id)
 
     def _on_subscribe_video(self, hconn, stream_id) -> int:
-        return self._dispatch_result(
-            "on_subscribe_video", hconn, stream_id)
+        return self._subscription(hconn, stream_id, video=True, enable=True)
 
     def _on_unsubscribe_video(self, hconn, stream_id) -> None:
-        self._dispatch_void(
-            "on_unsubscribe_video", hconn, stream_id)
+        self._subscription(hconn, stream_id, video=True, enable=False)
 
     def _on_subscribe_audio(self, hconn, stream_id) -> int:
-        return self._dispatch_result(
-            "on_subscribe_audio", hconn, stream_id)
+        return self._subscription(hconn, stream_id, video=False, enable=True)
 
     def _on_unsubscribe_audio(self, hconn, stream_id) -> None:
-        self._dispatch_void(
-            "on_unsubscribe_audio", hconn, stream_id)
+        self._subscription(hconn, stream_id, video=False, enable=False)
+
+    def _subscription(self, hconn, stream_id: int, *, video: bool, enable: bool) -> int:
+        handle = self._handle_value(hconn)
+        with self._lock:
+            handler, owner = self._current_handler(hconn)
+            if handler is None:
+                # Windows SDK can ask for H5 media before reporting the inbound
+                # connection. Acknowledge the requested track now, but start
+                # media only through the normal connection acceptance path.
+                if (not handle or owner is not None or not self._started
+                        or self._active_service != ServiceKind.STREAM
+                        or not self._accepts_inbound.get(ServiceKind.STREAM)
+                        or handle in self._rejected_connections
+                        or stream_id != (sdk.VIDEO_STREAM_ID if video else sdk.AUDIO_STREAM_ID)):
+                    return -1
+                pending = self._early_stream_subscriptions
+                if enable:
+                    if handle not in pending and len(pending) + len(self._connections) >= sdk.TIRTC_REFERENCE_MAX_CONNECTIONS:
+                        return -1
+                    pending.setdefault(handle, set()).add(stream_id)
+                    self._debug(f"H5 订阅先于连接确认 hconn={handle:#x} stream={stream_id}")
+                elif handle in pending:
+                    pending[handle].discard(stream_id)
+                    if not pending[handle]:
+                        del pending[handle]
+                return 0
+        action = "subscribe" if enable else "unsubscribe"
+        track = "video" if video else "audio"
+        name = f"on_{action}_{track}"
+        callback = getattr(handler, name)
+        if not callback:
+            return -1
+        try:
+            result = callback(hconn, stream_id)
+            return int(result) if enable else 0
+        except BaseException as exc:
+            self._error(f"{name} 回调异常: {exc}")
+            return -1
 
     def _dispatch_void(self, name: str, hconn, *args) -> None:
         handler, _owner = self._current_handler(hconn)
         if handler is None:
             return
         self._call_void(getattr(handler, name), hconn, *args)
-
-    def _dispatch_result(self, name: str, hconn, *args) -> int:
-        handler, _owner = self._current_handler(hconn)
-        if handler is None:
-            return -1
-        callback = getattr(handler, name)
-        if not callback:
-            return -1
-        try:
-            return int(callback(hconn, *args))
-        except BaseException as exc:
-            self._error(f"{name} 回调异常: {exc}")
-            return -1
 
     def _call_void(self, callback, *args) -> None:
         if not callback:

@@ -47,6 +47,127 @@ def _handler(counts, *, accepts=False):
 
 
 class TiRtcRuntimeTests(unittest.TestCase):
+    def test_four_h5_viewers_share_frames_and_reuse_a_released_slot(self):
+        from pathlib import Path
+        import rtc_stream
+        from media_source import FileMediaSource
+
+        assets = Path(__file__).resolve().parents[1] / "assets"
+        def media_source():
+            return FileMediaSource(str(assets / "video_192x192.h264"), str(assets / "audio.g711a"))
+
+        runtime = TiRtcRuntime()
+        runtime.register_service(ServiceKind.STREAM, rtc_stream.runtime_callbacks(), accepts_inbound=True)
+        runtime._started = True
+        runtime.activate(ServiceKind.STREAM)
+        callbacks = runtime._build_callbacks()
+        delivered = threading.Condition()
+        recipients = {}
+        def send(conn, frame, data):
+            with delivered:
+                recipients.setdefault(frame._obj.ts, set()).add(conn.value)
+                delivered.notify_all()
+            return 0
+
+        def wait_for_shared_frame(viewers):
+            with delivered:
+                return delivered.wait_for(lambda: viewers in recipients.values(), timeout=5)
+
+        stop = threading.Event()
+        with mock.patch.object(rtc_stream, "_connections", {}), \
+                mock.patch.object(rtc_stream, "_active_thread", None), \
+                mock.patch.object(rtc_stream, "_stop_event", stop), \
+                mock.patch.object(rtc_stream, "_service_active", True), \
+                mock.patch.object(rtc_stream, "_media_factory", side_effect=media_source) as factory, \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSubscribeVideo", return_value=0), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSubscribeAudio", return_value=0), \
+                mock.patch.object(rtc_stream._callback_guard, "defer", return_value=True) as deferred, \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSendVideoStream", side_effect=send):
+            def accept(handle):
+                callbacks.on_conn_accepted(handle)
+                activate, connection = deferred.call_args.args
+                activate(connection)
+
+            try:
+                viewers = {1, 2, 3, 4}
+                for handle in sorted(viewers):
+                    self.assertEqual(callbacks.on_subscribe_video(handle, 11), 0)
+                for handle in sorted(viewers):
+                    accept(handle)
+                self.assertTrue(wait_for_shared_frame(viewers))
+                self.assertEqual(callbacks.on_subscribe_video(5, 11), -1)
+                callbacks.on_disconnected(2)
+                self.assertEqual(callbacks.on_subscribe_video(5, 11), 0)
+                accept(5)
+                self.assertTrue(wait_for_shared_frame({1, 3, 4, 5}))
+                factory.assert_called_once()
+            finally:
+                worker = rtc_stream._active_thread
+                stop.set()
+                if worker is not None:
+                    worker.join(2)
+
+    def test_h5_subscription_before_accept_delivers_first_keyframe(self):
+        import rtc_stream
+        from pathlib import Path
+        from camera_video_source import open_video_source
+        runtime = TiRtcRuntime()
+        runtime.register_service(ServiceKind.STREAM, rtc_stream.runtime_callbacks(), accepts_inbound=True)
+        runtime._started = True
+        generation = runtime.activate(ServiceKind.STREAM)
+        callbacks = runtime._build_callbacks()
+        handle = 0x288b969c100
+        source = mock.Mock(live_audio=True, live_video=True)
+        source.has_video.return_value = True
+        fixture = Path(__file__).resolve().parents[1] / "assets/video_192x192.h264"
+        source.next_video.side_effect = open_video_source(str(fixture), "h264").next_frame
+        source.get_video_format.return_value.media = 9
+        stop = threading.Event()
+        finished = threading.Event()
+        source.close.side_effect = finished.set
+        def send(conn, frame, data):
+            stop.set()
+            return 0
+        with mock.patch.object(rtc_stream, "_connections", {}), \
+                mock.patch.object(rtc_stream, "_stop_event", stop), \
+                mock.patch.object(rtc_stream, "_service_active", True), \
+                mock.patch.object(rtc_stream, "_media_factory", return_value=source), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSubscribeVideo", return_value=0), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSubscribeAudio", return_value=0), \
+                mock.patch.object(rtc_stream._callback_guard, "defer", return_value=True) as deferred, \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSendVideoStream", side_effect=send) as sent:
+            self.assertEqual(callbacks.on_subscribe_video(handle, 11), 0)
+            callbacks.on_subscribe_audio(handle, 10)
+            callbacks.on_unsubscribe_audio(handle, 10)
+            self.assertFalse(rtc_stream._connections)
+            callbacks.on_conn_accepted(handle)
+            viewer = rtc_stream._connections[handle]
+            self.assertTrue(viewer.send_video_subscribed)
+            self.assertFalse(viewer.send_audio_subscribed)
+            activate, connection = deferred.call_args.args
+            activate(connection)
+            try:
+                self.assertTrue(finished.wait(2), "首个 H5 视频关键帧未发出")
+            finally:
+                stop.set()
+                worker = rtc_stream._active_thread
+                if worker is not None:
+                    worker.join(2)
+            sent.assert_called_once()
+            conn, frame, _data = sent.call_args.args
+            self.assertEqual(conn.value, handle)
+            self.assertEqual(frame._obj.stream_id, 11)
+            self.assertEqual(frame._obj.flags, rtc_stream.TIRTC_FRAME_FLAG_KEY_FRAME)
+            source.next_audio_packet.assert_not_called()
+
+            other = handle + 1
+            self.assertEqual(callbacks.on_subscribe_video(other, 99), -1)
+            self.assertEqual(callbacks.on_subscribe_video(other, 11), 0)
+            runtime.deactivate(ServiceKind.STREAM, generation)
+            runtime.activate(ServiceKind.STREAM)
+            callbacks.on_conn_accepted(other)
+            self.assertFalse(rtc_stream._connections[other].send_video_subscribed)
+
     def test_stop_waits_for_connection_release_before_stopping_sdk(self):
         runtime = TiRtcRuntime()
         runtime._callback_guard.start()
@@ -213,10 +334,9 @@ class TiRtcRuntimeTests(unittest.TestCase):
             disconnect.assert_not_called()
 
     def test_callbacks_match_tirtc_2_5_abi(self):
-        self.assertEqual(tirtc_runtime.sdk._SDK_VERSION, "2.5.0")
         self.assertEqual(
             tirtc_runtime.sdk.TiRtcGetVersion(),
-            b"v2.5.0",
+            f"v{tirtc_runtime.sdk._SDK_VERSION}".encode(),
         )
         self.assertEqual(TIRTCCALLBACKS._fields_[-1][0], "on_sleep_wakeup_info")
         self.assertEqual(

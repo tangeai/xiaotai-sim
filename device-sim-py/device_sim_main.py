@@ -14,12 +14,25 @@ import argparse
 import importlib
 import json
 import os
-import shlex
+import base64
 import signal
 import sys
 import threading
 
-DEFAULT_SDK_VERSION = "2.5.0"
+from sdk_version import DEFAULT_SDK_VERSION
+from desktop_events import WORKER_ENV, emit
+
+# Start the window before native SDK and media imports. Worker startup errors
+# (including a missing binary) are then visible inside the window.
+if (__name__ == "__main__" and os.environ.get(WORKER_ENV) != "1"
+        and not {"-h", "--help", "--list-audio-devices"}.intersection(sys.argv[1:])):
+    from desktop_ui import DesktopUnavailable, launch
+    try:
+        sys.exit(launch(sys.argv[1:]))
+    except DesktopUnavailable as exc:
+        if not sys.platform.startswith("linux"):
+            sys.exit(str(exc))
+        print(f"[device] {exc} 使用终端和模拟音视频文件继续运行。", file=sys.stderr, flush=True)
 DEFAULT_AUDIO_FILENAME = "audio.g711a"
 EXPERIENCE_PLATFORM_URL = "https://xiaotai.chat"
 MIN_PYTHON_VERSION = (3, 10)
@@ -86,8 +99,9 @@ def _early_sdk_version(argv):
             return a.split("=", 1)[1]
     return None
 
-if not os.environ.get("TIRTC_SDK_VERSION"):
-    os.environ["TIRTC_SDK_VERSION"] = _early_sdk_version(sys.argv) or DEFAULT_SDK_VERSION
+os.environ["TIRTC_SDK_VERSION"] = (
+    _early_sdk_version(sys.argv) or os.getenv("TIRTC_SDK_VERSION") or DEFAULT_SDK_VERSION
+)
 
 _OPTIONAL_HW_AUDIO_DEPS = [
     ("numpy", "numpy"),
@@ -166,20 +180,31 @@ def _print_bind_guide(homepage_url: str = "") -> None:
     print(f"\033[1;36m[device]\033[0m  操作指引      : 打开首页完成注册/登录后，进入设备绑定并输入上方验证码")
 
 
-def _print_tts_guide(server: str, code: str) -> None:
-    """打印验证码 TTS 下载及播放命令，不把临时凭证写入日志。"""
-    tts_url = f"{server.rstrip('/')}/v1/device/tts?code={code}&fmt=wav"
-    output_file = "/tmp/device-verify-code.wav"
-    curl_command = (
-        "curl -fsS "
-        f"-H {shlex.quote('Authorization: Bearer <TEMP_TOKEN>')} "
-        f"{shlex.quote(tts_url)} -o {output_file}"
-    )
-    print(f"\033[1;35m[device]\033[0m  播放验证码 TTS（请在有扬声器的电脑终端执行）：")
-    print(f"\033[1;35m[device]\033[0m    将 <TEMP_TOKEN> 替换为本次临时凭证；凭证不会写入日志")
-    print(f"\033[1;35m[device]\033[0m    下载 : {curl_command}")
-    print(f"\033[1;35m[device]\033[0m    macOS: afplay {output_file}")
-    print(f"\033[1;35m[device]\033[0m    Linux: ffplay -nodisp -autoexit {output_file}")
+def _fetch_binding_audio(server, code, token):
+    """Fetch this Report's 8 kHz mono PCM without exposing its temporary JWT."""
+    import requests
+    from audio_device import select_speaker
+    try:
+        with requests.get(f"{server.rstrip('/')}/v1/device/tts", params={"code": code},
+                          headers={"Authorization": f"Bearer {token}"}, stream=True,
+                          allow_redirects=False, timeout=(3, 6)) as response:
+            if response.status_code != 200:
+                raise ValueError(f"语音服务返回 HTTP {response.status_code}")
+            if response.headers.get("Content-Type", "").split(";")[0].strip() != "audio/pcm":
+                raise ValueError("语音服务未返回 PCM 音频")
+            pcm = bytearray()
+            for chunk in response.iter_content(16384):
+                pcm.extend(chunk)
+                if len(pcm) > 512000:
+                    raise ValueError("验证码音频过长")
+            if not pcm or len(pcm) % 2:
+                raise ValueError("验证码音频不完整")
+        emit(binding_audio=base64.b64encode(pcm).decode("ascii"), code=code,
+             speaker=select_speaker())
+    except requests.RequestException:
+        emit(binding_error="无法连接语音服务，可直接输入屏幕上的验证码。", code=code)
+    except (ValueError, RuntimeError, OSError) as exc:
+        emit(binding_error=str(exc), code=code)
 
 
 def _bind_via_scan(args, server: str, broker_host: str, broker_port: int, broker_tls: bool,
@@ -197,10 +222,11 @@ def _bind_via_scan(args, server: str, broker_host: str, broker_port: int, broker
     report_device_key = device_key or args.device_key
     report_data = report_device(server, args.mac, report_device_id, report_device_key)
     code          = report_data["code"]
+    emit(binding=str(code))
     temp_token    = report_data["temp_token"]
     temp_client_id = report_data.get("temp_client_id")
     if not temp_client_id:
-        _err("服务端未返回 temp_client_id，请升级 device-server")
+        print("服务端未返回 temp_client_id，请升级 device-server", file=sys.stderr)
         sys.exit(1)
     print(f"\033[1;32m[device]\033[0m 验证码      : \033[1;30;103m {code} \033[0m  \033[92m← 设备 TTS 播报此 6 位数字\033[0m")
     print(f"\033[0;32m[device]\033[0m temp_token   : <hidden>")
@@ -210,19 +236,24 @@ def _bind_via_scan(args, server: str, broker_host: str, broker_port: int, broker
     print(f"\033[1;96m[device]\033[0m   请访问首页完成注册/登录")
     print(f"\033[1;96m[device]\033[0m   然后输入验证码: \033[1;30;103m {code} \033[0m")
     print(f"\033[1;96m[device]\033[0m ╚══════════════════════════════════════╝")
-    _print_tts_guide(server, code)
+    if args.with_mic:
+        threading.Thread(target=_fetch_binding_audio, args=(server, code, temp_token),
+                         daemon=True, name="binding-audio").start()
     _print_bind_guide(homepage_url)
     print()
-    result = connect_temp_mqtt(
-        broker_host=broker_host,
-        broker_port=broker_port,
-        temp_client_id=temp_client_id,
-        temp_token=temp_token,
-        timeout_sec=args.timeout,
-        use_tls=broker_tls,
-        existing_credentials=(report_device_id, report_device_key),
-        persist_credentials=lambda did, key: _save_creds(did, key, args.creds_file),
-    )
+    try:
+        result = connect_temp_mqtt(
+            broker_host=broker_host,
+            broker_port=broker_port,
+            temp_client_id=temp_client_id,
+            temp_token=temp_token,
+            timeout_sec=args.timeout,
+            use_tls=broker_tls,
+            existing_credentials=(report_device_id, report_device_key),
+            persist_credentials=lambda did, key: _save_creds(did, key, args.creds_file),
+        )
+    finally:
+        emit(binding="")
     # bind_ok means we already have credentials (pre-burned path);
     # auth_grant means we got new credentials (scan-code path).
     if result:
@@ -266,18 +297,20 @@ def main():
                         dest="creds_file", help="设备凭证文件完整路径（默认当前脚本所在目录下的 device_creds.json）")
     parser.add_argument("--timeout",    default=190, type=int,
                         help="等待绑定超时秒数（默认 190）")
+    parser.add_argument("--file-media", action="store_true",
+                        help="使用模拟音视频文件（Linux 默认；Windows 和 macOS 默认使用外设）")
     parser.add_argument("--with-mic", action="store_true", dest="with_mic",
-                        help="Windows 使用本机麦克风/扬声器；上下行必须使用相同的 "
+                        help="使用本机麦克风/扬声器；上下行必须使用相同的 "
                              "alaw_8khz 或 alaw_16khz")
     parser.add_argument("--list-audio-devices", action="store_true",
                         help="列出音频设备编号与名称后退出，不连接服务端")
     parser.add_argument("--mic-device", type=int, default=None,
-                        help="--with-mic 使用的麦克风编号，默认 Windows 默认输入设备")
+                        help="--with-mic 使用的麦克风编号，系统默认输入设备")
     parser.add_argument("--speaker-device", type=int, default=None,
-                        help="--with-mic 使用的扬声器编号，默认 Windows 默认输出设备")
+                        help="--with-mic 使用的扬声器编号，系统默认输出设备")
     parser.add_argument("--with-camera", action="store_true", dest="with_camera",
-                        help="Windows 使用 PC 摄像头替代上行视频文件，输出 "
-                             "1280x720、15fps、H.264")
+                        help="使用 PC 摄像头替代上行视频文件，输出 "
+                             "15fps，实时查看和设备互呼 1280x720 H.264，微信通话 320x240 MJPEG")
     parser.add_argument("--camera-index", default=0, type=int,
                         help="--with-camera 使用的摄像头编号（默认 0）")
     _base = getattr(sys, "_MEIPASS", None) or os.path.join(os.path.dirname(__file__), "..")
@@ -322,7 +355,7 @@ def main():
                         help="日志级别（默认 debug）")
     parser.add_argument("--sdk-version", default=os.getenv("TIRTC_SDK_VERSION", DEFAULT_SDK_VERSION),
                         dest="sdk_version",
-                        help="TiRTC SDK 版本（对应 sdk/<platform>/<version>/ 目录；默认 2.5.0，"
+                        help=f"TiRTC SDK 版本（对应 sdk/<platform>/<version>/ 目录；默认 {DEFAULT_SDK_VERSION}，"
                              "也可用 TIRTC_SDK_VERSION 环境变量覆盖）")
     args = parser.parse_args()
 
@@ -333,12 +366,21 @@ def main():
         except Exception as exc:
             parser.error(f"无法列出音频设备：{exc}")
         return
+    if sys.platform.startswith("linux"):
+        args.file_media = True
+    if args.file_media and is_camera_source(args.up_video_file):
+        parser.error("--file-media 需要视频文件路径")
+    if args.up_video_file == "audio-only":
+        args.up_video_file = ""
+    if args.file_media and (args.with_mic or args.with_camera or
+                            args.mic_device is not None or args.speaker_device is not None):
+        parser.error("--file-media 不能与外设参数同时使用")
+    if not args.file_media and not args.with_mic and not args.with_camera:
+        args.with_mic = args.with_camera = True
     if not args.with_mic and (args.mic_device is not None or args.speaker_device is not None):
-        parser.error("--mic-device / --speaker-device 需要同时指定 --with-mic")
-    if args.with_mic and not sys.platform.startswith("win"):
-        parser.error("--with-mic 仅支持 Windows；其他平台请使用媒体文件模式")
-    if args.with_camera and not sys.platform.startswith("win"):
-        parser.error("--with-camera 仅支持 Windows；其他平台请使用媒体文件模式")
+        parser.error("选择音频设备需要启用麦克风")
+    if not credentials_are_paired(args.device_id, args.device_key):
+        parser.error("--device-id 和 --device-key 必须成对提供")
     if args.camera_index < 0:
         parser.error("--camera-index 不能小于 0")
     if args.with_camera and args.up_video_format != "h264":
@@ -407,10 +449,9 @@ def main():
     if AUDIO_FORMATS[args.down_audio_format].codec not in ("alaw", "amr", "opus"):
         parser.error("--down-audio-format 必须使用 VoIP 支持的 alaw/amr/opus 编码")
 
-    if not credentials_are_paired(args.device_id, args.device_key):
-        parser.error("--device-id 和 --device-key 必须成对提供（环境变量 DEVICE_ID/DEVICE_KEY 同样如此）")
-
-    for label, path in (("上行音频", args.up_audio_file), ("上行视频", args.up_video_file),
+    emit(media={"audio": "麦克风" if args.with_mic else args.up_audio_file,
+                "video": args.up_video_file, "speaker": args.with_mic})
+    for label, path in (("上行音频", "" if args.with_mic else args.up_audio_file), ("上行视频", args.up_video_file),
                         ("AI 上行音频", "" if args.with_mic else args.ai_up_audio_file)):
         if (path and not is_camera_source(path)
                 and (not os.path.isfile(path) or os.path.getsize(path) == 0)):
@@ -502,7 +543,7 @@ def main():
             down_audio_format=args.down_audio_format,
             up_video_format=args.up_video_format,
             down_video_format=args.down_video_format,
-            hardware_audio=args.with_mic, log_level=args.log_level,
+            hardware_audio=args.with_mic, file_media=args.file_media, log_level=args.log_level,
         ),
         _rtc_stream, _rtc_voip, _ai_mod, _rtc_call,
     )
@@ -519,6 +560,18 @@ def main():
     command_thread = None
     try:
         runtime.start()
+        if os.environ.get(WORKER_ENV) == "1":
+            def report_session():
+                previous = None
+                while not stop_event.is_set():
+                    pending = runtime.arbiter.pending
+                    owner = runtime.arbiter.current
+                    session = (pending.value if pending else "", owner.value if owner else "")
+                    if previous != session:
+                        emit(session=session)
+                        previous = session
+                    stop_event.wait(0.2)
+            threading.Thread(target=report_session, daemon=True, name="desktop-status").start()
         command_thread = threading.Thread(
             target=runtime.run_cmd_loop,
             args=(stop_event,),

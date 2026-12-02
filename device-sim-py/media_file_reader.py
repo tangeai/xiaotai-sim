@@ -246,6 +246,10 @@ def _parse_annexb_access_units(data: bytes, codec: str) -> list[tuple[bytes, boo
     return frames
 
 
+def h264_nal_types(data: bytes) -> list[int]:
+    return [_nal_type(nal, "h264") for nal in _split_annexb_nals(data)]
+
+
 def _split_annexb_nals(data: bytes) -> list[bytes]:
     starts: list[tuple[int, int]] = []
     pos = 0

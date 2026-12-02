@@ -303,7 +303,7 @@ class TerminalController:
             if stop_event.is_set():
                 break
             if raw_line == "":
-                if self._stdin_is_tty():
+                if os.environ.get("XIAOTAI_DESKTOP_WORKER") == "1" or self._stdin_is_tty():
                     print("[terminal] 终端输入已结束，正在退出…", flush=True)
                     stop_event.set()
                 break
@@ -342,6 +342,8 @@ class TerminalController:
 
     def _readline(self, stop_event):
         """Read one command while remaining interruptible during shutdown."""
+        if os.environ.get("XIAOTAI_DESKTOP_WORKER") == "1" and os.name == "nt":
+            return sys.stdin.readline()
         if os.name == "nt":
             import msvcrt
 
@@ -435,9 +437,91 @@ class TerminalController:
                 self.recognition.command(argument)
             return
         parts = line.split()
+        if not parts:
+            return
+        name = parts[0].lower()
+        if name in ("wechat-call", "device-call"):
+            import shlex
+            try:
+                arguments = shlex.split(line)
+            except ValueError:
+                arguments = []
+            if len(arguments) not in ((1, 2) if name == "wechat-call" else (2,)):
+                print(f'用法：{name} "联系人名称"', flush=True)
+                return
+            target = arguments[1] if len(arguments) == 2 else None
+            contacts = (self.voip.list_callers() if name == "wechat-call"
+                        else self.call.do_list_contacts())
+            self._pending_selection = None
+            for contact in contacts or ():
+                if name == "device-call" and (contact.get("type") != "device"
+                                               or not contact.get("device_id")):
+                    continue
+                if target is None or target in (contact.get("remark"), contact.get("device_id"),
+                                                  contact.get("wx_open_id")):
+                    self._dial_contact(contact, self._parse_call_type(None))
+                    return
+            print("[terminal] 找不到匹配的联系人", flush=True)
+            return
+        if name in ("status", "call-status"):
+            import rtc_call, rtc_voip
+            owner, pending, generation = self.arbiter.status()
+            state = (rtc_call.get_state() if owner == SessionKind.CALL else
+                     rtc_voip.get_state() if owner == SessionKind.VOIP else
+                     "RINGING" if pending else "ACTIVE" if owner else "IDLE")
+            print(f"[terminal] owner={owner.value if owner else '-'} "
+                  f"pending={pending.value if pending else '-'} state={state} generation={generation}", flush=True)
+            return
+        if name == "version":
+            from device_rtc_runtime import DEVICE_SIM_VERSION
+            from tirtc_sdk import TiRtcGetVersion
+            print(f"[terminal] 模拟器 {DEVICE_SIM_VERSION} TiRTC {TiRtcGetVersion().decode()}", flush=True)
+            return
+        if name in ("wechat-answer", "device-answer"):
+            kind = SessionKind.VOIP if name == "wechat-answer" else SessionKind.CALL
+            if self.arbiter.has_pending(kind):
+                (self.voip.accept if kind == SessionKind.VOIP else self.call.do_accept)()
+            else:
+                print("[terminal] 当前没有对应类型的来电", flush=True)
+            return
+        if name == "ai-stop":
+            if self.arbiter.current == SessionKind.AI:
+                self.ai.hangup()
+            return
+        if name == "call-hangup":
+            if self.arbiter.current == SessionKind.VOIP:
+                self.voip.cancel()
+            elif self.arbiter.current == SessionKind.CALL:
+                self.call.end_call()
+            else:
+                print("[terminal] 当前没有通话", flush=True)
+            return
+        if name == "room-sync" and self.room is not None:
+            self.room.sync()
+            return
+        product_commands = {
+            "ai-start": ["aicall"], "call-answer": ["accept"],
+            "room-talk-start": ["room", "ptt", "down"], "room-talk-stop": ["room", "ptt", "up"],
+            "room-join": ["room", "join"], "room-leave": ["room", "leave"], "room-status": ["room", "status"],
+        }
+        if name in product_commands:
+            parts = product_commands[name] + parts[1:]
         if self.room is not None and self.room.command(parts):
             return
         command = self._COMMAND_ALIASES.get(parts[0].lower(), parts[0].lower())
+        if command in ("mic", "volume"):
+            import desktop_sound
+            from desktop_events import emit
+            if command == "mic" and parts[1:] in (["on"], ["off"]):
+                desktop_sound.muted = parts[1] == "off"
+                emit(muted=desktop_sound.muted)
+            elif (command == "volume" and len(parts) == 2 and parts[1].isascii()
+                  and parts[1].isdigit() and len(parts[1]) <= 3 and int(parts[1]) <= 100):
+                desktop_sound.volume = int(parts[1])
+                emit(volume=desktop_sound.volume)
+            else:
+                print("用法：mic on/off 或 volume 0–100", flush=True)
+            return
         if self._pending_selection:
             if self._try_execute_pending_selection(parts):
                 return
@@ -445,6 +529,10 @@ class TerminalController:
             self._pending_selection = None
             self._handle_wxcall(parts)
         elif command == "aicall":
+            import desktop_sound
+            if desktop_sound.muted:
+                print("麦克风已关闭，请先开启麦克风。", flush=True)
+                return
             self._pending_selection = None
             self.ai.call()
         elif command == "call":
@@ -574,6 +662,7 @@ class TerminalController:
     def _show_wxcall_selection(self, call_type: str) -> None:
         callers = self.voip.list_callers()
         self._pending_selection = {"kind": "wxcall", "call_type": call_type}
+        self._notify_contacts(callers)
         rows = []
         for index, caller in enumerate(callers):
             remark = caller.get("remark", "")
@@ -590,8 +679,16 @@ class TerminalController:
     def _show_call_selection(self, call_type: str) -> None:
         contacts = self.call.do_list_contacts()
         self._pending_selection = {"kind": "call", "call_type": call_type}
+        self._notify_contacts(contacts or [])
         if contacts:
             print(f"[terminal] 输入序号发起{'视频' if call_type == 'video' else '语音'}呼叫，或输入其他命令取消本次选择", flush=True)
+
+    @staticmethod
+    def _notify_contacts(contacts):
+        from desktop_events import emit
+        emit(contacts=[{"name": c.get("remark") or c.get("device_id") or "微信联系人",
+                        "target": c.get("wx_open_id") or c.get("device_id")}
+                       for c in contacts if c.get("wx_open_id") or c.get("device_id")])
 
     def _dial_contact_index(self, index: int, call_type: str) -> bool:
         contacts = self.call.get_cached_contacts()
@@ -671,6 +768,11 @@ class TerminalController:
         r = "\033[0m"
         banner = "\n".join((
             f"{y}[terminal] ╔══════════════════════════════════════════════════╗{r}",
+            "[terminal]   version / status / call-status / ai-start / ai-stop",
+            '[terminal]   wechat-call ["联系人名称"] / device-call "联系人名称"',
+            "[terminal]   call-answer / wechat-answer / device-answer / call-hangup",
+            "[terminal]   room-status / room-sync / room-join 房间号 [密码] / room-leave",
+            "[terminal]   room-talk-start / room-talk-stop",
             f"{y}[terminal]   wxcall [N] [video|audio] 微信联系人呼叫       {r}",
             f"{y}[terminal]   recognize record（Windows录音10秒） / 文件.pcm或.wav / pcm 16000 1 文件路径 / config / status 任务号 / audio 任务号{r}",
             f"{y}[terminal]   aicall           发起 AI 对话                {r}",

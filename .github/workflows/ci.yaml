@@ -41,7 +41,7 @@ jobs:
           cache: pip
           cache-dependency-path: device-sim-py/requirements*.txt
       - name: Install Python simulator dependencies
-        run: python -m pip install --requirement device-sim-py/requirements-audio.txt
+        run: python -m pip install --requirement device-sim-py/${{ runner.os == 'Linux' && 'requirements.txt' || 'requirements-audio.txt' }}
       - name: Install native AI audio codecs (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -50,7 +50,6 @@ jobs:
       - name: Python simulator tests
         working-directory: device-sim-py
         env:
-          TIRTC_SDK_VERSION: 2.5.0
           PYTHONUTF8: "1"
           REQUIRE_AI_CODECS: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: python -m unittest discover -p 'test_*.py'

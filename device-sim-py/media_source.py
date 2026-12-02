@@ -54,12 +54,19 @@ class FileMediaSource(MediaSource):
 
     def __init__(self, video_path: str, audio_path: str,
                  audio_format: str = "alaw_8khz",
-                 video_format: str = "h264") -> None:
+                 video_format: str = "h264", hardware_audio: bool = False) -> None:
         self._audio_format = AUDIO_FORMATS[audio_format]
         self._video_format = VIDEO_FORMATS[video_format] if video_path else None
         self._video_is_file = bool(video_path and not is_camera_source(video_path))
+        self.live_video = is_camera_source(video_path) if video_path else False
+        self.live_audio = hardware_audio
+        self._mic = None
+        if hardware_audio:
+            from room_audio import RoomAudio
+            self._mic = RoomAudio(audio_format, audio_format)
         try:
-            self._audio_reader = AudioFileReader(audio_path, audio_format, DEFAULT_AUDIO_PKT_MS)
+            self._audio_reader = None if hardware_audio else AudioFileReader(
+                audio_path, audio_format, DEFAULT_AUDIO_PKT_MS)
             self._video_reader = (
                 open_video_source(video_path, video_format)
                 if video_path else None
@@ -68,7 +75,7 @@ class FileMediaSource(MediaSource):
             sys.exit(f"[media] 文件打开失败: {exc}")
         except ValueError as exc:
             sys.exit(f"[media] 文件格式无效: {exc}")
-        if self._video_reader is not None and self._video_is_file:
+        if self._video_reader is not None and self._video_is_file and self._audio_reader:
             self._audio_reader.skip_duration(self._video_reader.first_key_index() * VIDEO_FRAME_MS)
 
     def has_video(self) -> bool:
@@ -87,6 +94,8 @@ class FileMediaSource(MediaSource):
         return packet[0]
 
     def next_audio_packet(self) -> "tuple[bytes, float] | None":
+        if self._mic is not None:
+            return self._mic.capture()
         packet = self._audio_reader.next_packet()
         if packet is None:
             return None
@@ -101,7 +110,7 @@ class FileMediaSource(MediaSource):
         result = self._video_reader.next_frame(force_key=force_key)
         selected_index = self._video_reader.last_frame_index()
         if (force_key and result is not None and selected_index is not None
-                and selected_index != requested_index):
+                and selected_index != requested_index and self._audio_reader):
             # A pre-encoded file cannot create an IDR at the current media
             # position.  When recovery seeks video to the next IDR, move the
             # looping audio file to the same content position.  Output PTS
@@ -111,4 +120,8 @@ class FileMediaSource(MediaSource):
         return result
 
     def close(self) -> None:
-        close_video_source(self._video_reader)
+        try:
+            close_video_source(self._video_reader)
+        finally:
+            if self._mic is not None:
+                self._mic.close()

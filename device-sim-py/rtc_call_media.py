@@ -9,6 +9,7 @@ from __future__ import annotations
   - 接收帧处理（写文件、解码、推扬声器队列）
 """
 
+import desktop_sound
 import ctypes
 import os
 import sys
@@ -587,7 +588,7 @@ def _mic_worker(fmt_cfg) -> None:
                 if overflowed:
                     _warn("麦克风输入溢出")
 
-                pcm = np.frombuffer(bytes(pkt_data), dtype=np.int16)
+                pcm = np.frombuffer(desktop_sound.microphone_pcm(bytes(pkt_data)), dtype=np.int16)
                 if resampler is not None:
                     pcm = resampler.resample_chunk(pcm)
                     if len(pcm) == 0:

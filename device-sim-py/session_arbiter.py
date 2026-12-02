@@ -69,6 +69,12 @@ class SessionArbiter:
         )
         self._worker.start()
 
+    def status(self):
+        with self._state_lock:
+            self._expire_pending_locked()
+            return (self._owner, self._pending_ticket.kind if self._pending_ticket else None,
+                    self._generation)
+
     @property
     def current(self) -> Optional[SessionKind]:
         """当前活动业务所有者；空闲 H5 推流不占业务所有者。"""

@@ -1,4 +1,5 @@
 """Windows recognition audio using the same sound-card adapters as calls."""
+import desktop_sound
 import sys
 import io
 import struct
@@ -51,6 +52,7 @@ def capture_pcm(cancelled, device=None):
                 raise ValueError("麦克风采集超时，未上传")
             count = min(rate // 50, remaining)
             chunk, overflow = stream.read(count)
+            chunk = desktop_sound.microphone_pcm(bytes(chunk))
             if overflow or len(chunk) != count * 2:
                 raise ValueError("麦克风采集丢帧，未上传，请检查设备后重新触发")
             data.extend(chunk)
@@ -134,7 +136,7 @@ def play_wav(filename, cancelled, device=None):
                 raise ValueError('播放已取消')
             if time.monotonic() >= deadline:
                 raise ValueError('播放超时')
-            stream.write(data[offset:offset + step])
+            stream.write(desktop_sound.speaker_pcm(data[offset:offset + step]))
         if cancelled():
             raise ValueError('播放已取消')
     except ValueError:

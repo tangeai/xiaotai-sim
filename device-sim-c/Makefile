@@ -20,7 +20,7 @@ PRODUCT_ADAPTER_OBJ ?=
 # The repository keeps SDK releases under <platform>/<version>.  Allow the
 # target platform/version to be selected for native or cross compilation.
 SDK_PLATFORM ?= linux-x86_64
-SDK_VERSION  ?= 2.5.0
+SDK_VERSION  ?= 2.6.3
 SDK_DIR      ?= ../sdk/$(SDK_PLATFORM)/$(SDK_VERSION)
 SDK_ARCH     := $(patsubst linux-%,%,$(SDK_PLATFORM))
 DEVICE_SIM_VERSION ?= 1.0.0
