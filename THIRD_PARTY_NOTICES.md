@@ -4,4 +4,4 @@
 
 `sdk/` 中的 TiRTC 头文件、静态库和动态库用于设备接入示例。MIT License 不自动授予这些第三方二进制的商标、专利、再分发或商业服务权限。发布产品或重新分发 SDK 前，请根据取得 SDK 的渠道确认适用的 TiRTC 许可和服务条款。
 
-Python 依赖的版本记录在 `device-sim-py/requirements*.txt` 中。发行方应在发布流程中生成依赖许可证清单，并按对应许可证保留必要声明。
+Python 依赖及版本约束见 `device-sim-py/requirements*.txt`。发行方应在发布流程中生成依赖许可证清单，并按对应许可证保留必要声明。

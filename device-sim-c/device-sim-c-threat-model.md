@@ -2,17 +2,17 @@
 
 ## 执行摘要
 
-`device-sim-c` 若作为直连公网的量产设备基线，首要风险来自默认的明文 HTTP 服务发现。发现结果决定设备后续连接的 HTTP、MQTT 和 TiRTC 目标，一旦被在途攻击者篡改，设备可能降级到明文 MQTT、接受伪造的绑定消息，或把控制面连接到恶意服务。由此可形成设备身份接管、远程会话操纵和媒体隐私泄露的完整攻击链。
+`device-sim-c` 默认使用 HTTPS 服务发现并校验证书。发现结果决定后续服务端点。使用明文发现或关闭证书校验会削弱这条信任边界。量产适配应进一步约束发现结果允许的协议和服务主机。
 
 root 权限会进一步放大明文凭证文件、可预测临时文件、录音路径和动态库替换等问题。远端 MQTT JSON、TiRTC 控制消息和媒体帧也会持续触碰资源耗尽与 C/codec 内存安全边界。
 
-参考实现包含 HMAC、默认 TLS 校验、密码学随机数、有界回调与录音队列、固定缓冲区和会话代次隔离等基础控制。用于量产前，还需要为 HTTP 引导结果增加独立的密码学真实性校验，禁止生产环境降级，使用硬件密钥存储并降低进程权限，同时限制远端消息和落盘数据的大小、速率、路径与配额。
+参考实现包含 HMAC、默认 TLS 校验、密码学随机数、有界回调与录音队列、固定缓冲区和会话代次隔离等基础控制。用于量产前，应根据部署要求禁止明文传输和关闭证书校验，保护设备密钥并降低进程权限，同时限制远端消息和落盘数据的大小、速率、路径与配额。
 
 ## 范围与假设
 
 - 范围：`device-sim-c/src/`、`examples/`、`tests/`、`Makefile`，以及运行时链接的仓库内 TiRTC SDK 边界。
 - 目标场景：将 Linux C 参考实现作为量产设备基线，而非仅在隔离开发机运行。
-- 部署假设：设备主动直连公网云端；默认 HTTP 服务发现因产品约束必须保留。
+- 部署假设：设备主动连接公网云端。默认使用 HTTPS 服务发现，同时评估自定义明文端点或关闭证书校验后的部署风险。
 - 权限假设：按保守解释，设备进程可能以 root 运行，同机可能存在不可信进程；若实际部署保证专用非 root 用户、只读程序目录和无不可信共驻，TM-006、TM-007、TM-010 的可能性可下调。
 - 数据敏感性：`device_key`、临时/MQTT/会话 token、联系人标识、通话控制数据、音视频和 AI 录音均视为敏感。
 - 外部服务假设：云端 API、MQTT ACL、token 受众/有效期、TiRTC 服务端鉴权和 SDK 内部实现不在本仓库中；其控制只能按客户端证据确认，未知部分不视为已有缓解。
@@ -26,7 +26,7 @@ root 权限会进一步放大明文凭证文件、可预测临时文件、录音
 
 - **进程入口与本地控制**：`device_reference_run()` 解析 CLI、环境变量、凭证路径、CA、媒体文件和 `--insecure`，随后驱动完整运行时。Linux 默认产品入口从 `stdin` 接收命令。证据：[`src/main.c`](src/main.c) 的 `device_reference_run`，[`src/linux_device_adapter.c`](src/linux_device_adapter.c) 的 `_linux_poll_action`。
 - **上线与控制面**：[`device_flow.c`](src/device_flow.c) 完成 HTTP 服务发现、HMAC 设备上报、token 换取、临时 MQTT 绑定和永久 MQTT 消息分发。
-- **会话控制**：[`session_arbiter.c`](src/session_arbiter.c) 与 [`session_coordinator.c`](src/session_coordinator.c) 管理唯一活动会话、待接票据、代次和 STREAM/VOIP/AI/CALL 资源切换。
+- **会话控制**：[`session_arbiter.c`](src/session_arbiter.c) 与 [`session_coordinator.c`](src/session_coordinator.c) 管理唯一活动会话、待接票据、代次和 STREAM/VOIP/AI/CALL/ROOM 资源切换。
 - **TiRTC 边界**：[`tirtc_runtime.c`](src/tirtc_runtime.c) 是闭源 SDK 生命周期和回调的单一所有者，各业务模块接收远端控制和媒体数据。
 - **产品适配器**：[`device_adapter.h`](src/device_adapter.h) 暴露身份、媒体、产品动作、资源、恢复和安全接口；生产实现将该边界连接到摄像头、麦克风、扬声器、安全存储和 UI。
 - **本地持久化**：Linux 默认适配器将设备凭证写入 JSON；[`audio_recorder.c`](src/audio_recorder.c) 将 AI 下行音频及格式元数据写入文件。
@@ -34,7 +34,7 @@ root 权限会进一步放大明文凭证文件、可预测临时文件、录音
 
 ### 数据流与信任边界
 
-- **公网 → 服务发现客户端**：服务端 JSON 经 HTTP GET 进入固定 4096 字节缓冲区；客户端检查必需字段、长度、MQTT scheme 和端口，但不验证响应签名、主机白名单，也允许 `mqtt://`。证据：`src/device_flow.c` 的 `_write_cb`、`device_services_parse_json`、`fetch_services`。
+- **公网 → 服务发现客户端**：服务端 JSON 经 HTTP(S) GET 进入 4096 字节响应缓冲区。HTTPS 默认校验证书。客户端检查必需字段、长度、MQTT scheme 和端口，但不验证响应签名、主机白名单，也允许 `mqtt://`。证据：`src/device_flow.c` 的 `_write_cb`、`device_services_parse_json`、`fetch_services`。
 - **设备 → 设备/VoIP/AI/Call API**：HMAC 头或 Bearer token 经 libcurl 发送；HTTPS 时默认校验证书并支持指定 CA，但目标 URL 来自服务发现且 `--insecure` 可关闭校验。证据：`src/http_tls.c` 的 `http_tls_apply`，`src/device_flow.c` 的 `report_device`/`get_mqtt_token`，各业务模块的 HTTP helper。
 - **MQTT broker → 临时绑定处理器**：broker 使用临时用户名/token 鉴权，`auth_grant` 可携带新的 `device_id` 和 `device_key`；TLS 是否启用完全由发现结果的 scheme 决定。消息在解析前没有应用层大小上限或签名/重放校验。证据：`src/device_flow.c` 的 `_temp_on_message`、`connect_temp_mqtt`。
 - **MQTT broker → 永久消息分发器**：broker 使用 `device_id`/`mqtt_token` 鉴权，客户端订阅两个设备 topic，并按 `type`/`channel` 触发解绑、来电、取消和联系人更新。客户端不验证消息级签名、签发者、时间戳或 nonce。证据：`src/device_flow.c` 的 `_perm_on_connect`、`_perm_on_message`。
@@ -49,7 +49,7 @@ root 权限会进一步放大明文凭证文件、可预测临时文件、录音
 ```mermaid
 flowchart LR
   subgraph NET["公网和云端信任区"]
-    DISC["HTTP 服务发现"]
+    DISC["HTTPS 服务发现"]
     API["业务 API"]
     MQ["MQTT broker"]
     RTC["TiRTC 云端和远端"]
@@ -99,7 +99,7 @@ flowchart LR
 
 ### 攻击能力
 
-- 位于设备与公网之间，可读取、阻断和修改明文 HTTP 服务发现流量，例如恶意 Wi-Fi、被攻陷网关或上游网络节点。
+- 位于设备和云端之间。配置明文 HTTP 时，可读取和篡改发现流量。
 - 能控制或入侵某个发现端点、业务 API、MQTT 发布者/broker、远端通话 peer，或窃取一个有时效的 token。
 - 能向其获准发布的 MQTT topic 发送任意大小、速率和结构的 JSON，或通过 TiRTC 会话发送畸形/高码率控制与媒体数据。
 - 同机不可信进程可能读写共享目录、诱导服务使用攻击者准备的路径或影响启动配置；设备主进程可能以 root 运行。
@@ -116,7 +116,7 @@ flowchart LR
 
 | 攻击面 | 入口 | 信任边界 | 说明 | 证据（仓库路径 / 符号） |
 |---|---|---|---|---|
-| HTTP 服务发现 | 设备启动时公网 GET | 公网 → 上线控制面 | 明文、无响应签名；结果决定全部后续端点 | `src/device_flow.c` / `fetch_services` |
+| 服务发现 | 设备启动时公网 GET | 公网 → 上线控制面 | 默认 HTTPS 并校验证书。自定义端点可使用 HTTP。响应决定后续端点 | `src/device_flow.c` / `fetch_services` |
 | 设备 report/token API | 发现后的 HTTP(S) POST | 设备身份 → 云 API | 使用 HMAC、时间戳和 nonce；目标仍受发现结果控制 | `src/device_flow.c` / `report_device`, `get_mqtt_token` |
 | 临时 MQTT `auth_grant` | 首次/重新绑定时 broker 下发 | broker → 身份存储 | 可直接下发长期 `device_key`；无消息级真实性和大小限制 | `src/device_flow.c` / `_temp_on_message` |
 | 永久 MQTT 消息 | `/cmd` 与 `/notify` topic | broker → 会话核心 | 控制解绑、来电、取消和联系人；依赖 broker ACL | `src/device_flow.c` / `_perm_on_message` |
@@ -131,23 +131,11 @@ flowchart LR
 | Product Adapter V1 | 产品在启动前安装函数表 | 产品代码/硬件 → 核心 | 回调所有权和非阻塞约束清晰，但由产品实现兑现 | `src/device_adapter.h` / `DeviceAdapterV1` |
 | 动态库与依赖 | 启动时动态加载 | 安装/更新链 → root 进程 | 相对 RUNPATH；未见构建产物验签与量产加固目标 | `Makefile` / `RPATH`, `SDK_LIB` |
 
-## 主要滥用路径
-
-1. **接管引导控制面**：攻击者取得公网在途位置 → 修改明文 `/services` 响应 → 下发恶意设备 API、MQTT broker 与 TiRTC 端点 → 设备信任伪造响应并进入攻击者控制的会话路径 → 设备身份完整性、媒体隐私和可用性受损。
-2. **伪造首次绑定并持久化攻击者身份**：攻击者篡改发现结果并提供恶意 `mqtt://` broker → 返回自选临时凭证和 `auth_grant` → 客户端接收并将 `device_id/device_key` 保存到本地 → 设备被永久绑定到攻击者控制身份。
-3. **利用 MQTT 控制设备会话**：攻击者窃取 7 天 MQTT token、攻陷有发布权限的服务或利用过宽 broker ACL → 向设备 topic 发送无消息签名的 `call_incoming`/`unbind`/`cancel` → 触发骚扰来电、业务中断、联系人状态变化或会话切换。
-4. **使用超大/高频 JSON 使设备离线**：恶意 broker/发布者反复发送大包或深层 JSON → libmosquitto 收包后由 cJSON 在网络回调分配和解析 → CPU/堆内存耗尽、心跳和控制处理延迟 → 看门狗重启或设备长期离线。
-5. **攻击媒体解析和播放链**：恶意或被攻陷的 peer 建立合法会话 → 发送畸形 codec 帧或异常长度/码率 → 数据经闭源 SDK 到产品 decoder/sink → 触发内存破坏或资源耗尽 → 在 root 设备进程执行代码或控制摄像头/麦克风。
-6. **窃取 root 进程写入的长期设备密钥**：本地低权限进程在可写目录预置 `<creds>.tmp` 符号链接 → root 进程以 `O_TRUNC` 跟随链接写入 JSON → 攻击者读取其控制的链接目标 → 冒充设备并长期获取业务 token。
-7. **利用录音路径和无限增长破坏系统**：攻击者控制或影响 `device_id`/输出目录，或持续发送 AI 音频 → 未规范化路径被拼接且 `fopen` 跟随链接，文件无总量/时长限制 → root 在非预期位置创建内容或填满系统分区 → 其他服务故障、日志和更新失败。
-8. **将测试降级带入量产**：启动配置被误设或同机攻击者影响服务参数 → Linux 默认安全适配器批准 `--insecure`，发现结果还可选择 `mqtt://` → 证书验证和 MQTT 加密被关闭 → token、绑定密钥、消息和媒体控制遭窃听或篡改。
-9. **替换运行时 SDK 获取 root 执行**：攻击者获得程序/SDK 安装树写权限或更新链被污染 → 替换相对 RUNPATH 指向的 `libTiRTC.so` → 服务重启 → 恶意库在 root 进程加载并读取设备密钥、媒体和硬件。
-
 ## 威胁清单
 
 | 威胁编号 | 威胁来源 | 前提 | 攻击行为 | 影响 | 受影响资产 | 现有控制（证据） | 缺口 | 建议缓解措施 | 检测思路 | 可能性 | 影响等级 | 优先级 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| TM-001 | 公网在途攻击者 | 能修改设备的明文 HTTP；量产要求保留 HTTP 发现 | 篡改服务发现，替换全部后续 API、MQTT 和 RTC 端点 | 批量设备控制面接管、会话操纵、隐私泄露和离线 | 发现配置、身份、token、媒体、设备可用性 | 响应上限 4096 字节；必需字段、长度、MQTT scheme/端口检查（`device_services_parse_json`） | 无来源真实性、签名、过期/版本、主机白名单；允许 `mqtt://` | 保留 HTTP 但对 canonical JSON 使用 Ed25519/ECDSA 离线根密钥签名；固件固定验证公钥、产品/区域 audience、单调版本、签发/过期时间；只接受白名单 HTTPS/WSS/MQTTS 域和端口；验证失败 fail closed 并使用签名缓存 | 统计签名失败、端点变化、scheme 降级、版本回退；批量设备同时发现异常告警 | 高：公网在途能力现实，且每次启动进入此边界 | 高：可影响后续全部信道和大批设备 | **critical** |
+| TM-001 | 公网在途攻击者 | 部署使用明文 HTTP、自定义不可信端点或关闭证书校验 | 篡改服务发现，替换全部后续 API、MQTT 和 RTC 端点 | 批量设备控制面接管、会话操纵、隐私泄露和离线 | 发现配置、身份、token、媒体、设备可用性 | 默认 HTTPS 并校验证书。发现解析检查必需字段、长度、MQTT scheme 和端口（`device_services_parse_json`） | 发现响应无独立签名和主机白名单。解析允许 `mqtt://` | 量产强制 TLS 与证书校验，约束发现和下发服务的主机及协议。需要离线缓存或额外真实性保证时，可使用签名发现配置 | 统计签名失败、端点变化、scheme 降级、版本回退；批量设备同时发现异常告警 | 有条件：部署启用不安全传输或服务信任边界失守时升高 | 高：可影响后续全部信道和大批设备 | **critical** |
 | TM-002 | 在途攻击者或恶意绑定 broker | 可控制发现响应或临时 MQTT 路径，设备处于首次/重绑状态 | 降级到明文 MQTT并伪造 `auth_grant`，注入长期设备身份 | 永久错误绑定、身份接管、设备劫持或批量报废 | `device_key`、设备身份、绑定状态 | 临时用户名/token；TLS 可用；凭证日志隐藏（`connect_temp_mqtt`, `_temp_on_message`） | TLS 由不可信发现结果决定；`auth_grant` 无端到端签名/挑战绑定；解析前无大小限制 | 生产只接受 MQTTS；让 `auth_grant` 由绑定服务签名并绑定设备硬件 ID、一次性 challenge、发现版本和过期时间；将设备公钥/硬件证明纳入绑定；保存前二次校验 | 监控绑定来源、设备身份变化、重复验证码、broker 指纹、同批异常重绑 | 高：TM-001 成功后无需更多信任条件 | 高：持久身份被替换 | **critical** |
 | TM-003 | token 窃取者、恶意发布者或被攻陷 broker | 获得有效 MQTT 凭证或 broker ACL 允许越权发布 | 伪造、重放或乱序发送会话/解绑/联系人控制消息 | 未授权会话、骚扰、隐私损害、业务中断 | 会话状态、联系人、媒体硬件、可用性 | MQTT 用户名/token；精确订阅两个设备 topic；会话仲裁与 generation 隔离（`_perm_on_connect`, `session_arbiter.c`） | 客户端无消息级签名、issuer/audience、timestamp/nonce、序列和重放缓存；topic ACK 判断使用子串 | 每条命令使用服务专用签名/MAC并绑定完整 topic、device ID、类型、payload hash、序列、签发/过期时间；严格 topic equality；云端最小发布 ACL；短 token 和轮换 | 记录签发者、命令 ID/序列、重放拒绝、跨 topic 尝试、异常来电率 | 中：依赖 token/服务/ACL 失守，但 token 有 7 天窗口 | 高：可远程操纵会话和设备状态 | **high** |
 | TM-004 | 恶意 broker/发布者 | 可向已订阅 topic 发布消息 | 发送超大、高频或深层 JSON，在 MQTT 回调中消耗内存/CPU | 进程崩溃、心跳阻塞、看门狗重启、设备离线 | 内存、CPU、MQTT 可用性 | 后续拒接队列和 SDK 队列有界；无效 JSON被拒绝 | `msg->payloadlen` 在 `cJSON_ParseWithLength` 前无上限；无深度、速率和每类命令配额 | 在回调首行限制 payload，例如 8 KiB；配置 broker/client 最大包；限制 JSON 深度和字段长度；设备/类型令牌桶；过载时丢弃并断开退避；解析移出网络线程 | payload 大小直方图、解析耗时、拒绝/限流计数、堆高水位、回调延迟 | 中：需要 broker 发布能力，但一旦获得易利用 | 中到高：可稳定造成设备离线 | **high** |
@@ -169,7 +157,7 @@ flowchart LR
 
 | 路径 | 重要性 | 相关威胁编号 |
 |---|---|---|
-| [`src/device_flow.c`](src/device_flow.c) | 明文发现、HMAC/token、临时与永久 MQTT 入口集中于此，是最高价值信任边界 | TM-001, TM-002, TM-003, TM-004, TM-008 |
+| [`src/device_flow.c`](src/device_flow.c) | 服务发现、HMAC/token、临时与正式 MQTT 入口集中于此，是最高价值信任边界 | TM-001, TM-002, TM-003, TM-004, TM-008 |
 | [`src/http_tls.c`](src/http_tls.c) | 统一控制所有 libcurl 证书验证，应承载生产 fail-closed、scheme 和 CA 策略 | TM-001, TM-008 |
 | [`src/main.c`](src/main.c) | CLI/环境、端点、CA、凭证、媒体路径和不安全开关汇聚，决定量产配置攻击面 | TM-001, TM-006, TM-007, TM-008 |
 | [`src/linux_device_adapter.c`](src/linux_device_adapter.c) | 明文身份文件、符号链接风险、随机源和不安全传输审批均在默认实现 | TM-006, TM-008 |
@@ -187,12 +175,3 @@ flowchart LR
 | [`Makefile`](Makefile) | 动态库路径、编译加固、sanitizer 和供应链校验的落地点 | TM-005, TM-010 |
 | [`examples/product_adapter_template.c`](examples/product_adapter_template.c) | 量产适配起点，必须防止演示 fallback 和未完成安全 TODO 被发布 | TM-005, TM-006, TM-007, TM-008 |
 | [`tests/test_core.c`](tests/test_core.c) | 应增加签名发现、MQTT 上限/重放、symlink、路径遍历、磁盘配额和日志转义回归测试 | TM-001, TM-002, TM-003, TM-004, TM-006, TM-007, TM-009 |
-
-## 完整性检查
-
-- [x] 覆盖发现的公网入口：服务发现、业务 API、临时/永久 MQTT、TiRTC 控制和媒体。
-- [x] 覆盖本地入口：CLI、环境变量、stdin、凭证/媒体/录音路径、动态库加载和 Product Adapter。
-- [x] 每个主要信任边界至少映射到一个威胁；关键链路以 TM-001/TM-002 单独建模。
-- [x] 区分量产运行时、外部云/SDK、构建供应链以及测试/示例代码。
-- [x] 量产、公网、保留 HTTP、高权限运行和同机不可信进程均按保守假设纳入。
-- [x] 对未提供证据的云端 ACL、硬件密钥、Secure Boot/OTA 和 SDK 内部控制保持开放问题，没有把它们误记为已有缓解。

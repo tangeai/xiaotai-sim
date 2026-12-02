@@ -1,23 +1,23 @@
 # 探鸽小钛 · Python 设备模拟器
 
-图形显示可用时，启动 Python 模拟器会打开小钛设备的桌面窗口。可以在窗口内查看绑定码、发起 AI 对话、接听来电和查看设备消息。绑定后，在浏览器打开小钛设备页即可查看实时画面、收听声音。仓库自带 TiRTC SDK 和测试音视频，无需开发板。
+用电脑模拟一台小钛设备。启动后可在桌面窗口操作设备，绑定后可在浏览器查看实时音视频。仓库自带 TiRTC SDK 和测试素材，无需开发板。
 
-[打开小钛设备页](https://xiaotai.chat/devices) · [观看模拟器操作演示](https://github.com/user-attachments/assets/80ee6d4c-35dc-4425-813f-476e63ab1b40) · [Python 模拟器指南](device-sim-py/README.md)
+[打开小钛设备页](https://xiaotai.chat/devices) · [Python 模拟器指南](device-sim-py/README.md)
 
-![小钛设备模拟器桌面窗口](device-sim-py/images/desktop-ui.png)
+![小钛设备模拟器桌面窗口，左侧显示微信通话画面，右侧是设备控制](device-sim-py/images/desktop-wechat-call.png)
 
 ## 快速开始
 
-选一个平台，从准备存放仓库的目录运行对应命令。仓库已包含 TiRTC SDK 和示例音视频。
+从准备存放仓库的目录执行对应平台的命令。
 
-### Windows（PowerShell）
+### Windows x64（PowerShell）
 
 ```powershell
 winget install -e --id Python.Python.3.14
 winget install -e --id Git.Git
 ```
 
-安装完成后重新打开 PowerShell，从准备存放项目的目录执行：
+安装完成后重新打开 PowerShell，再执行以下命令。
 
 ```powershell
 git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
@@ -27,7 +27,21 @@ py -3.14 -m venv .venv
 if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe device_sim_main.py }
 ```
 
-### Ubuntu / WSL
+### macOS（Apple 芯片）
+
+先安装 Homebrew，再执行以下命令。[Homebrew 安装](https://brew.sh/)
+
+```bash
+brew install python@3.14
+brew install python-tk@3.14 git ffmpeg
+git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
+cd xiaotai-sim/device-sim-py
+"$(brew --prefix python@3.14)/bin/python3.14" -m venv .venv-macos
+./.venv-macos/bin/python -m pip install -r requirements.txt &&
+  ./.venv-macos/bin/python device_sim_main.py
+```
+
+### Ubuntu x64 / WSL
 
 ```bash
 sudo apt update
@@ -39,39 +53,21 @@ python3 -m venv .venv
   ./.venv/bin/python device_sim_main.py
 ```
 
-### macOS（Apple 芯片）
-
-先安装 Homebrew。以下命令安装 Python 3.14、窗口所需的 Tk 和摄像头所需的 FFmpeg。[Homebrew 安装](https://brew.sh/)
-
-```bash
-brew install python@3.14
-brew install python-tk@3.14 git ffmpeg
-git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
-cd xiaotai-sim/device-sim-py
-"$(brew --prefix python@3.14)/bin/python3.14" -m venv .venv-macos
-./.venv-macos/bin/python -c 'import sys, tkinter; print(sys.executable, sys.version.split()[0], tkinter.TkVersion)'
-./.venv-macos/bin/python -m pip install -r requirements.txt &&
-  ./.venv-macos/bin/python device_sim_main.py
-```
-
-Windows 和 macOS 默认使用本机摄像头、麦克风和扬声器。首次启动时请允许相机和麦克风权限。想用测试素材时，在启动命令末尾加上 `--file-media`。
+Windows 和 macOS 默认使用本机外设。首次启动请允许访问相机和麦克风。想用测试素材时，在启动命令末尾加 `--file-media`。
 
 Ubuntu 和 WSL 默认使用模拟音视频。图形显示可用时会打开窗口，否则在终端运行。
 
 ## 绑定设备并查看实时画面
 
-1. 保持模拟器运行，找到设备屏幕上的六位绑定码。绑定码过期时，重启模拟器获取新码。
-2. 在窗口点击「打开设备页」，用邮箱登录，再点击「添加设备」并输入绑定码。模拟器会保存凭证，供下次启动使用。
-3. 在设备列表打开刚绑定的设备，确认浏览器能播放所选来源的视频和音频。
+1. 从模拟器窗口或终端日志读取六位绑定码。
+2. 用邮箱登录小钛设备页，点击「添加设备」并输入绑定码。[打开小钛设备页](https://xiaotai.chat/devices)
+3. 模拟器显示「在线」后，在浏览器的设备列表中打开该设备。最多支持 4 个观看连接。
 
-有查看权限的用户可同时打开同一设备，最多 4 个观看连接。
-
-在终端运行时，从日志读取六位绑定码，在宿主机浏览器打开小钛设备页完成绑定。[小钛设备页](https://xiaotai.chat/devices)
+绑定凭证会保存在本地，重启后可直接上线。绑定码过期时，重启模拟器获取新码。
 
 ## 更多用法
 
-- 在设备窗口点屏幕可开始 AI 对话。收到来电时，使用旁边的「接听」或「拒接」按钮。
-- 体验 AI 语音对话、微信 VoIP、设备互呼或多人对讲，请按[场景指南](device-sim-py/README.md#按验证场景使用)准备账号或通话对象。在窗口的「设备命令」中输入 `help` 可以查看命令。
+点击设备屏幕可开始 AI 对话。在窗口的「设备命令」或终端中输入 `help` 可查看全部命令。微信通话、设备互呼和多人对讲的配置见[场景指南](device-sim-py/README.md#按验证场景使用)。
 
 ## 许可
 

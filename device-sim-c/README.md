@@ -1,52 +1,14 @@
 # device-sim-c — Linux C 设备端参考实现
 
-`device-sim-c` 是基于 TiRTC C SDK 的 **Linux 用户态设备端参考实现**。它提供可编译运行的文件媒体示例、版本化的 `DeviceAdapterV1`，以及不含 `main` 的静态库，供真实 Linux 设备按稳定边界进行二次开发。
+TiRTC Linux C 参考实现面向设备接入和二次开发。它提供文件媒体示例、`DeviceAdapterV1` 适配接口和可链接的 `libdevice-reference.a`。
+
+[编译与测试](#编译与测试) · [快速运行](#快速运行) · [二次开发](#二次开发接口) · [故障排查](#常见故障与排查) · [威胁模型](device-sim-c-threat-model.md)
 
 ## 定位与边界
 
-这个目录只面向 Linux C，不包含真实硬件驱动，也不是适用于所有芯片和操作系统的通用固件。其他芯片或操作系统需要独立移植，不能将这里的 Linux 实现直接混编到目标工程。
+参考程序使用终端操作，从已编码文件发送音视频。AI 下行音频可写入文件，其他下行媒体通过日志观察。接入摄像头、麦克风、扬声器、屏幕和实际产品交互时，由产品通过 `DeviceAdapterV1` 提供设备驱动和资源管理。
 
-该实现包含以下能力：
-
-- 通过 HTTP 完成服务发现、Report、Token 和业务凭证请求。
-- 通过临时和正式 MQTT 连接完成绑定、ACK、心跳和业务消息分发。
-- 在进程生命周期内只启停一次 TiRTC SDK，由统一回调表分发四类业务。
-- 运行 H5 实时流、微信 VoIP、AI 对话和设备间 P2P 通话。
-- 用已编码文件模拟上行音视频，不进行采集、编码或转码。
-- AI 下行音频可异步写入文件；其他下行媒体只做限频日志，不解码、播放或显示。
-
-四类业务共用一个 MQTT 长连接和一个 TiRTC SDK 实例。H5 实时流是空闲基线；VoIP、AI 或设备互呼开始时暂停实时流，结束后再恢复。
-
-## 参考价值与适用结论
-
-### 值得参考的部分
-
-- 设备上线的 HTTP/MQTT 顺序、HMAC 签名串、Topic 和 ACK 规则。
-- TiRTC 的 `Init → SetOption → Start → 业务连接 → Stop → Uninit` 生命周期。
-- SDK 回调长期有效、回调不阻塞、延后执行断开和业务结束的线程边界。
-- 用待接记录、会话所有者、代次号和超时来处理并发、取消及迟到回调。
-- 媒体格式、`stream_id`、时间戳、关键帧和文件拆帧方式。
-- 四类业务的 HTTP、MQTT、TiRTC 命令和会话恢复调用链。
-- H5/App 实时流和设备互呼中的双向订阅门禁：本端订阅成功后才接收，对端订阅回调后才发送对应媒体。
-
-开发者可以先在 Linux 上跑通这些链路，再保留协议、调用顺序和状态转移，替换平台与硬件部分。这能减少重新推导协议、重复处理 SDK 生命周期和重复设计并发状态机的工作。
-
-### 不应直接复制的部分
-
-- 默认 `main.c` 中的命令行、环境变量、`stdin` 和进程退出逻辑。
-- `libcurl`、`libmosquitto`、`pthread`、Linux 文件系统和 `/dev/urandom` 适配。
-- 文件媒体源、AI 录音文件和其他下行媒体丢弃逻辑。
-- 单进程、单设备、单套媒体资源的固定容量和默认冲突策略。
-
-### 工程成熟度与适用边界
-
-仓库提供严格编译和主机单元测试，覆盖媒体拆帧、格式校验、回调屏障、会话仲裁、超时、迟到回调和 SDK 单实例生命周期。该实现适合作为**可运行的接入参考和二次开发起点**。
-
-设备侧没有一份适用于所有 Linux 芯片、摄像头、声卡和产品形态的“行业标准 C 实现”。正式标准和 SDK 契约约束协议、API、媒体格式及安全要求；平台驱动、硬件资源和产品交互必须由产品实现。
-
-本项目的定位是**可运行、可链接、可替换适配层的 Linux C 产品化参考架构**。它不是行业组织发布的统一设备标准，也没有通过具体产品的量产验收。
-
-`DeviceAdapterV1` 约定了平台时间、身份、上行 source、下行 sink、产品动作、资源、恢复和安全接口。有界队列、回调外处理、单一生命周期所有者、有限状态机、代次隔离、单调时钟超时和幂等结束采用常见工程实践；具体驱动、参数、容量、优先级和恢复策略仍需按实际硬件实现并验证。
+示例可验证上线与绑定、H5 实时流、微信 VoIP、AI 对话和设备互呼。它们共享 MQTT 长连接与进程级 TiRTC 实例。前台通话启动时暂停实时流，会话结束后恢复。产品应在目标硬件和实际网络上验收媒体、恢复与安全行为。
 
 ## 二次开发接口
 
@@ -268,54 +230,17 @@ SDK API 定义和媒体帧字段以目标平台 SDK 的 [`tiRTC.h`](../sdk/linux
 6. 进程退出时，先停止当前业务并排空回调/控制队列，再 `TiRtcStop`，等待 `SYS_STOPPED` 后 `TiRtcUninit`。
 7. `TIRTCCALLBACKS.on_update_bitrate` 保持为空；文件媒体源没有可动态调节的实时视频编码器。产品接入实时编码器时，再配置码率范围并把回调投递到编码线程处理。
 
-## 各业务模块调用
+## 业务接口入口
 
-下列代码只是生命周期索引，不代替 `main.c` 中的 Arbiter/Coordinator 调用。
+业务启动和停止由 [参考入口](src/main.c) 通过会话协调器统一调度。产品接入时从 [公共入口](src/device_reference.h) 和 [适配器契约](src/device_adapter.h) 开始。
 
-```c
-VoipState *voip = voip_create(voip_server, device_id, mqtt_token,
-                              "../assets/audio.g711a");
-AiState *ai = ai_create_ex(ai_server, device_id, mqtt_token,
-                           "../assets/audio.g711a",
-                           "alaw_8khz", "alaw_8khz");
-CallState *call = call_create_ex(call_server, device_id, mqtt_token,
-                                 "../assets/audio.g711a", "alaw_8khz",
-                                 "../assets/video.h264", "h264");
-
-stream_service_register();
-voip_service_register();
-ai_service_register();
-call_service_register();
-tirtc_runtime_start(device_id, device_key, client_id, tirtc_endpoint);
-
-/* 由 SessionCoordinator 启动空闲实时流。 */
-stream_service_start("../assets/video.h264", "../assets/audio.g711a",
-                     "alaw_8khz", "h264");
-
-/* VoIP：上报 profile，MQTT 收到来电后接听/拒接，或主动外呼。 */
-voip_service_start(voip);
-voip_accept_pending(voip);
-voip_do_outgoing_call_ex(voip, contact, "video");
-
-/* AI：获取业务凭证后建立 WHIP 连接。 */
-ai_service_start(ai);
-ai_get_token(ai_server, mqtt_token, device_id,
-             peer_id, sizeof(peer_id), token, sizeof(token),
-             role_id, sizeof(role_id));
-ai_start_session(ai, peer_id, token, "../assets/audio.g711a",
-                 device_id, role_id);
-
-/* 设备互呼：主叫建房，被叫获取 token 后 TiRtcConnect。 */
-call_service_start();
-call_session_do_call(call, "TIRZ00000002", "video");
-call_session_do_accept(call);
-
-/* 退出：先通过 Coordinator/Arbiter 停止业务。 */
-tirtc_runtime_stop();
-voip_destroy(voip);
-ai_destroy(ai);
-call_destroy(call);
-```
+| 业务 | 接口定义 |
+|---|---|
+| H5 实时流 | [tirtc_stream.h](src/tirtc_stream.h) |
+| 微信 VoIP | [tirtc_voip.h](src/tirtc_voip.h) |
+| AI 对讲 | [tirtc_ai.h](src/tirtc_ai.h) |
+| 设备互呼 | [tirtc_call.h](src/tirtc_call.h) |
+| 多人对讲 | [tirtc_room.h](src/tirtc_room.h) |
 
 ## 协议和业务文档
 
@@ -363,11 +288,11 @@ ROOM 复用进程 TiRTC runtime，由会话仲裁器管理：AI、设备通话�
 
 产品通过 `DeviceAdapterV1` 的媒体源与播放 sink 处理 `DEVICE_BUSINESS_ROOM`，通过 `DEVICE_ACTION_ROOM_PTT_DOWN` / `DEVICE_ACTION_ROOM_PTT_UP` 接入本机按键。Linux 默认适配器从文件读取上行，下行不落盘；真实扬声器需要产品 sink。协议、房间容量和部署要求见 [设备多人对讲](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-room.md)。
 
+若持续显示「等待房间同步」，用 `room status` 请求最新成员快照。
+
 
 ## 设备信息与媒体能力上报
 
 统一模拟器取得正式 MQTT token 后，向 device-server 调用 [`POST /v1/device/profile`](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md#post-v1deviceprofile)，一次上报实时查看、设备通话和微信 VoIP 三个场景，同时上报模拟器身份。`hardware.chip_model` 使用 `SDK_PLATFORM` 的目标架构（默认 `x86_64`），`hardware.board_model` 为 `thingconnect-device-sim-c`，`firmware_version` 使用模拟器自身的 SemVer（当前为 `1.0.0`）。这些值明确表示 Linux C 模拟器，不代表真实产品开发板。Web 与微信小程序都从对应场景读取能力；未上报的字段不会从其他场景补值。 `stream` 上报上行音频/视频 `10/11` 和下行音频/视频 `14/15`。未实现的视频能力不因声明 streamid 而启用。
 
 上报在启动控制线程执行，单次请求最多 10 秒。网络或服务端暂时失败时按 1 秒、2 秒退避，最多尝试三次；鉴权、解绑和参数错误不重试。上报失败时，模拟器会提示检查 device-server，修复后重新启动即可再次上报。
-
-输入 `room status` 会显示本地房间状态，并向房间服务请求最新成员快照；收到快照后输出在线成员人数、设备 ID 和发言状态。加入成功时也主动请求一次快照。若持续显示“等待房间同步”，可输入 `room status` 重新查询，并检查房间服务的 `get_room_snapshot` / `room_snapshot` 信令。
