@@ -140,7 +140,8 @@ class RtcVoipTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"VOIP_PREVIEW_ROTATION": "270"}, clear=True):
             profile = rtc_voip.build_profile(with_video=True)
             self.assertEqual(rtc_voip._video_rotation("VOIP_PREVIEW_ROTATION", 90), 270)
-        self.assertEqual(profile["camera_rotation"], 180)
+        self.assertEqual(profile["camera_rotation"], 0)
+        self.assertEqual(profile["object_fit"], "contain")
         self.assertNotIn("down_video_rotation", profile)
 
     def test_remote_preview_rotates_clockwise(self):

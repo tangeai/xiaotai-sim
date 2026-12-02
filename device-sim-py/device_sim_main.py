@@ -310,7 +310,7 @@ def main():
                         help="--with-mic 使用的扬声器编号，系统默认输出设备")
     parser.add_argument("--with-camera", action="store_true", dest="with_camera",
                         help="使用 PC 摄像头替代上行视频文件，输出 "
-                             "15fps，实时查看和设备互呼 1280x720 H.264，微信通话 320x240 MJPEG")
+                             "15fps，实时查看和设备互呼 1280x720 H.264，微信通话 320x240 H.264")
     parser.add_argument("--camera-index", default=0, type=int,
                         help="--with-camera 使用的摄像头编号（默认 0）")
     _base = getattr(sys, "_MEIPASS", None) or os.path.join(os.path.dirname(__file__), "..")

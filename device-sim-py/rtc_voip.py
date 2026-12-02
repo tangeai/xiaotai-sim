@@ -1165,7 +1165,7 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
                   down_video_format: str | None = None,
                   down_audio_format: str | None = None) -> dict:
     """生成 /v1/device/profile 中的 voip 场景快照。"""
-    camera_rotation = _video_rotation("VOIP_CAMERA_ROTATION", 180)
+    camera_rotation = _video_rotation("VOIP_CAMERA_ROTATION", 0)
     try:
         down_video_rotation = int(os.getenv("VOIP_DOWN_VIDEO_ROTATION", "0"))
     except ValueError:
@@ -1224,7 +1224,7 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
         profile["video_res_mode"] = "auto"
     if selected_has_video and down_video_rotation != 0:
         profile["down_video_rotation"] = down_video_rotation
-    object_fit = os.getenv("VOIP_OBJECT_FIT", "").strip().lower()
+    object_fit = os.getenv("VOIP_OBJECT_FIT", "contain").strip().lower()
     if object_fit in ("fill", "contain"):
         profile["object_fit"] = object_fit
     elif object_fit:

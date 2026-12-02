@@ -185,7 +185,7 @@ python device_sim_main.py --device-id DEV000001 --device-key your-key --with-cam
 
 省略任一设备参数时，该方向使用系统默认设备。指定编号不存在、方向不符或使用不支持的音频接口时，启动会报错，不会改用其他设备。设备编号可能随插拔或重启改变；更换设备或修改系统默认设备后，请重新列出设备并重启模拟器。运行期间不自动切换设备。
 
-使用摄像头时，实时推流、VoIP 和设备间视频通话使用 `--camera-index` 指定的 PC 摄像头，`--up-video-file` 被摄像头替代。摄像头输出 15 fps。H5 实时查看和设备互呼使用 1280×720 的 H.264 Annex-B，编码目标 2 Mbit/s；微信通话上行使用 320×240 的 MJPEG，每帧是一张可独立解码的 JPEG，实际码率随画面变化。`--up-video-format` 必须为 `h264`。文件模式下，视频从 `--up-video-file` 循环读取，支持 `h264/h265/mjpeg`。
+使用摄像头时，实时推流、VoIP 和设备间视频通话使用 `--camera-index` 指定的 PC 摄像头，`--up-video-file` 被摄像头替代。摄像头输出 15 fps。H5 实时查看和设备互呼使用 1280×720 的 H.264 Annex-B，编码目标 2 Mbit/s；微信通话上行使用 320×240 的 H.264 Annex-B，编码目标 200 kbit/s。`--up-video-format` 必须为 `h264`。文件模式下，视频从 `--up-video-file` 循环读取，支持 `h264/h265/mjpeg`。
 
 如果 Windows 环境没有 `python3` 命令，可用 `py -3` 等价执行。
 
@@ -292,7 +292,7 @@ python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-
 | `--ai-down-audio-format` | 沿用 `--down-audio-format` | AI 下行编码与采样率；环境变量 `AI_DOWN_AUDIO_FORMAT` |
 | `--ai-up-audio-file` | 沿用 `--up-audio-file` | AI 文件模式上行素材；环境变量 `AI_UP_AUDIO_FILE`，麦克风模式忽略 |
 | `AI_CODEC_LIBRARY_DIR`（环境变量） | 系统库搜索路径 | AI 硬件编解码原生库目录 |
-| `--with-camera` | — | 使用 PC 摄像头替代上行视频文件；输出 15 fps；实时查看和设备互呼为 720p H.264，微信通话为 320×240 MJPEG |
+| `--with-camera` | — | 使用 PC 摄像头替代上行视频文件；输出 15 fps；实时查看和设备互呼为 720p H.264，微信通话为 320×240 H.264 |
 | `--camera-index` | `0` | `--with-camera` 使用的摄像头编号 |
 | `--up-audio-format` | `alaw_8khz` | 上行音频格式 |
 | `--down-audio-format` | `alaw_8khz` | 下行音频格式 |
@@ -303,11 +303,11 @@ python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-
 | `VOIP_SCREEN_WIDTH`（环境变量） | `1280` | 设备自身屏幕宽度（像素），与上行视频素材分辨率无关 |
 | `VOIP_SCREEN_HEIGHT`（环境变量） | `720` | 设备自身屏幕高度（像素），与上行视频素材分辨率无关 |
 | `VOIP_VIDEO_RES_MODE`（环境变量） | `auto` | 微信 VoIP 下行视频分辨率模式：`auto/fit_screen/fill_screen`；后两者要求 `--down-video-format mjpeg` 和有效屏幕宽高 |
-| `VOIP_CAMERA_ROTATION`（环境变量） | `180` | 微信端显示设备上行画面的顺时针角度，支持 `0/90/180/270`，随设备能力上报 |
+| `VOIP_CAMERA_ROTATION`（环境变量） | `0` | 微信端显示设备上行画面的顺时针角度，支持 `0/90/180/270`，随设备能力上报 |
 | `VOIP_PREVIEW_ROTATION`（环境变量） | `90` | 模拟器窗口显示手机画面的顺时针角度，支持 `0/90/180/270` |
 | `VOIP_DOWN_VIDEO_ROTATION`（环境变量） | `0` | 微信下行视频编码方向：`1` 输出正向画面，`2` 保留旋转画面；`0` 时不上传 |
 | `VOIP_ASPECT_RATIO`（环境变量） | `1.3333333333` | 微信 VoIP 视频宽高比，必须大于 `0` |
-| `VOIP_OBJECT_FIT`（环境变量） | 空 | 微信 VoIP 设备视频缩放方式：`fill/contain`；为空时不上传，使用微信默认值 |
+| `VOIP_OBJECT_FIT`（环境变量） | `contain` | 微信端按原比例完整显示设备画面。可设 `fill` 填满显示区域 |
 | `VOIP_HOR_MIRROR`（环境变量） | `false` | 是否水平镜像微信 VoIP 视频 |
 | `VOIP_VERT_MIRROR`（环境变量） | `false` | 是否垂直镜像微信 VoIP 视频 |
 | `STREAM_ASPECT_RATIO`（环境变量） | 空 | 实时查看画布宽高比：正数或 `宽:高`（宽高 1–9999）；为空时不上传，H5 使用 16:9 |
