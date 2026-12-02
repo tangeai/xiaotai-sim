@@ -41,12 +41,12 @@ jobs:
           cache: pip
           cache-dependency-path: device-sim-py/requirements*.txt
       - name: Install Python simulator dependencies
-        run: python -m pip install --requirement device-sim-py/requirements-audio.txt
-      - name: Install native audio dependencies (Linux)
+        run: python -m pip install --requirement device-sim-py/${{ runner.os == 'Linux' && 'requirements.txt' || 'requirements-audio.txt' }}
+      - name: Install native AI audio codecs (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libportaudio2 libopus0 libopencore-amrnb0 libopencore-amrwb0 libvo-amrwbenc0
+          sudo apt-get install --yes libopus0 libopencore-amrnb0 libopencore-amrwb0 libvo-amrwbenc0
       - name: Python simulator tests
         working-directory: device-sim-py
         env:
