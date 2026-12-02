@@ -22,17 +22,6 @@ import threading
 from sdk_version import DEFAULT_SDK_VERSION
 from desktop_events import WORKER_ENV, emit
 
-# Start the window before native SDK and media imports. Worker startup errors
-# (including a missing binary) are then visible inside the window.
-if (__name__ == "__main__" and os.environ.get(WORKER_ENV) != "1"
-        and not {"-h", "--help", "--list-audio-devices"}.intersection(sys.argv[1:])):
-    from desktop_ui import DesktopUnavailable, launch
-    try:
-        sys.exit(launch(sys.argv[1:]))
-    except DesktopUnavailable as exc:
-        if not sys.platform.startswith("linux"):
-            sys.exit(str(exc))
-        print(f"[device] {exc} 使用终端和模拟音视频文件继续运行。", file=sys.stderr, flush=True)
 DEFAULT_AUDIO_FILENAME = "audio.g711a"
 EXPERIENCE_PLATFORM_URL = "https://xiaotai.chat"
 MIN_PYTHON_VERSION = (3, 10)
@@ -53,6 +42,18 @@ if not _is_supported_python():
         f"[device] 当前 Python {sys.version.split()[0]} 不受支持；"
         "请使用 Python 3.10–3.14。"
     )
+
+# Start the window before native SDK and media imports. Worker startup errors
+# (including a missing binary) are then visible inside the window.
+if (__name__ == "__main__" and os.environ.get(WORKER_ENV) != "1"
+        and not {"-h", "--help", "--list-audio-devices"}.intersection(sys.argv[1:])):
+    from desktop_ui import DesktopUnavailable, launch
+    try:
+        sys.exit(launch(sys.argv[1:]))
+    except DesktopUnavailable as exc:
+        if not sys.platform.startswith("linux"):
+            sys.exit(str(exc))
+        print(f"[device] {exc} 使用终端和模拟音视频文件继续运行。", file=sys.stderr, flush=True)
 
 # ── 依赖检查 ──────────────────────────────────────────────────────────────────
 def _find_missing_deps(requirements):
@@ -431,7 +432,8 @@ def main():
                 f"{exc}"
             )
     if args.with_camera:
-        missing_camera_deps = _find_missing_deps(_OPTIONAL_CAMERA_DEPS)
+        camera_deps = _OPTIONAL_CAMERA_DEPS if sys.platform == "win32" else [("av", "av")]
+        missing_camera_deps = _find_missing_deps(camera_deps)
         if missing_camera_deps:
             missing = " ".join(
                 pip_name for _, pip_name in missing_camera_deps

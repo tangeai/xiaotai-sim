@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import deque
 from fractions import Fraction
+import shutil
+import subprocess
 from typing import NamedTuple
 import sys
 import threading
@@ -28,6 +30,42 @@ class CameraProfile(NamedTuple):
 
 DEFAULT_CAMERA = CameraProfile(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_BIT_RATE)
 WECHAT_CAMERA = CameraProfile(320, 240, 200_000)
+
+
+class _MacCameraCapture:
+    """Read BGR frames from AVFoundation in a separate FFmpeg process."""
+
+    def __init__(self, camera_index: int, profile: CameraProfile):
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("macOS 摄像头需要 FFmpeg，请先运行 brew install ffmpeg")
+        self.width, self.height = profile.width, profile.height
+        self.frame_bytes = self.width * self.height * 3
+        self.process = subprocess.Popen(
+            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning",
+             "-f", "avfoundation", "-framerate", "30", "-i", f"{camera_index}:none",
+             "-vf", f"fps={CAMERA_FPS},scale={self.width}:{self.height}",
+             "-pix_fmt", "bgr24", "-threads", "1", "-f", "rawvideo", "pipe:1"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        )
+
+    def read(self):
+        import numpy as np
+
+        data = self.process.stdout.read(self.frame_bytes)
+        if len(data) != self.frame_bytes:
+            raise RuntimeError("FFmpeg 摄像头采集已结束，请检查上方日志和系统相机权限")
+        return True, np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 3)
+
+    def release(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+        try:
+            self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.process.stdout.close()
 
 
 def camera_source_uri(camera_index: int = 0) -> str:
@@ -98,7 +136,7 @@ class CameraVideoSource:
                  av_module=None) -> None:
         if camera_index < 0:
             raise ValueError("摄像头编号不能小于 0")
-        if cv2_module is None:
+        if cv2_module is None and sys.platform != "darwin":
             import cv2 as cv2_module
         if av_module is None:
             import av as av_module
@@ -134,6 +172,8 @@ class CameraVideoSource:
 
     def _open_capture(self):
         cv2 = self._cv2
+        if cv2 is None:
+            return _MacCameraCapture(self.camera_index, self.profile)
         backend = getattr(cv2, "CAP_DSHOW", None) if sys.platform == "win32" else None
         capture = (
             cv2.VideoCapture(self.camera_index, backend)

@@ -11,64 +11,11 @@
 
 ## 快速开始
 
-### 1. 准备运行环境
+安装 Python、浅克隆仓库、安装依赖和启动的完整命令见[仓库快速开始](../README.md#快速开始)。模拟器支持 CPython 3.10–3.14。
 
-- Windows 10/11 x64、Ubuntu x64 或 macOS Apple 芯片
-- CPython **3.10–3.14**
-- 仓库已包含模拟器所需的 TiRTC SDK **2.6.3** 和默认音视频素材
+macOS 桌面窗口需要 Tk 8.6 或更新版本。若旧 `.venv` 仍加载系统 Tk，请使用快速开始创建的 `.venv-macos`。遇到 `No module named pip3` 时，请使用 `python -m pip` 安装依赖。
 
-克隆仓库后无需另外下载模拟器 SDK。以 Windows 为例，仓库中应能看到：
-
-```text
-sdk/windows-x86_64/2.6.3/lib/libTiRTC.dll
-```
-
-Ubuntu 和 macOS 对应目录分别为 `linux-x86_64` 和 `macos-arm64`。
-
-### 2. 安装依赖并启动
-
-先克隆仓库，后续命令都从仓库根目录 `xiaotai-sim` 开始：
-
-```bash
-git clone https://github.com/tangeai/xiaotai-sim.git
-cd xiaotai-sim
-```
-
-#### Windows（PowerShell）
-
-```powershell
-winget install -e --id Python.Python.3.14
-# 首次安装 Python 后，请重新打开 PowerShell
-
-cd device-sim-py
-py -3.14 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe device_sim_main.py
-
-```
-
-#### Ubuntu
-
-```bash
-cd device-sim-py
-sudo apt install -y python3 python3-venv python3-tk
-python3 -m venv .venv
-./.venv/bin/python -m pip install -r requirements.txt
-./.venv/bin/python device_sim_main.py
-```
-
-#### macOS
-
-```bash
-cd device-sim-py
-python3 -m venv .venv
-./.venv/bin/python -m pip install -r requirements.txt
-./.venv/bin/python device_sim_main.py
-```
-
-Windows 和 macOS 首次使用请允许 Python 或启动它的终端访问相机、麦克风。可用 `python -m tkinter` 检查图形组件；若缺少 Tk，请安装与当前 Python 版本匹配的 Tk 支持。
-
-### 3. 首次绑定
+### 首次绑定
 
 首次启动不需要填写 `device_id` 或 `device_key`。设备屏幕会显示六位验证码。电脑外设模式通过所选扬声器自动播报，点「重播验证码」可再次收听。文件模式只显示数字。
 
@@ -80,7 +27,7 @@ Windows 和 macOS 首次使用请允许 Python 或启动它的终端访问相机
 
 设备凭证会保存到本地，之后执行同一条启动命令即可直接上线。
 
-### 4. 验证是否跑通
+### 验证是否跑通
 
 窗口显示「在线」后，可以点击设备屏幕或右侧按钮，也可以在「设备命令」中输入下表中的命令。本文后续的终端命令均可在此输入。
 
@@ -127,7 +74,7 @@ python3 device_sim_main.py --device-id DEV000001 --device-key your-key
 Python 3.13 起标准库不再包含 `audioop`；`requirements.txt` 会仅在
 Python 3.13–3.14 下安装兼容包 `audioop-lts`，无需手工处理。
 
-macOS 默认使用本机外设。要使用文件素材，在启动命令后加 `--file-media`。
+macOS 默认使用本机外设，摄像头由 FFmpeg 通过 AVFoundation 采集。使用摄像头前请运行 `brew install ffmpeg`。要使用文件素材，在启动命令后加 `--file-media`。
 
 可选快捷方式：
 

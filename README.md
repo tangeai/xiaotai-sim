@@ -6,27 +6,65 @@
 
 ![小钛设备模拟器桌面窗口](device-sim-py/images/desktop-ui.png)
 
-## 启动模拟器
+## 快速开始
 
-准备 CPython 3.10–3.14，进入 `device-sim-py/`，在已激活的虚拟环境中安装依赖并启动。Windows x64 和 Apple Silicon Mac 默认使用本机摄像头、麦克风和扬声器。首次启动时请允许系统访问相机和麦克风。[各平台安装步骤](device-sim-py/README.md#快速开始)
+选一个平台，从准备存放仓库的目录运行对应命令。仓库已包含 TiRTC SDK 和示例音视频。
 
-```bash
-python -m pip install -r requirements.txt
-python device_sim_main.py
+### Windows（PowerShell）
+
+```powershell
+winget install -e --id Python.Python.3.14
+winget install -e --id Git.Git
 ```
 
-在 Ubuntu x86_64 或 WSL 中，同一条命令默认使用仓库里的模拟音视频文件。图形显示可用时会打开桌面窗口。没有图形显示时，模拟器在终端运行。在 Windows 或 macOS 上可加 `--file-media` 使用测试素材。
+安装完成后重新打开 PowerShell，从准备存放项目的目录执行：
+
+```powershell
+git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
+cd xiaotai-sim\device-sim-py
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe device_sim_main.py }
+```
+
+### Ubuntu / WSL
 
 ```bash
-python device_sim_main.py --file-media
+sudo apt update
+sudo apt install -y git python3 python3-venv python3-tk
+git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
+cd xiaotai-sim/device-sim-py
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt &&
+  ./.venv/bin/python device_sim_main.py
 ```
+
+### macOS（Apple 芯片）
+
+先安装 Homebrew。以下命令安装 Python 3.14、窗口所需的 Tk 和摄像头所需的 FFmpeg。[Homebrew 安装](https://brew.sh/)
+
+```bash
+brew install python@3.14
+brew install python-tk@3.14 git ffmpeg
+git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
+cd xiaotai-sim/device-sim-py
+"$(brew --prefix python@3.14)/bin/python3.14" -m venv .venv-macos
+./.venv-macos/bin/python -c 'import sys, tkinter; print(sys.executable, sys.version.split()[0], tkinter.TkVersion)'
+./.venv-macos/bin/python -m pip install -r requirements.txt &&
+  ./.venv-macos/bin/python device_sim_main.py
+```
+
+Windows 和 macOS 默认使用本机摄像头、麦克风和扬声器。首次启动时请允许相机和麦克风权限。想用测试素材时，在启动命令末尾加上 `--file-media`。
+
+Ubuntu 和 WSL 默认使用模拟音视频。图形显示可用时会打开窗口，否则在终端运行。
 
 ## 绑定设备并查看实时画面
 
 1. 保持模拟器运行，找到设备屏幕上的六位绑定码。绑定码过期时，重启模拟器获取新码。
 2. 在窗口点击「打开设备页」，用邮箱登录，再点击「添加设备」并输入绑定码。模拟器会保存凭证，供下次启动使用。
 3. 在设备列表打开刚绑定的设备，确认浏览器能播放所选来源的视频和音频。
-4. 多人同时查看时，每位有设备查看权限的用户用自己的浏览器打开同一台设备即可。一台模拟器最多支持 4 个观看连接，摄像头和文件模式均可使用。任一观看端退出后，其他人可以继续观看，空出的名额可供新观看端加入。
+
+有查看权限的用户可同时打开同一设备，最多 4 个观看连接。
 
 在终端运行时，从日志读取六位绑定码，在宿主机浏览器打开小钛设备页完成绑定。[小钛设备页](https://xiaotai.chat/devices)
 

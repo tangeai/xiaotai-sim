@@ -15,6 +15,7 @@ received/
 __pycache__/
 *.py[cod]
 .venv/
+.venv-macos/
 /.venv-macos-build/
 
 # Linux C build output
