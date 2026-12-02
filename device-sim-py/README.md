@@ -107,3 +107,28 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 - 修改 Python 代码后，在本目录运行 `python -m unittest discover -p 'test_*.py'`。硬件外设与线上通话需另做实机验证。
 - 设备协议、字段含义与错误码以服务端文档为准。[HTTP / MQTT API](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md) · [设备接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-integration.md) · [会话模型](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-model.md) · [会话仲裁](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-arbiter.md)
 - 各场景的接入说明见服务端文档。[H5 实时查看](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-h5-live.md) · [AI 对讲](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-ai.md) · [微信 VoIP](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-voip.md) · [设备互呼](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-call.md) · [多人对讲](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-room.md)
+
+### 打包桌面程序
+
+在目标系统上用原生 Python 3.12 打包。从仓库根目录运行对应命令。
+
+**Windows x64（PowerShell）**。先安装 x64 版 Python 3.12。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0
+.\.venv\Scripts\python.exe scripts/package-desktop.py
+```
+
+**macOS（Apple 芯片）**。先安装 Homebrew 和 Xcode Command Line Tools，后者可用 `xcode-select --install` 安装。脚本会获取并编译随包分发的 FFmpeg。
+
+```bash
+brew install python@3.12 python-tk@3.12
+python3.12 -m venv .venv-macos-build
+./.venv-macos-build/bin/python -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0 &&
+  ./.venv-macos-build/bin/python scripts/package-desktop.py
+```
+
+脚本通过包内启动检查后，把 ZIP 和 SHA-256 校验文件写入 `dist/`。完整解压 ZIP 后，Windows 打开 `XiaoTai-Sim.exe` 并保留同目录的配套文件，macOS 打开 `XiaoTai-Sim.app`。
+
+也可以在 GitHub Actions 手动运行 **Desktop packages**，一次构建两个平台。发布已有构建时，由 GitHub Actions 校验并转存到 Release。macOS 发布时同时附上 FFmpeg 源码和构建说明。[打包工作流](../.github/workflows/desktop-packages.yaml) · [正式发布包](https://github.com/tangeai/xiaotai-sim/releases)
