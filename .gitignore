@@ -1,55 +1,33 @@
-# Prerequisites
-*.d
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+.idea/
+.vscode/
+*.swp
 
-# Object files
-*.o
-*.ko
-*.obj
-*.elf
+# Credentials and runtime output
+device_creds.json
+received/
+*.log
 
-# Linker output
-*.ilk
-*.map
-*.exp
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+/.venv-macos-build/
 
-# Precompiled Headers
-*.gch
-*.pch
+# Linux C build output
+obj/
+/device-sim-c/device-sim
+/device-sim-c/device-sim-product
+/device-sim-c/libdevice-reference.a
 
-# Libraries
-*.lib
-*.a
-*.la
-*.lo
-
-# Shared objects (inc. Windows DLLs)
-*.dll
-*.so
-*.so.*
-*.dylib
-
-# Executables
-*.exe
-*.out
-*.app
-*.i*86
-*.x86_64
-*.hex
-
-# Debug files
-*.dSYM/
-*.su
-*.idb
-*.pdb
-
-# Kernel Module Compile Results
-*.mod*
-*.cmd
-.tmp_versions/
-modules.order
-Module.symvers
-Mkfile.old
-dkms.conf
-
-# debug information files
-*.dwo
+# Generated media
+*.mp4
+/assets/number.*
+/assets/numbers_chinese_*
+/assets/*.mjpeg
+/assets/video_h264_annexb_*.h264
+/scripts/numbers_chinese_*
+/sdk/macos-arm64/lib/libTiRTC.dylib
