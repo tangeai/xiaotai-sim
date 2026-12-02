@@ -131,6 +131,30 @@ def _fake_av():
 
 
 class CameraVideoSourceTests(unittest.TestCase):
+    def test_macos_camera_reads_complete_frames_from_ffmpeg(self):
+        import io
+        from unittest.mock import patch
+        from camera_video_source import CameraProfile, _MacCameraCapture
+
+        with patch("camera_video_source.shutil.which", return_value="/opt/homebrew/bin/ffmpeg"), \
+                patch("camera_video_source.subprocess.Popen") as popen:
+            process = popen.return_value
+            process.stdout = io.BytesIO(bytes(range(18)))
+            process.poll.return_value = None
+            with patch.object(sys, "platform", "darwin"):
+                capture = _MacCameraCapture(2, CameraProfile(3, 2, 1000))
+            try:
+                _, frame = capture.read()
+                self.assertEqual(frame.shape, (2, 3, 3))
+                self.assertEqual(frame[1, 2].tolist(), [15, 16, 17])
+                command = popen.call_args.args[0]
+                self.assertIn("avfoundation", command)
+                self.assertIn("2:none", command)
+            finally:
+                capture.release()
+        process.terminate.assert_called_once()
+        self.assertTrue(process.stdout.closed)
+
     def test_camera_uri_helpers(self):
         uri = camera_source_uri(2)
         self.assertEqual(uri, "camera://2")

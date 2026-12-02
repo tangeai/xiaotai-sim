@@ -362,7 +362,8 @@ class DeviceWindow:
         self.refresh()
         self.restart.state(["disabled"])
         self.process = subprocess.Popen(
-            [sys.executable, "-u", str(Path(__file__).with_name("device_sim_main.py")), *self.args],
+            [sys.executable, "-u", "-X", "faulthandler",
+             str(Path(__file__).with_name("device_sim_main.py")), *self.args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             env={**os.environ, WORKER_ENV: "1", FRAME_ENV: str(self.video_path), "PYTHONIOENCODING": "utf-8"})
@@ -570,6 +571,11 @@ def launch(args):
         import tkinter as tk
     except ImportError as exc:
         raise DesktopUnavailable("缺少 Tk 图形组件，请安装与当前 Python 匹配的 Tk。") from exc
+    if sys.platform == "darwin" and tk.TkVersion < 8.6:
+        raise DesktopUnavailable(
+            f"macOS 桌面窗口需要 Tk 8.6 或更新版本，当前为 Tk {tk.TkVersion}。"
+            "请安装 python.org 的 Python 3.10–3.14，并用新解释器创建虚拟环境。"
+        )
     try:
         root = tk.Tk()
     except tk.TclError as exc:
