@@ -908,7 +908,9 @@ def start_session(peer_id: str, token: str, audio_file: str,
         global _remote_video
         if os.environ.get(FRAME_ENV):
             try:
-                _remote_video = RemoteVideo(os.environ[FRAME_ENV], _down_video_format, _warn)
+                preview_rotation = _video_rotation("VOIP_PREVIEW_ROTATION", 90)
+                _remote_video = RemoteVideo(os.environ[FRAME_ENV], _down_video_format, _warn,
+                                            rotation=preview_rotation)
             except Exception as exc:
                 _warn(f"无法启动微信视频显示：{exc}")
         _info(f"接收视频 → {video_recv_path}")
@@ -1151,17 +1153,19 @@ def reject_session(
         cb_holder.clear()
 
 
+def _video_rotation(name: str, default: int) -> int:
+    value = os.getenv(name, str(default)).strip()
+    if value in ("0", "90", "180", "270"):
+        return int(value)
+    _warn(f"{name} 仅支持 0/90/180/270，已回退为 {default}")
+    return default
+
+
 def build_profile(with_video: bool | None = None, *, up_video_format: str | None = None,
                   down_video_format: str | None = None,
                   down_audio_format: str | None = None) -> dict:
     """生成 /v1/device/profile 中的 voip 场景快照。"""
-    try:
-        camera_rotation = int(os.getenv("VOIP_CAMERA_ROTATION", "0"))
-    except ValueError:
-        camera_rotation = 0
-    if camera_rotation not in (0, 90, 180, 270):
-        _warn("VOIP_CAMERA_ROTATION 仅支持 0/90/180/270，已回退为 0")
-        camera_rotation = 0
+    camera_rotation = _video_rotation("VOIP_CAMERA_ROTATION", 180)
     try:
         down_video_rotation = int(os.getenv("VOIP_DOWN_VIDEO_ROTATION", "0"))
     except ValueError:

@@ -136,6 +136,33 @@ class RtcVoipTests(unittest.TestCase):
         self.assertEqual(profile["down_video_mt"], "mjpeg")
         self.assertEqual(profile["video_res_mode"], "fit_screen")
 
+    def test_preview_rotation_does_not_change_reported_camera_rotation(self):
+        with mock.patch.dict(os.environ, {"VOIP_PREVIEW_ROTATION": "270"}, clear=True):
+            profile = rtc_voip.build_profile(with_video=True)
+            self.assertEqual(rtc_voip._video_rotation("VOIP_PREVIEW_ROTATION", 90), 270)
+        self.assertEqual(profile["camera_rotation"], 180)
+        self.assertNotIn("down_video_rotation", profile)
+
+    def test_remote_preview_rotates_clockwise(self):
+        import sys
+        from pathlib import Path
+        from PIL import Image
+        from desktop_video import RemoteVideo
+
+        image = Image.new("RGB", (3, 2))
+        image.putpixel((0, 0), (255, 0, 0))
+        decoder = mock.Mock()
+        decoder.decode.return_value = [mock.Mock(width=3, height=2, to_image=lambda: image)]
+        av = mock.Mock()
+        av.CodecContext.create.return_value = decoder
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"av": av}):
+            path = Path(directory) / "frame.png"
+            preview = RemoteVideo(path, "h264", mock.Mock(), rotation=90)
+            preview.receive(b"frame")
+            with Image.open(path) as rotated:
+                self.assertEqual(rotated.size, (2, 3))
+                self.assertEqual(rotated.getpixel((1, 0)), (255, 0, 0))
+
     def test_build_profile_omits_default_down_video_rotation(self):
         with mock.patch.dict(os.environ, {"VOIP_DOWN_VIDEO_ROTATION": "0"}):
             profile = rtc_voip.build_profile(with_video=False)
