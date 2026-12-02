@@ -21,12 +21,19 @@ Windows 可通过 `--with-camera` 使用 PC 摄像头，通过 `--with-mic` 使�
 克隆仓库后无需另外下载模拟器 SDK。以 Windows 为例，仓库中应能看到：
 
 ```text
-thing-connect/device-sim/sdk/windows-x86_64/2.5.0/lib/libTiRTC.dll
+sdk/windows-x86_64/2.5.0/lib/libTiRTC.dll
 ```
 
 Ubuntu 和 macOS 对应目录分别为 `linux-x86_64` 和 `macos-arm64`。
 
 ### 2. 安装依赖并启动
+
+先克隆仓库，后续命令都从仓库根目录 `xiaotai-sim` 开始：
+
+```bash
+git clone https://github.com/tangeai/xiaotai-sim.git
+cd xiaotai-sim
+```
 
 #### Windows（PowerShell）
 
@@ -34,7 +41,7 @@ Ubuntu 和 macOS 对应目录分别为 `linux-x86_64` 和 `macos-arm64`。
 winget install -e --id Python.Python.3.14
 # 首次安装 Python 后，请重新打开 PowerShell
 
-cd thing-connect\device-sim\device-sim-py
+cd device-sim-py
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe device_sim_main.py
@@ -47,7 +54,7 @@ py -3.14 -m venv .venv
 #### Ubuntu
 
 ```bash
-cd thing-connect/device-sim/device-sim-py
+cd device-sim-py
 sudo apt install -y python3 python3-venv
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
@@ -57,7 +64,7 @@ python3 -m venv .venv
 #### macOS
 
 ```bash
-cd thing-connect/device-sim/device-sim-py
+cd device-sim-py
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
 ./.venv/bin/python device_sim_main.py
@@ -90,9 +97,9 @@ python3 -m venv .venv
 
 ## 相关文档
 
-- [示例系统总览](../../README.md)
-- [设备接入与 MQTT 规范](../../device-integration.md)
-- [HTTP / MQTT 接口参考](../../api-reference.md)
+- [示例系统总览](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/README.md)
+- [设备接入与 MQTT 规范](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-integration.md)
+- [HTTP / MQTT 接口参考](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md)
 - [TiRTC C API](https://docs.tange.ai/products/tirtc/api-reference/c.html)
 
 <a id="详细说明环境搭建"></a>
@@ -411,7 +418,7 @@ Windows 需要让 Web 对讲声音从电脑扬声器播放时，在命令末尾�
 操作步骤：
 
 1. 保持设备模拟器运行。
-2. 打开 H5 管理端页面，入口见 [`thing-connect/README.md`](../../README.md) 里的 `user-server` 章节。
+2. 打开 H5 管理端页面，入口见 [xiaotai-server 开发者指南](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/README.md) 里的 `user-server` 章节。
 3. 在 H5 里找到对应设备，查看实时画面/预览流。
 
 预期结果：
@@ -1102,12 +1109,12 @@ WHIP 连接成功后需等 ~300ms KCP 握手再发 `start_session`。
 
 本机麦克风对讲上行使用 20ms 音频帧，时间戳按音频时长连续递增。
 
-加入后默认静音收听。`--with-mic` 模式使用本机麦克风、扬声器及现有 A-law 音频配置；文件模式只在 PTT 按下时发送上行文件，下行不保存录音。AI、设备通话和微信通话会暂停对讲，结束后自动同步并恢复期望房间。操作接口使用服务发现得到的 call-server 地址，设备重启和 MQTT 重连均会重新读取服务端关系。协议、容量和部署要求见 [设备多人对讲](../../device-room.md)。
+加入后默认静音收听。`--with-mic` 模式使用本机麦克风、扬声器及现有 A-law 音频配置；文件模式只在 PTT 按下时发送上行文件，下行不保存录音。AI、设备通话和微信通话会暂停对讲，结束后自动同步并恢复期望房间。操作接口使用服务发现得到的 call-server 地址，设备重启和 MQTT 重连均会重新读取服务端关系。协议、容量和部署要求见 [设备多人对讲](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-room.md)。
 
 
 ## 设备信息与媒体能力上报
 
-统一模拟器取得正式 MQTT token 后，向 device-server 调用 [`POST /v1/device/profile`](../../api-reference.md#post-v1deviceprofile)，一次上报实时查看、设备通话和微信 VoIP 三个场景，同时上报模拟器身份。`hardware.chip_model` 使用 `platform.machine()` 返回的运行架构，`hardware.board_model` 为 `thingconnect-device-sim-py`，`firmware_version` 使用模拟器自身的 SemVer（当前为 `1.0.0`）。这些值明确表示 Python 模拟器，不代表真实产品开发板。Web 与微信小程序都从对应场景读取能力；未上报的字段不会从其他场景补值。 `stream` 上报上行音频/视频 `10/11` 和下行音频/视频 `14/15`。未实现的视频能力不因声明 streamid 而启用。
+统一模拟器取得正式 MQTT token 后，向 device-server 调用 [`POST /v1/device/profile`](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md#post-v1deviceprofile)，一次上报实时查看、设备通话和微信 VoIP 三个场景，同时上报模拟器身份。`hardware.chip_model` 使用 `platform.machine()` 返回的运行架构，`hardware.board_model` 为 `thingconnect-device-sim-py`，`firmware_version` 使用模拟器自身的 SemVer（当前为 `1.0.0`）。这些值明确表示 Python 模拟器，不代表真实产品开发板。Web 与微信小程序都从对应场景读取能力；未上报的字段不会从其他场景补值。 `stream` 上报上行音频/视频 `10/11` 和下行音频/视频 `14/15`。未实现的视频能力不因声明 streamid 而启用。
 
 上报在启动控制线程执行，单次请求最多 10 秒。网络或服务端暂时失败时按 1 秒、2 秒退避，最多尝试三次；鉴权、解绑和参数错误不重试。上报失败时，模拟器会提示检查 device-server，修复后重新启动即可再次上报。
 
@@ -1149,7 +1156,7 @@ recognize audio sim_上传时输出的任务号
 ffmpeg -i input.mp3 -t 10 -ac 1 -ar 16000 -c:a pcm_s16le -f s16le crying.pcm
 ```
 
-上传超时时，先用输出的任务号查询，不要再次执行文件上传以免重复计量。设备 Token 失效时重新启动模拟器。识别结果通过设备现有 MQTT notify topic 自动显示，包含任务号、状态、文字结果及语音状态；Windows 在语音就绪时自动下载并播放，同时提供手动下载命令；其他平台只提示下载。模拟器按每个任务的 status_revision 忽略重复和旧通知，内存保留最近256个任务的版本。配置变更通知提示查看配置；上传仍读取最新配置。离线期间遗漏的通知可用 `status 任务号` 通过 HTTP 补查；详细字段见[设备音频分析接入](../../device-recognition.md)。
+上传超时时，先用输出的任务号查询，不要再次执行文件上传以免重复计量。设备 Token 失效时重新启动模拟器。识别结果通过设备现有 MQTT notify topic 自动显示，包含任务号、状态、文字结果及语音状态；Windows 在语音就绪时自动下载并播放，同时提供手动下载命令；其他平台只提示下载。模拟器按每个任务的 status_revision 忽略重复和旧通知，内存保留最近256个任务的版本。配置变更通知提示查看配置；上传仍读取最新配置。离线期间遗漏的通知可用 `status 任务号` 通过 HTTP 补查；详细字段见[设备音频分析接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-recognition.md)。
 
 ### Windows 一次录音识别与自动播放
 
@@ -1184,7 +1191,7 @@ Windows 收到 ready 语音通知后，由后台队列鉴权下载并按 WAV 文
 | 语音（audio） | result=null，内部分析文字用于 TTS；成功后 speech.status=ready | Windows 自动下载播放；其他平台用 `recognize audio 任务号` 下载并手动试听 |
 | 文字＋语音（text_audio） | 先返回文字和 pending 语音状态，随后通知 ready；合成失败仍保留文字 | Windows 等待语音就绪后自动下载播放；其他平台手动下载 |
 
-`queued` 上传响应仅表示受理成功。任务开始后，文字完成、等待语音合成时，父任务保持 `processing`，子项分析状态可以为 `succeeded`；应结合 `speech.status` 判断进度，不要重复上传。最终状态及错误处理见 [接口参考](../../api-reference.md#recognition-task)。
+`queued` 上传响应仅表示受理成功。任务开始后，文字完成、等待语音合成时，父任务保持 `processing`，子项分析状态可以为 `succeeded`；应结合 `speech.status` 判断进度，不要重复上传。最终状态及错误处理见 [接口参考](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md#recognition-task)。
 
 验收时分别选择三种返回方式提交音频，核对文字/语音结果与后台调用记录：仅文字任务应只有 analysis 调用，没有 tts 调用及该任务的 TTS 用量；设备月累计 TTS 用量可能包含其他任务，不能用累计值是否为0判断。每个已受理的测试任务会占用额度。
 

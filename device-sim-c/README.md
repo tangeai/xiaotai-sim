@@ -80,7 +80,7 @@
 - [ ] **异常恢复**：实现网络重连、MQTT token 刷新、服务重新发现、业务超时、SDK 启动失败、队列满、任务异常、迟到回调、看门狗和进程拉起。
 - [ ] **安全与量产**：实现安全注入或加密存储、可验证随机数源、时间防回拨、TLS/CA 更新、日志脱敏、最小权限、固件签名/OTA、弱网与长稳测试、故障注入和量产验收。
 
-逐项实施和验收方法见 [从 Linux C 参考实现进行二次开发](../../device-porting.md)。
+逐项实施和验收方法见 [从 Linux C 参考实现进行二次开发](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-porting.md)。
 
 ## 编译与测试
 
@@ -89,7 +89,7 @@
 ```bash
 sudo apt install libcurl4-openssl-dev libssl-dev libmosquitto-dev libcjson-dev pkg-config
 
-cd thing-connect/device-sim/device-sim-c
+cd device-sim-c
 make WERROR=1
 make WERROR=1 test
 make WERROR=1 framework
@@ -175,9 +175,9 @@ Linux ARM、MIPS 或其他架构必须使用与 CPU、ABI 和 libc 匹配的 TiR
 | `--ca-cert` | `../assets/ca-certificates.crt` | MQTT 与 HTTPS 共用的 CA 证书 |
 | `--insecure` | 关闭 | 禁用 MQTT/HTTPS 证书校验，仅用于隔离测试环境 |
 
-微信 VoIP 显示和分辨率参数通过 `VOIP_SCREEN_WIDTH`、`VOIP_SCREEN_HEIGHT`、`VOIP_VIDEO_RES_MODE`、`VOIP_CAMERA_ROTATION`、`VOIP_DOWN_VIDEO_ROTATION`、`VOIP_ASPECT_RATIO`、`VOIP_OBJECT_FIT`、`VOIP_HOR_MIRROR` 和 `VOIP_VERT_MIRROR` 环境变量配置；其含义见 [微信 VoIP 设备接入](../../device-voip.md#设备侧前提)。`VOIP_DOWN_VIDEO_ROTATION` 默认为 `0`，此时不上传；`1` 输出正向画面，`2` 保留旋转画面。
+微信 VoIP 显示和分辨率参数通过 `VOIP_SCREEN_WIDTH`、`VOIP_SCREEN_HEIGHT`、`VOIP_VIDEO_RES_MODE`、`VOIP_CAMERA_ROTATION`、`VOIP_DOWN_VIDEO_ROTATION`、`VOIP_ASPECT_RATIO`、`VOIP_OBJECT_FIT`、`VOIP_HOR_MIRROR` 和 `VOIP_VERT_MIRROR` 环境变量配置；其含义见 [微信 VoIP 设备接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-voip.md#设备侧前提)。`VOIP_DOWN_VIDEO_ROTATION` 默认为 `0`，此时不上传；`1` 输出正向画面，`2` 保留旋转画面。
 
-实时查看（H5）画布呈现字段通过 `STREAM_ASPECT_RATIO`（正数或 `宽:高`，宽高 1–9999）、`STREAM_OBJECT_FIT`（`fill/contain/cover`）、`STREAM_CAMERA_ROTATION`（`0/90/180/270`）、`STREAM_HOR_MIRROR` 和 `STREAM_VERT_MIRROR`（`true/false`）环境变量配置；均未设置时不上传，H5 使用 16:9 + contain 默认值。含义见 [H5 实时查看与按住说话](../../device-h5-live.md)。
+实时查看（H5）画布呈现字段通过 `STREAM_ASPECT_RATIO`（正数或 `宽:高`，宽高 1–9999）、`STREAM_OBJECT_FIT`（`fill/contain/cover`）、`STREAM_CAMERA_ROTATION`（`0/90/180/270`）、`STREAM_HOR_MIRROR` 和 `STREAM_VERT_MIRROR`（`true/false`）环境变量配置；均未设置时不上传，H5 使用 16:9 + contain 默认值。含义见 [H5 实时查看与按住说话](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-h5-live.md)。
 
 使用 MJPEG 下行并将画面完整缩小到设备屏幕范围：
 
@@ -223,7 +223,7 @@ main.c
 - 失败、拒接、取消、超时、远端挂断统一释放会话所有权并恢复 H5 实时流。
 - MQTT 回调和 SDK 回调不执行阻塞 HTTP、文件 I/O 或线程创建。
 
-以上是参考实现的默认策略，不属于 TiRTC SDK 的强制限制。产品可以按实际资源和交互调整。完整状态和并发处理见 [统一状态机](../../device-session-model.md) 和 [多业务会话仲裁](../../device-session-arbiter.md)。
+以上是参考实现的默认策略，不属于 TiRTC SDK 的强制限制。产品可以按实际资源和交互调整。完整状态和并发处理见 [统一状态机](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-model.md) 和 [多业务会话仲裁](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-arbiter.md)。
 
 ## 媒体能力与限制
 
@@ -321,12 +321,12 @@ call_destroy(call);
 
 不在本 README 中重复维护全部字段定义。实施时按以下顺序查阅：
 
-1. [设备上线与 MQTT](../../device-integration.md)：Report、token、临时和正式 MQTT、Topic、ACK、心跳和 token 过期。
-2. [H5 实时查看与对讲](../../device-h5-live.md)：入站连接、音视频流和 talkback。
-3. [AI 对讲](../../device-ai.md)：AI Token、WHIP、`0x2100` JSON-RPC 和会话事件。
-4. [微信 VoIP](../../device-voip.md)：profile、授权联系人、来电、外呼、拒接和挂断。
-5. [设备互呼](../../device-call.md)：联系人、建房、P2P 建连和房间恢复。
-6. [统一状态机](../../device-session-model.md) 与 [会话竞态仲裁](../../device-session-arbiter.md)：多业务冲突、取消、代次和超时。
+1. [设备上线与 MQTT](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-integration.md)：Report、token、临时和正式 MQTT、Topic、ACK、心跳和 token 过期。
+2. [H5 实时查看与对讲](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-h5-live.md)：入站连接、音视频流和 talkback。
+3. [AI 对讲](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-ai.md)：AI Token、WHIP、`0x2100` JSON-RPC 和会话事件。
+4. [微信 VoIP](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-voip.md)：profile、授权联系人、来电、外呼、拒接和挂断。
+5. [设备互呼](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-call.md)：联系人、建房、P2P 建连和房间恢复。
+6. [统一状态机](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-model.md) 与 [会话竞态仲裁](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-arbiter.md)：多业务冲突、取消、代次和超时。
 
 ## 常见故障与排查
 
@@ -334,9 +334,9 @@ call_destroy(call);
 |------|------------|
 | 建连后随机崩溃，或回调访问无效内存 | 检查传给 SDK 的回调表及上下文是否覆盖整个 SDK 运行期。参考实现由进程级 `tirtc_runtime` 持有回调表；不要把短生命周期的栈变量地址交给异步 SDK。媒体回调的数据在返回前复制到自有队列，不保留 SDK 数据指针。 |
 | 挂断、退出时卡死，或媒体回调停顿 | 检查是否在 SDK 回调中等待线程、执行 HTTP/文件 I/O，或调用断开、停止、反初始化。回调只提交有界事件，清理在控制任务执行，并等待回调和媒体任务退出后再释放上下文。 |
-| 发送媒体报 `-40002 TIRTC_E_INVALID_HANDLE` | 检查 SDK 是否完成启动、连接是否仍属当前会话、对端是否订阅对应媒体。连接初期可在媒体任务中有界等待；断开或代次失效后停止发送，不能对失效句柄无限重试。详见 [实时流排查](../../device-h5-live.md#问题排查)。 |
-| VoIP 报 `-40012` 或签名校验失败 | 检查 `peer_id` 各次复制是否完整，参见 [连接字符串截断](../../device-voip.md#voip-peer-id-truncation)。 |
-| AI 建连成功但没有 `start_session` 响应，或文件发完没有回复 | 检查业务线程是否持续调用 `ai_poll()`、信令响应和上行格式，参见 [AI 排查](../../device-ai.md#问题排查)。 |
+| 发送媒体报 `-40002 TIRTC_E_INVALID_HANDLE` | 检查 SDK 是否完成启动、连接是否仍属当前会话、对端是否订阅对应媒体。连接初期可在媒体任务中有界等待；断开或代次失效后停止发送，不能对失效句柄无限重试。详见 [实时流排查](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-h5-live.md#问题排查)。 |
+| VoIP 报 `-40012` 或签名校验失败 | 检查 `peer_id` 各次复制是否完整，参见 [连接字符串截断](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-voip.md#voip-peer-id-truncation)。 |
+| AI 建连成功但没有 `start_session` 响应，或文件发完没有回复 | 检查业务线程是否持续调用 `ai_poll()`、信令响应和上行格式，参见 [AI 排查](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-ai.md#问题排查)。 |
 | 找不到媒体、CA 或凭证文件 | 默认相对路径以运行目录为基准。从 `device-sim-c/` 启动，或按运行参数显式指定路径；部署时检查文件存在、可读且路径对应实际安装位置。 |
 | MQTT/HTTPS TLS 校验失败，设备无法上线 | 检查 `--ca-cert` 路径、设备时间、服务端证书域名及证书链有效期。随程序分发的 CA 文件需要维护更新；不要把关闭证书校验作为产品修复方式。 |
 | 启动报 `libTiRTC.so` 找不到或架构不匹配 | 检查 SDK 平台、动态库安装路径和 Makefile 的 RPATH 配置；用 `ldd ./device-sim` 查看实际加载路径和缺失依赖。交叉部署需同时匹配 CPU、ABI 和 libc。 |
@@ -348,7 +348,7 @@ call_destroy(call);
 ## 已知运行边界
 
 - VoIP 新来电保存为待接听状态时，`peer_id` 和 `token` 各使用 1024 字节缓冲区（含结尾 `\0`），每个字段最多保存 1023 字节。任一字段超出容量时，程序记录容量不足并拒绝进入待接听状态。这是本机实现容量，不是协议长度上限；产品移植时应检查整条凭证传递链，超长则明确失败或受控扩容。
-- VoIP 建连报 `-40012` 或签名校验失败时，核对凭证完整性及有效性，不能仅凭错误码认定发生截断。缓冲区选择和排查方法见 [VoIP 连接字符串排查](../../device-voip.md#voip-peer-id-truncation)。
+- VoIP 建连报 `-40012` 或签名校验失败时，核对凭证完整性及有效性，不能仅凭错误码认定发生截断。缓冲区选择和排查方法见 [VoIP 连接字符串排查](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-voip.md#voip-peer-id-truncation)。
 - 默认从本目录运行，否则必须显式传入媒体、凭证和 CA 路径。
 - 短暂 MQTT 断线由 libmosquitto 使用当前凭证重连。每台设备启动时随机选择 1 到 4 秒的起始间隔和 60 到 120 秒的上限，间隔按重试次数平方增长，避免 Broker 重启后所有设备同一秒重连。token 过期后，本程序不会在进程内刷新 token 或重建整个运行时。这属于“异常恢复” TODO。
 - Linux 默认适配优先使用 `getrandom()`，再尝试 `/dev/urandom`；两者都失败时随机数请求失败，不使用伪随机 fallback。产品仍必须接入并验证自己的密码学安全随机数源。
@@ -361,12 +361,12 @@ call_destroy(call);
 
 ROOM 复用进程 TiRTC runtime，由会话仲裁器管理：AI、设备通话和微信通话可以抢占 ROOM，结束后 ROOM 读取最新关系再恢复。上行复用所选文件与音频格式，支持 G.711 A-law、PCM、Opus、AMR 的 8/16 kHz 单声道；AAC 不用于多人对讲。成员列表和媒体队列有界，退出、断开或被抢占时清除旧连接状态。
 
-产品通过 `DeviceAdapterV1` 的媒体源与播放 sink 处理 `DEVICE_BUSINESS_ROOM`，通过 `DEVICE_ACTION_ROOM_PTT_DOWN` / `DEVICE_ACTION_ROOM_PTT_UP` 接入本机按键。Linux 默认适配器从文件读取上行，下行不落盘；真实扬声器需要产品 sink。协议、房间容量和部署要求见 [设备多人对讲](../../device-room.md)。
+产品通过 `DeviceAdapterV1` 的媒体源与播放 sink 处理 `DEVICE_BUSINESS_ROOM`，通过 `DEVICE_ACTION_ROOM_PTT_DOWN` / `DEVICE_ACTION_ROOM_PTT_UP` 接入本机按键。Linux 默认适配器从文件读取上行，下行不落盘；真实扬声器需要产品 sink。协议、房间容量和部署要求见 [设备多人对讲](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-room.md)。
 
 
 ## 设备信息与媒体能力上报
 
-统一模拟器取得正式 MQTT token 后，向 device-server 调用 [`POST /v1/device/profile`](../../api-reference.md#post-v1deviceprofile)，一次上报实时查看、设备通话和微信 VoIP 三个场景，同时上报模拟器身份。`hardware.chip_model` 使用 `SDK_PLATFORM` 的目标架构（默认 `x86_64`），`hardware.board_model` 为 `thingconnect-device-sim-c`，`firmware_version` 使用模拟器自身的 SemVer（当前为 `1.0.0`）。这些值明确表示 Linux C 模拟器，不代表真实产品开发板。Web 与微信小程序都从对应场景读取能力；未上报的字段不会从其他场景补值。 `stream` 上报上行音频/视频 `10/11` 和下行音频/视频 `14/15`。未实现的视频能力不因声明 streamid 而启用。
+统一模拟器取得正式 MQTT token 后，向 device-server 调用 [`POST /v1/device/profile`](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md#post-v1deviceprofile)，一次上报实时查看、设备通话和微信 VoIP 三个场景，同时上报模拟器身份。`hardware.chip_model` 使用 `SDK_PLATFORM` 的目标架构（默认 `x86_64`），`hardware.board_model` 为 `thingconnect-device-sim-c`，`firmware_version` 使用模拟器自身的 SemVer（当前为 `1.0.0`）。这些值明确表示 Linux C 模拟器，不代表真实产品开发板。Web 与微信小程序都从对应场景读取能力；未上报的字段不会从其他场景补值。 `stream` 上报上行音频/视频 `10/11` 和下行音频/视频 `14/15`。未实现的视频能力不因声明 streamid 而启用。
 
 上报在启动控制线程执行，单次请求最多 10 秒。网络或服务端暂时失败时按 1 秒、2 秒退避，最多尝试三次；鉴权、解绑和参数错误不重试。上报失败时，模拟器会提示检查 device-server，修复后重新启动即可再次上报。
 

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-c:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux C dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libcurl4-openssl-dev libssl-dev libmosquitto-dev libcjson-dev pkg-config
+      - name: Linux C reference checks
+        working-directory: device-sim-c
+        run: |
+          make WERROR=1 test
+          make WERROR=1 framework
+          make WERROR=1 adapter-template-check
+          ASAN_OPTIONS=detect_leaks=0 make SANITIZE=address,undefined WERROR=1 test
+
+  python-simulator:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: device-sim-py/requirements*.txt
+      - name: Install Python simulator dependencies
+        run: python -m pip install --requirement device-sim-py/requirements-audio.txt
+      - name: Install native AI audio codecs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libopus0 libopencore-amrnb0 libopencore-amrwb0 libvo-amrwbenc0
+      - name: Python simulator tests
+        working-directory: device-sim-py
+        env:
+          TIRTC_SDK_VERSION: 2.5.0
+          PYTHONUTF8: "1"
+          REQUIRE_AI_CODECS: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: python -m unittest discover -p 'test_*.py'

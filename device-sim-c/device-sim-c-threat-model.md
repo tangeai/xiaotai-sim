@@ -10,7 +10,7 @@ root 权限会进一步放大明文凭证文件、可预测临时文件、录音
 
 ## 范围与假设
 
-- 范围：`thing-connect/device-sim/device-sim-c/src/`、`examples/`、`tests/`、`Makefile`，以及运行时链接的仓库内 TiRTC SDK 边界。
+- 范围：`device-sim-c/src/`、`examples/`、`tests/`、`Makefile`，以及运行时链接的仓库内 TiRTC SDK 边界。
 - 目标场景：将 Linux C 参考实现作为量产设备基线，而非仅在隔离开发机运行。
 - 部署假设：设备主动直连公网云端；默认 HTTP 服务发现因产品约束必须保留。
 - 权限假设：按保守解释，设备进程可能以 root 运行，同机可能存在不可信进程；若实际部署保证专用非 root 用户、只读程序目录和无不可信共驻，TM-006、TM-007、TM-010 的可能性可下调。
