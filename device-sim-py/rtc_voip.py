@@ -1166,7 +1166,7 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
                   down_video_format: str | None = None,
                   down_audio_format: str | None = None) -> dict:
     """生成 /v1/device/profile 中的 voip 场景快照。"""
-    camera_rotation = _video_rotation("VOIP_CAMERA_ROTATION", 0)
+    camera_rotation = _video_rotation("VOIP_CAMERA_ROTATION", 270)
     try:
         down_video_rotation = int(os.getenv("VOIP_DOWN_VIDEO_ROTATION", "0"))
     except ValueError:
