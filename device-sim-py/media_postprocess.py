@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -89,8 +90,10 @@ def convert_video_to_mp4(video_path: str, video_format: str,
         command = ["ffmpeg", "-y", "-framerate", "15", "-f", "hevc",
                    "-i", video_path, "-c:v", "copy", "-tag:v", "hvc1", mp4_path]
     elif video_format == "mjpeg":
+        encoder = ("h264_videotoolbox" if sys.platform == "darwin"
+                   and getattr(sys, "frozen", False) else "libx264")
         command = ["ffmpeg", "-y", "-framerate", "15", "-f", "mjpeg",
-                   "-i", video_path, "-c:v", "libx264", "-pix_fmt", "yuv420p", mp4_path]
+                   "-i", video_path, "-c:v", encoder, "-pix_fmt", "yuv420p", mp4_path]
     else:
         warn(f"接收视频格式 {video_format} 暂不支持自动转 MP4")
         return None
