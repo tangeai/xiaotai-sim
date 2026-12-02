@@ -1,5 +1,7 @@
 # 探鸽小钛 · Python 设备模拟器
 
+[中文](README.md) · [English](README.en.md)
+
 用电脑模拟一台小钛设备。启动后可在桌面窗口操作设备，绑定后可在浏览器查看实时音视频。仓库自带 TiRTC SDK 和测试素材，无需开发板。
 
 [打开小钛设备页](https://xiaotai.chat/devices) · [Python 模拟器指南](device-sim-py/README.md)
