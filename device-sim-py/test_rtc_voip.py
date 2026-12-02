@@ -112,7 +112,7 @@ class RtcVoipTests(unittest.TestCase):
         rtc_voip._video_file_path = "video.h264"
 
         with mock.patch.dict(os.environ, {
-            "VOIP_CAMERA_ROTATION": "90",
+            "VOIP_CAMERA_ROTATION": "270",
             "VOIP_DOWN_VIDEO_ROTATION": "1",
             "VOIP_ASPECT_RATIO": "1.7777777778",
             "VOIP_SCREEN_WIDTH": "1024",
@@ -125,7 +125,7 @@ class RtcVoipTests(unittest.TestCase):
                 mock.patch.object(rtc_voip, "_down_video_format", "mjpeg"):
             profile = rtc_voip.build_profile(with_video=True)
 
-        self.assertEqual(profile["camera_rotation"], 90)
+        self.assertEqual(profile["camera_rotation"], 270)
         self.assertEqual(profile["down_video_rotation"], 1)
         self.assertEqual(profile["screen_width"], 1024)
         self.assertEqual(profile["screen_height"], 600)
@@ -140,7 +140,7 @@ class RtcVoipTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"VOIP_PREVIEW_ROTATION": "270"}, clear=True):
             profile = rtc_voip.build_profile(with_video=True)
             self.assertEqual(rtc_voip._video_rotation("VOIP_PREVIEW_ROTATION", 90), 270)
-        self.assertEqual(profile["camera_rotation"], 180)
+        self.assertEqual(profile["camera_rotation"], 90)
         self.assertEqual(profile["object_fit"], "contain")
         self.assertNotIn("down_video_rotation", profile)
 

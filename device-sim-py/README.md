@@ -303,7 +303,7 @@ python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-
 | `VOIP_SCREEN_WIDTH`（环境变量） | `1280` | 设备自身屏幕宽度（像素），与上行视频素材分辨率无关 |
 | `VOIP_SCREEN_HEIGHT`（环境变量） | `720` | 设备自身屏幕高度（像素），与上行视频素材分辨率无关 |
 | `VOIP_VIDEO_RES_MODE`（环境变量） | `auto` | 微信 VoIP 下行视频分辨率模式：`auto/fit_screen/fill_screen`；后两者要求 `--down-video-format mjpeg` 和有效屏幕宽高 |
-| `VOIP_CAMERA_ROTATION`（环境变量） | `180` | 微信端显示设备上行画面的顺时针角度，支持 `0/90/180/270`，随设备能力上报 |
+| `VOIP_CAMERA_ROTATION`（环境变量） | `90` | 微信端显示设备上行画面的顺时针角度，支持 `0/90/180/270`，随设备能力上报 |
 | `VOIP_UPLINK_PIXEL_ROTATION`（环境变量） | `0` | 微信上行摄像头在编码前实际顺时针旋转的角度，支持 `0/90/180/270`。使用此项校正时，`VOIP_CAMERA_ROTATION` 应设为 `0`，避免微信端再次旋转 |
 | `VOIP_PREVIEW_ROTATION`（环境变量） | `90` | 模拟器窗口显示手机画面的顺时针角度，支持 `0/90/180/270` |
 | `VOIP_DOWN_VIDEO_ROTATION`（环境变量） | `0` | 微信下行视频编码方向：`1` 输出正向画面，`2` 保留旋转画面；`0` 时不上传 |
