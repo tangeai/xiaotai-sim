@@ -92,6 +92,7 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 
 | 现象 | 检查 |
 |---|---|
+| macOS 提示无法验证桌面包的开发者 | 见[首次打开 macOS 桌面包](#首次打开-macos-桌面包) |
 | macOS 黑窗或提示系统 Tk 已弃用 | 使用根 README 创建的 `.venv-macos`。检查 `./.venv-macos/bin/python -c 'import sys, tkinter; print(sys.version.split()[0], tkinter.TkVersion)'`，应为 Python 3.10–3.14 和 Tk 8.6 或更新版本 |
 | `No module named pip3` | 使用目标虚拟环境的 Python 执行 `python -m pip install -r requirements.txt` |
 | macOS 无法打开摄像头 | 检查相机权限、`--camera-index` 和 `ffmpeg -version`。退出其他正在使用相机的应用后再启动 |
@@ -132,3 +133,13 @@ python3.12 -m venv .venv-macos-build
 脚本通过包内启动检查后，把 ZIP 和 SHA-256 校验文件写入 `dist/`。完整解压 ZIP 后，Windows 打开 `XiaoTai-Sim.exe` 并保留同目录的配套文件，macOS 打开 `XiaoTai-Sim.app`。
 
 也可以在 GitHub Actions 手动运行 **Desktop packages**，一次构建两个平台。发布已有构建时，由 GitHub Actions 校验并转存到 Release。macOS 发布时同时附上 FFmpeg 源码和构建说明。[打包工作流](../.github/workflows/desktop-packages.yaml) · [正式发布包](https://github.com/tangeai/xiaotai-sim/releases)
+
+#### 首次打开 macOS 桌面包
+
+如果 macOS 提示无法验证开发者或无法检查 App，先确认 ZIP 来自本仓库的 Release。将 ZIP 和同名的 `.sha256` 文件放在同一目录，在该目录运行 `shasum -a 256 -c XiaoTai-Sim-macOS-arm64.zip.sha256`。显示 `OK` 后，可按以下步骤单独允许这个 App 运行。
+
+1. 解压 ZIP，在访达中双击 `XiaoTai-Sim.app`。出现拦截提示后关闭提示。
+2. 打开 **苹果菜单 → 系统设置 → 隐私与安全性**（部分版本显示「隐私与安全」）。向下滚动到「安全性」，在该 App 的提示旁点 **仍要打开**。
+3. 按系统提示验证身份，再点 **打开**。以后可直接双击启动。
+
+如果没看到「仍要打开」，先再次双击 App 触发提示，然后回到设置查看。[Apple 官方图文指引](https://support.apple.com/zh-cn/102445)
