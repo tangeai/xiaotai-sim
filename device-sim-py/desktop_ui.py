@@ -28,7 +28,7 @@ class DeviceWindow:
 
         self.root = root
         self.args = list(args)
-        self.file_media = "--file-media" in args
+        self.file_media = sys.platform.startswith("linux") or "--file-media" in args
         self.messages = queue.Queue(maxsize=512)
         self.video_dir = tempfile.TemporaryDirectory(prefix="xiaotai-video-")
         self.video_path = Path(self.video_dir.name) / "frame.png"

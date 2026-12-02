@@ -7,7 +7,7 @@
 - 设备与设备音视频对讲
 - 设备呼微信小程序 VoIP
 
-直接启动会打开设备窗口，并使用电脑摄像头、麦克风和扬声器。传入 `--file-media` 时，同一个窗口使用仓库自带的模拟音视频文件。WSL 中使用 WSLg 或已配置的图形显示环境。
+直接启动会打开设备窗口。Ubuntu 和 WSL 默认使用仓库自带的模拟音视频文件。Windows 和 macOS 默认使用本机摄像头、麦克风和扬声器，也可以通过 `--file-media` 使用模拟音视频文件。WSL 中使用 WSLg 或已配置的图形显示环境。
 
 ## 快速开始
 
@@ -54,7 +54,7 @@ cd device-sim-py
 sudo apt install -y python3 python3-venv python3-tk
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
-./.venv/bin/python device_sim_main.py --file-media
+./.venv/bin/python device_sim_main.py
 ```
 
 #### macOS
@@ -141,7 +141,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-python device_sim_main.py --file-media --device-id DEV000001 --device-key your-key
+python device_sim_main.py --device-id DEV000001 --device-key your-key
 ```
 
 Linux 文件模式使用本地媒体文件模拟设备采集：VoIP/推流/设备间通话从命令行指定的音频、视频文件循环读取，不访问 PC 麦克风或扬声器。音频支持 `pcm/alaw/amr/opus/aac` 的 `8k/16k` 组合；视频支持 `h264/h265/mjpeg`。
@@ -284,7 +284,7 @@ python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-
 | `--list-audio-devices` | — | 列出设备编号、名称、方向及默认设备后退出 |
 | `--mic-device` | 系统默认 | 配合 `--with-mic` 指定输入设备编号 |
 | `--speaker-device` | 系统默认 | 配合 `--with-mic` 指定输出设备编号 |
-| `--file-media` | 关闭 | 用文件模拟音视频；可在窗口选择素材并重启，也可传 `--up-audio-file` 和 `--up-video-file` |
+| `--file-media` | Linux 默认开启 | 用文件模拟音视频。可在窗口选择素材并重启，也可传 `--up-audio-file` 和 `--up-video-file` |
 | `--with-mic` | — | 使用 PC 麦克风/扬声器；通用参数使用一致的 A-law，AI 可独立覆盖 |
 | `--ai-up-audio-format` | 沿用 `--up-audio-format` | AI 上行编码与采样率；环境变量 `AI_UP_AUDIO_FORMAT` |
 | `--ai-down-audio-format` | 沿用 `--down-audio-format` | AI 下行编码与采样率；环境变量 `AI_DOWN_AUDIO_FORMAT` |

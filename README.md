@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 python device_sim_main.py
 ```
 
-在 Ubuntu x86_64 或 WSL 中使用文件模式，也可以在 Windows 或 macOS 上用它播放固定测试素材。文件模式同样打开桌面窗口。Ubuntu 需要桌面图形环境，WSL 需要 WSLg 或已配置的图形显示环境。
+在 Ubuntu x86_64 或 WSL 中，同一条启动命令会打开桌面窗口，并默认使用仓库里的模拟音视频文件。Ubuntu 需要桌面图形环境，WSL 需要 WSLg 或已配置的图形显示环境。在 Windows 或 macOS 上可加 `--file-media` 使用测试素材。
 
 ```bash
 python device_sim_main.py --file-media

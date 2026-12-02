@@ -161,6 +161,18 @@ class DeviceSimulatorTests(unittest.TestCase):
             audio.assert_called_once_with(None, None)
             camera.assert_called_once_with(0)
 
+    def test_linux_default_uses_bundled_media_without_probing_peripherals(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "platform", "linux"), \
+                mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py"]), \
+                mock.patch.object(device_sim_main, "_find_missing_deps") as dependencies, \
+                mock.patch.object(device_sim_main, "validate_camera_source") as camera, \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                self.assertRaisesRegex(RuntimeError, "discovery"):
+            device_sim_main.main()
+        dependencies.assert_not_called()
+        camera.assert_not_called()
+
     def test_supported_python_versions_are_3_10_through_3_14(self):
         for minor in range(10, 15):
             with self.subTest(minor=minor):

@@ -293,7 +293,7 @@ def main():
     parser.add_argument("--timeout",    default=190, type=int,
                         help="等待绑定超时秒数（默认 190）")
     parser.add_argument("--file-media", action="store_true",
-                        help="使用模拟音视频文件（默认使用电脑外设）")
+                        help="使用模拟音视频文件（Linux 默认；Windows 和 macOS 默认使用外设）")
     parser.add_argument("--with-mic", action="store_true", dest="with_mic",
                         help="使用本机麦克风/扬声器；上下行必须使用相同的 "
                              "alaw_8khz 或 alaw_16khz")
@@ -361,6 +361,8 @@ def main():
         except Exception as exc:
             parser.error(f"无法列出音频设备：{exc}")
         return
+    if sys.platform.startswith("linux"):
+        args.file_media = True
     if args.file_media and is_camera_source(args.up_video_file):
         parser.error("--file-media 需要视频文件路径")
     if args.up_video_file == "audio-only":
