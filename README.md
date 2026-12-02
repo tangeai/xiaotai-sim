@@ -1,21 +1,18 @@
-# xiaotai-sim
+# 探鸽小钛 · 设备模拟器
 
-探鸽小钛的设备端示例：不用开发板，在电脑上模拟一台 TiRTC 音视频设备，接入 [xiaotai-server](https://github.com/tangeai/xiaotai-server) 或官方体验平台 [xiaotai.chat](https://xiaotai.chat)。
+把电脑当作一台小钛音视频设备：在终端启动模拟器，用六位验证码绑定设备，就能在浏览器里看到它发送的测试画面、听到声音。仓库自带测试素材和 TiRTC SDK。首次体验只需要一台电脑和一个可接收邮件的邮箱。
 
-| 目录 | 内容 | 适用场景 |
-|---|---|---|
-| [`device-sim-py/`](device-sim-py/README.md) | Python 设备模拟器，支持 Windows x64、Ubuntu x64、macOS Apple 芯片 | 没有硬件时体验实时音视频、AI 对讲、微信 VoIP、设备互呼和多人对讲 |
-| [`device-sim-c/`](device-sim-c/README.md) | Linux C 参考实现，带 `DeviceAdapterV1` 产品适配层 | 在 Linux 设备上验证协议流程，作为二次开发起点 |
-| `sdk/` | 各平台 TiRTC C SDK 头文件和库 | 两个示例的运行依赖，许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) |
-| `assets/` | 默认测试音视频素材和 CA 证书 | 模拟器默认媒体源 |
-| `scripts/` | 素材生成和环境准备脚本 | 制作自定义测试素材 |
+[打开小钛设备页](https://xiaotai.chat/devices) · [观看模拟器操作演示](https://github.com/user-attachments/assets/80ee6d4c-35dc-4425-813f-476e63ab1b40) · [Python 模拟器指南](device-sim-py/README.md) · [Linux C 开发指南](device-sim-c/README.md)
 
-> [!NOTE]
-> Linux C 参考实现用于展示协议和接入流程，不等于量产固件。量产缺口见 [device-sim-c/README.md](device-sim-c/README.md)；ESP32 开发板固件见 [xiaotai](https://github.com/tangeai/xiaotai)。
+![Windows 上的小钛模拟器与实时音视频体验](device-sim-py/images/win-stream.jpg)
 
-## 快速开始
+## 第一次体验：从终端到浏览器
+
+以下命令适用于 Ubuntu x86_64，使用 CPython **3.10–3.14**。Windows 10/11 x64 和 Apple Silicon Mac 的启动命令见 [Python 模拟器指南](device-sim-py/README.md)。
 
 ```bash
+sudo apt update
+sudo apt install -y git python3 python3-venv
 git clone https://github.com/tangeai/xiaotai-sim.git
 cd xiaotai-sim/device-sim-py
 python3 -m venv .venv
@@ -23,26 +20,28 @@ python3 -m venv .venv
 ./.venv/bin/python device_sim_main.py
 ```
 
-终端显示六位验证码后，在 [xiaotai.chat](https://xiaotai.chat) 登录并输入验证码绑定设备，即可在浏览器里查看测试画面。Windows、macOS 和故障排查见 [Python 模拟器指南](device-sim-py/README.md)。
+1. 保持模拟器运行，找到终端显示的六位绑定码。绑定码过期时，重启模拟器获取新码。
+2. 用邮箱登录[小钛设备页](https://xiaotai.chat/devices)，点击“添加设备”，输入绑定码。模拟器会保存凭证，供下次启动使用。
+3. 在设备列表打开刚绑定的设备，确认浏览器能播放测试视频和音频。默认媒体来自仓库文件。要在 Windows 上传摄像头画面、使用麦克风和扬声器，按 [Windows 外设说明](device-sim-py/README.md)启动。
 
-## 与服务端的关系
+## 接下来可以做什么
 
-| 事实来源 | 位置 |
+| 目标 | 从哪里开始 |
 |---|---|
-| 设备 HTTP / MQTT 协议、字段和错误码 | [xiaotai-server API Reference](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md) |
-| 设备接入流程与各业务信令 | [xiaotai-server 设备接入指南](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-integration.md) 及同目录 `device-*.md` |
-| TiRTC SDK 接口 | `sdk/<平台>/<版本>/include/tirtc/` 头文件 |
+| 在电脑上体验 AI 语音对话、微信 VoIP、设备互呼或多人对讲 | [Python 模拟器的验证场景](device-sim-py/README.md#按验证场景使用)列出各场景的前置条件和终端操作。 |
+| 把音视频接入自己的 Linux 设备 | 先用 [Linux C 参考实现](device-sim-c/README.md)编译并发送文件媒体，再通过 `DeviceAdapterV1` 接入摄像头、麦克风、扬声器和设备身份存储。[设备移植指南](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-porting.md)列出了真机验收项目。 |
+| 在开发板上体验小钛 | 按实物型号到 [xiaotai 固件仓库](https://github.com/tangeai/xiaotai)选择板卡和烧录指南。想先看实机效果，可[观看小钛开发板演示](https://www.bilibili.com/video/BV1JpsP63EhY/)。 |
+| 自建设备服务或实现自己的协议客户端 | [xiaotai-server 部署指南](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/deployment.md)说明如何部署服务。[设备上线指南](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-integration.md)和 [HTTP API](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md)定义绑定、鉴权和信令契约。 |
 
-- `main` 分支跟随 xiaotai-server `main` 分支的设备协议。部署固定版本的服务端时，使用发布时间相近的本仓库提交。
-- 服务端协议变化时，在本仓库同步更新两个示例及测试。
+## 开发与验证
 
-## 测试
+默认音视频和 CA 证书在 [assets/](assets/)，素材工具在 [scripts/](scripts/)。平台库与头文件在 [sdk/](sdk/)，调用 TiRTC 时以对应平台和版本的头文件为准。
 
-| 范围 | 命令 |
+| 实现 | 本地检查 |
 |---|---|
-| Python 模拟器 | 在 `device-sim-py/` 执行 `python -m unittest discover -p 'test_*.py'` |
-| Linux C 参考实现 | 在 `device-sim-c/` 执行 `make WERROR=1 test`；适配接口变化再执行 `make WERROR=1 framework adapter-template-check` |
+| Python | 在 `device-sim-py/` 使用安装依赖的 Python 执行 `python -m unittest discover -p 'test_*.py'`。 |
+| Linux C | 在 `device-sim-c/` 执行 `make WERROR=1 test`。修改适配接口时，再执行 `make WERROR=1 framework adapter-template-check`。 |
 
 ## 许可
 
-源码使用 [MIT License](LICENSE)。`sdk/` 中的 TiRTC 二进制另行授权，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+源码采用 [MIT License](LICENSE)。TiRTC SDK 和其他第三方组件的许可见[第三方声明](THIRD_PARTY_NOTICES.md)。
