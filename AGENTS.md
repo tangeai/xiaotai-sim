@@ -15,6 +15,12 @@
 - 涉及业务互斥、资源抢占、迟到回调或会话代次时，按服务端 `device-session-model.md` 和 `device-session-arbiter.md` 实现。
 - 不提交设备凭证（`device_creds.json`）、令牌、证书私钥或生产配置。
 
+## 分支、PR 与发布
+
+- 从最新的 `origin/main` 创建短期分支，经 PR 和 CI 后 Squash 合并。流程参照 [xiaotai 贡献指南](https://github.com/tangeai/xiaotai/blob/main/CONTRIBUTING.md#分支pr-与发布流程)。
+- 合并后的收尾包含清理分支。确认 PR 已合并并记录被合并的分支提交，检查本地和远端分支有无后续提交。切回并更新 `main`，清理确认已合入的本地分支、远端分支和失效的远端跟踪引用。Squash 合并以 PR 的合并记录和提交为准。
+- 发布已构建的 GitHub Actions 产物时，在 GitHub runner 上校验并转存到 Release。
+
 ## 验证
 
 | 改动范围 | 最低验证 |
