@@ -7,8 +7,7 @@
 - 设备与设备音视频对讲
 - 设备呼微信小程序 VoIP
 
-模拟器默认读取仓库自带的音视频素材，不会使用电脑的摄像头、麦克风或扬声器。
-Windows 可通过 `--with-camera` 使用 PC 摄像头，通过 `--with-mic` 使用麦克风和扬声器。
+直接启动会打开设备窗口，并使用电脑摄像头、麦克风和扬声器。传入 `--file-media` 时，同一个窗口使用仓库自带的模拟音视频文件。WSL 中使用 WSLg 或已配置的图形显示环境。
 
 ## 快速开始
 
@@ -16,12 +15,12 @@ Windows 可通过 `--with-camera` 使用 PC 摄像头，通过 `--with-mic` 使�
 
 - Windows 10/11 x64、Ubuntu x64 或 macOS Apple 芯片
 - CPython **3.10–3.14**
-- 仓库已包含模拟器所需的 TiRTC SDK **2.5.0** 和默认音视频素材
+- 仓库已包含模拟器所需的 TiRTC SDK **2.6.3** 和默认音视频素材
 
 克隆仓库后无需另外下载模拟器 SDK。以 Windows 为例，仓库中应能看到：
 
 ```text
-sdk/windows-x86_64/2.5.0/lib/libTiRTC.dll
+sdk/windows-x86_64/2.6.3/lib/libTiRTC.dll
 ```
 
 Ubuntu 和 macOS 对应目录分别为 `linux-x86_64` 和 `macos-arm64`。
@@ -46,19 +45,16 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe device_sim_main.py
 
-# 可选：使用默认摄像头作为上行视频
-.\.venv\Scripts\python.exe -m pip install -r requirements-camera.txt
-.\.venv\Scripts\python.exe device_sim_main.py --with-camera
 ```
 
 #### Ubuntu
 
 ```bash
 cd device-sim-py
-sudo apt install -y python3 python3-venv
+sudo apt install -y python3 python3-venv python3-tk
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
-./.venv/bin/python device_sim_main.py
+./.venv/bin/python device_sim_main.py --file-media
 ```
 
 #### macOS
@@ -70,11 +66,13 @@ python3 -m venv .venv
 ./.venv/bin/python device_sim_main.py
 ```
 
+Windows 和 macOS 首次使用请允许 Python 或启动它的终端访问相机、麦克风。可用 `python -m tkinter` 检查图形组件；若缺少 Tk，请安装与当前 Python 版本匹配的 Tk 支持。
+
 ### 3. 首次绑定
 
-首次启动不需要填写 `device_id` 或 `device_key`。终端会显示六位验证码和主站注册/登录地址 `https://xiaotai.chat`：
+首次启动不需要填写 `device_id` 或 `device_key`。设备屏幕会显示六位验证码。电脑外设模式通过所选扬声器自动播报，点「重播验证码」可再次收听。文件模式只显示数字。
 
-1. 打开 [TiRTC 体验平台](https://xiaotai.chat) 并登录。
+1. 在模拟器窗口点「打开设备页」并登录。
 2. 输入六位验证码绑定模拟设备。
 3. 绑定成功后，模拟器自动上线并开始发送默认音视频。
 
@@ -82,16 +80,19 @@ python3 -m venv .venv
 
 ### 4. 验证是否跑通
 
-看到“实时流业务已就绪”并进入命令行，表示模拟器已经运行。此时可以：
+窗口显示「在线」后，可以点击设备屏幕或右侧按钮，也可以在「设备命令」中输入下表中的命令。本文后续的终端命令均可在此输入。
 
 | 操作 | 用法 |
 |------|------|
 | 查看实时音视频 | 在体验平台中打开当前设备 |
-| AI 语音对讲 | 输入 `aicall` |
-| 呼叫微信小程序 | 输入 `wxcall` 查看联系人，再输入 `wxcall N` |
-| 呼叫另一台设备 | 输入 `call <device_id> video` |
-| 接听 / 拒接 / 挂断 | 输入 `accept` / `reject` / `hangup` |
+| AI 语音对讲 | `ai-start` 开始，`ai-stop` 结束 |
+| 呼叫微信小程序 | `wechat-call "联系人名称"`，省略名称时呼叫首位微信联系人 |
+| 呼叫另一台设备 | `device-call "联系人名称"` |
+| 接听 / 拒接 / 挂断 | `call-answer` / `reject` / `call-hangup` |
+| 多人对讲 | `room-join 六位房间号 [四位密码]`；用 `room-talk-start` 和 `room-talk-stop` 控制发言 |
 | 查看全部命令 | 输入 `help` |
+
+微信视频接通后，设备屏幕显示手机画面。设备日志中的「微信下行首帧已解码」表示已解出手机视频，「视频帧发送成功 stream=1」表示本地 SDK 已接收上行视频。Web 实时查看使用 11 号视频流，打开或重新进入设备页时可按同一连接的 `hconn` 查找「视频订阅」和「H5 关键帧已发送」。
 
 接收到的音视频保存在 `received/<device_id>/`。先跑通默认配置，再按需阅读下面的详细说明。
 
@@ -124,7 +125,7 @@ python3 device_sim_main.py --device-id DEV000001 --device-key your-key
 Python 3.13 起标准库不再包含 `audioop`；`requirements.txt` 会仅在
 Python 3.13–3.14 下安装兼容包 `audioop-lts`，无需手工处理。
 
-macOS 使用**文件媒体模式**模拟设备采集；`--with-mic` 硬件音频模式仅支持 Windows。
+macOS 默认使用本机外设。要使用文件素材，在启动命令后加 `--file-media`。
 
 可选快捷方式：
 
@@ -135,15 +136,15 @@ macOS 使用**文件媒体模式**模拟设备采集；`--with-mic` 硬件音频
 ### Linux (Ubuntu)
 
 ```bash
-sudo apt install python3 python3-venv
+sudo apt install python3 python3-venv python3-tk
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
-python device_sim_main.py --device-id DEV000001 --device-key your-key
+python device_sim_main.py --file-media --device-id DEV000001 --device-key your-key
 ```
 
-Linux 默认使用本地媒体文件模拟设备采集：VoIP/推流/设备间通话从命令行指定的音频、视频文件循环读取，不访问 PC 麦克风或扬声器。音频支持 `pcm/alaw/amr/opus/aac` 的 `8k/16k` 组合；视频支持 `h264/h265/mjpeg`。
+Linux 文件模式使用本地媒体文件模拟设备采集：VoIP/推流/设备间通话从命令行指定的音频、视频文件循环读取，不访问 PC 麦克风或扬声器。音频支持 `pcm/alaw/amr/opus/aac` 的 `8k/16k` 组合；视频支持 `h264/h265/mjpeg`。
 
 ### Windows
 
@@ -154,7 +155,7 @@ source .venv/Scripts/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 # 文件媒体模式
-python device_sim_main.py --device-id DEV000001 --device-key your-key
+python device_sim_main.py --file-media --device-id DEV000001 --device-key your-key
 
 # 硬件音频（--with-mic）：安装基础依赖和可选声卡依赖
 python -m pip install -r requirements-audio.txt
@@ -168,7 +169,7 @@ python device_sim_main.py --device-id DEV000001 --device-key your-key --with-cam
 `requirements-audio.txt` 和 `requirements-camera.txt` 均包含基础 `requirements.txt`。
 只使用一种 PC 硬件时，安装对应的依赖文件即可；同时使用摄像头和麦克风时，两份都要安装。
 
-Windows 也可使用文件模式；只有显式传入 `--with-mic` 时，Web 对讲下行、VoIP、AI 或设备间通话才使用 PC 扬声器，后三种通话同时使用 PC 麦克风。通用音频参数在此模式下要求上下行同时为 `alaw_8khz` 或同时为 `alaw_16khz`（G.711 A-law、单声道）。AI 可通过专用参数独立选择 PCM、A-law、AMR 或 Opus，见 [AI 独立音频配置](#ai-独立音频配置)。
+默认外设模式使用本机音频进行实时查看、网页对讲和通话。通用音频参数在此模式下要求上下行同时为 `alaw_8khz` 或同时为 `alaw_16khz`（G.711 A-law、单声道）。AI 可通过专用参数独立选择 PCM、A-law、AMR 或 Opus，见 [AI 独立音频配置](#ai-独立音频配置)。
 
 使用 `--with-mic` 时，启动时选择 Windows 默认输入和输出设备，并打印麦克风、扬声器的编号、名称与音频接口。USB 麦克风可作为默认输入设备，也可按编号指定：
 
@@ -182,7 +183,7 @@ Windows 也可使用文件模式；只有显式传入 `--with-mic` 时，Web 对
 
 省略任一设备参数时，该方向使用系统默认设备。指定编号不存在、方向不符或使用不支持的音频接口时，启动会报错，不会改用其他设备。设备编号可能随插拔或重启改变；更换设备或修改系统默认设备后，请重新列出设备并重启模拟器。运行期间不自动切换设备。
 
-显式传入 `--with-camera` 时，实时推流、VoIP 和设备间视频通话使用 `--camera-index` 指定的 PC 摄像头，`--up-video-file` 被摄像头替代。画面统一缩放并编码为 `1280x720`、15fps、H.264 Annex-B；`--up-video-format` 必须为 `h264`。未传 `--with-camera` 时，视频继续从 `--up-video-file` 循环读取，支持 `h264/h265/mjpeg`。
+使用摄像头时，实时推流、VoIP 和设备间视频通话使用 `--camera-index` 指定的 PC 摄像头，`--up-video-file` 被摄像头替代。摄像头输出 15 fps。H5 实时查看和设备互呼使用 1280×720 的 H.264 Annex-B，编码目标 2 Mbit/s；微信通话上行使用 320×240 的 MJPEG，每帧是一张可独立解码的 JPEG，实际码率随画面变化。`--up-video-format` 必须为 `h264`。文件模式下，视频从 `--up-video-file` 循环读取，支持 `h264/h265/mjpeg`。
 
 如果 Windows 环境没有 `python3` 命令，可用 `py -3` 等价执行。
 
@@ -235,21 +236,21 @@ bash ../scripts/gen_assets.sh
 |------|--------|------|
 | 基础 | `paho-mqtt`, `requests` | MQTT 通信、HTTP 请求 |
 | 文件模式 / 素材生成 | `numpy`, `soxr` | PCM 重采样、素材生成 |
-| 可选硬件音频 | `requirements-audio.txt`（`sounddevice`） | Windows 麦克风/扬声器（`--with-mic`） |
-| 可选摄像头视频 | `requirements-camera.txt`（`opencv-python`, `av`） | Windows 摄像头采集和 H.264 编码（`--with-camera`） |
+| 可选硬件音频 | `requirements-audio.txt`（`sounddevice`） | 本机麦克风/扬声器（`--with-mic`） |
+| 可选摄像头视频 | `requirements-camera.txt`（`opencv-python`, `av`） | 电脑摄像头采集和 H.264 编码（`--with-camera`） |
 
 ## 启动方式
 
 ```bash
 # 已绑定设备：启动实时推流，同时监听三类通话
-python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
+python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-key \
   --up-audio-file ../assets/audio.g711a
 
 # 首次上线（未绑定）
 python3 device_sim_main.py --mac AA:BB:CC:DD:EE:FF
 
 # 文件媒体模式
-python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
+python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-key \
   --up-audio-file ../assets/audio.g711a \
   --up-video-file ../assets/video.h264 --down-media-dir ./received
 
@@ -270,7 +271,7 @@ python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
 python3 device_sim_main.py --mac AA:BB:CC:DD:EE:FF
 
 # 2. 已绑定设备，使用默认素材启动
-python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
+python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-key \
   --up-audio-file ../assets/audio.g711a --up-video-file ../assets/video.h264
 ```
 
@@ -283,12 +284,13 @@ python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
 | `--list-audio-devices` | — | 列出设备编号、名称、方向及默认设备后退出 |
 | `--mic-device` | 系统默认 | 配合 `--with-mic` 指定输入设备编号 |
 | `--speaker-device` | 系统默认 | 配合 `--with-mic` 指定输出设备编号 |
-| `--with-mic` | — | Windows 下使用 PC 麦克风/扬声器；通用参数使用一致的 A-law，AI 可独立覆盖 |
+| `--file-media` | 关闭 | 用文件模拟音视频；可在窗口选择素材并重启，也可传 `--up-audio-file` 和 `--up-video-file` |
+| `--with-mic` | — | 使用 PC 麦克风/扬声器；通用参数使用一致的 A-law，AI 可独立覆盖 |
 | `--ai-up-audio-format` | 沿用 `--up-audio-format` | AI 上行编码与采样率；环境变量 `AI_UP_AUDIO_FORMAT` |
 | `--ai-down-audio-format` | 沿用 `--down-audio-format` | AI 下行编码与采样率；环境变量 `AI_DOWN_AUDIO_FORMAT` |
 | `--ai-up-audio-file` | 沿用 `--up-audio-file` | AI 文件模式上行素材；环境变量 `AI_UP_AUDIO_FILE`，麦克风模式忽略 |
 | `AI_CODEC_LIBRARY_DIR`（环境变量） | 系统库搜索路径 | AI 硬件编解码原生库目录 |
-| `--with-camera` | — | Windows 下使用 PC 摄像头替代上行视频文件；输出固定为 720P、15fps、H.264 Annex-B |
+| `--with-camera` | — | 使用 PC 摄像头替代上行视频文件；输出 15 fps；实时查看和设备互呼为 720p H.264，微信通话为 320×240 MJPEG |
 | `--camera-index` | `0` | `--with-camera` 使用的摄像头编号 |
 | `--up-audio-format` | `alaw_8khz` | 上行音频格式 |
 | `--down-audio-format` | `alaw_8khz` | 下行音频格式 |
@@ -330,7 +332,7 @@ VOIP_SCREEN_WIDTH=640 VOIP_SCREEN_HEIGHT=480 VOIP_VIDEO_RES_MODE=fit_screen \
 
 ### 会话冲突与竞态规则
 
-Python 与 C 模拟器统一通过 `SessionArbiter` 仲裁 MQTT、终端和 SDK 回调：
+Python 模拟器通过 `SessionArbiter` 仲裁 MQTT、终端和 SDK 回调：
 
 - H5 实时流是空闲基线；来电仅进入待接状态时仍继续推流。
 - 全局只有一个待接槽位，VoIP/设备来电 first-wins；后来来电直接 busy 拒绝，不能覆盖先到来电。
@@ -361,7 +363,7 @@ Python 与 C 模拟器统一通过 `SessionArbiter` 仲裁 MQTT、终端和 SDK 
 1. 先走设备上线流程，拿到 `mqtt_token` 并建立正式 MQTT 长连接。
 2. 注册四类业务回调并启动进程级 TiRTC runtime。
 3. 激活实时流业务；VoIP、AI、设备互呼按会话仲裁结果临时切换。
-4. 进入终端交互模式，等待你输入命令。
+4. 在设备窗口接收操作和命令。
 
 终端常用命令：
 
@@ -406,14 +408,13 @@ Python 与 C 模拟器统一通过 `SessionArbiter` 仲裁 MQTT、终端和 SDK 
 启动命令：
 
 ```bash
-python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
+python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-key \
   --up-audio-file ../assets/audio.g711a \
   --up-video-file ../assets/video.h264 \
   --up-video-format h264
 ```
 
-Windows 需要让 Web 对讲声音从电脑扬声器播放时，在命令末尾增加
-`--with-mic --up-audio-format alaw_8khz --down-audio-format alaw_8khz`。
+如需验证电脑摄像头、麦克风和扬声器，直接运行 `python device_sim_main.py`。
 
 操作步骤：
 
@@ -438,7 +439,7 @@ Windows 需要让 Web 对讲声音从电脑扬声器播放时，在命令末尾�
 启动命令：
 
 ```bash
-python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
+python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-key \
   --up-audio-file ../assets/audio.g711a \
   --up-audio-format alaw_8khz \
   --up-video-file audio-only
@@ -462,7 +463,7 @@ python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
 启动命令：
 
 ```bash
-python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
+python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-key \
   --up-audio-file ../assets/audio.g711a \
   --up-audio-format alaw_8khz \
   --up-video-file ../assets/video.h264 \
@@ -487,7 +488,7 @@ python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
 `h264 + amr_wb` 示例：
 
 ```bash
-python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
+python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-key \
   --up-audio-file ../assets/number.amr_wb \
   --up-audio-format amr_wb \
   --up-video-file ../assets/video_h264_annexb_1280x720_15fps_10s_150frames.h264 \
@@ -497,7 +498,7 @@ python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
 `mjpeg + opus_16khz` 示例：
 
 ```bash
-python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
+python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-key \
   --up-audio-file ../assets/number.opus_16khz \
   --up-audio-format opus_16khz \
   --up-video-file ../assets/video_mjpeg_640x480_8fps_10s_80frames.mjpeg \
@@ -518,7 +519,7 @@ python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
 文件模式启动命令：
 
 ```bash
-python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
+python3 device_sim_main.py --file-media --device-id DEV000001 --device-key your-key \
   --up-audio-file ../assets/audio.g711a \
   --up-audio-format alaw_8khz \
   --down-audio-format alaw_8khz \
@@ -546,7 +547,7 @@ python3 device_sim_main.py --device-id DEV000001 --device-key your-key \
 启动命令示例：
 
 ```bash
-python3 device_sim_main.py --device-id DEV_A --device-key key-a \
+python3 device_sim_main.py --file-media --device-id DEV_A --device-key key-a \
   --up-audio-file ../assets/number.opus_16khz \
   --up-audio-format opus_16khz \
   --up-video-file ../assets/video.h264 \
@@ -554,7 +555,7 @@ python3 device_sim_main.py --device-id DEV_A --device-key key-a \
 ```
 
 ```bash
-python3 device_sim_main.py --device-id DEV_B --device-key key-b \
+python3 device_sim_main.py --file-media --device-id DEV_B --device-key key-b \
   --up-audio-file ../assets/number.opus_16khz \
   --up-audio-format opus_16khz \
   --up-video-file ../assets/video.h264 \
@@ -605,7 +606,7 @@ device-sim-py/
 ├── device_flow.py         # 设备上线协议（HTTP + MQTT + HMAC 签名）
 ├── tirtc_sdk.py           # TiRTC SDK ctypes 绑定
 ├── audio_device.py        # 跨平台音频设备（麦克风/扬声器）
-├── camera_video_source.py # Windows 摄像头采集与 H.264 编码
+├── camera_video_source.py # 电脑摄像头采集与 H.264 编码
 ├── rtc_echo_gate.py       # 回声门控（替代 AEC，远端有声时衰减麦克风）
 ├── alaw.py                # G.711 A-law 编解码
 ├── media_source.py        # Annex-B H.264 帧级读取
@@ -904,7 +905,7 @@ python device_sim_main.py --with-mic --ai-up-audio-format amr_nb --ai-down-audio
 文件模式示例：
 
 ```bash
-python3 device_sim_main.py --ai-up-audio-format pcm_s16le_16khz --ai-up-audio-file ./speech-16k.pcm --ai-down-audio-format alaw_8khz
+python3 device_sim_main.py --file-media --ai-up-audio-format pcm_s16le_16khz --ai-up-audio-file ./speech-16k.pcm --ai-down-audio-format alaw_8khz
 ```
 
 文件模式不进行实时编码，素材必须匹配指定格式。PCM 为无头 S16LE，A-law 为裸数据，AMR 为带标准文件头的 `.amr`/`.awb`，Opus 为 Ogg/Opus。AI 上行格式与通用格式不同时必须显式提供 `--ai-up-audio-file`，防止将默认 A-law 文件当作其他编码发送。文件模式无需安装本节的原生 codec 库；下行录音转换仍使用 FFmpeg。
@@ -1099,7 +1100,7 @@ WHIP 连接成功后需等 ~300ms KCP 握手再发 `start_session`。
 6. **H.264 必须重新编码**：`-c copy` 会造成 SPS/PPS 缺失、B 帧残留。
 7. **SDK 生命周期属于进程级 runtime**：只在进程启动时 Init/Start，业务切换不 Stop/Uninit，进程退出时才 Stop/Uninit。
 8. **扬声器外放时有回声**：将电脑音量调到 ~15%，程序启动时会提示。
-9. **摄像头无法打开**：确认只在 Windows 使用 `--with-camera`，检查 Windows“相机隐私设置”是否允许桌面应用访问，并用 `--camera-index 1` 等编号选择其他摄像头。
+9. **摄像头无法打开**：检查系统相机权限是否允许当前应用访问，并用 `--camera-index 1` 等编号选择其他摄像头。
 
 ## 多人对讲
 
@@ -1156,7 +1157,7 @@ recognize audio sim_上传时输出的任务号
 ffmpeg -i input.mp3 -t 10 -ac 1 -ar 16000 -c:a pcm_s16le -f s16le crying.pcm
 ```
 
-上传超时时，先用输出的任务号查询，不要再次执行文件上传以免重复计量。设备 Token 失效时重新启动模拟器。识别结果通过设备现有 MQTT notify topic 自动显示，包含任务号、状态、文字结果及语音状态；Windows 在语音就绪时自动下载并播放，同时提供手动下载命令；其他平台只提示下载。模拟器按每个任务的 status_revision 忽略重复和旧通知，内存保留最近256个任务的版本。配置变更通知提示查看配置；上传仍读取最新配置。离线期间遗漏的通知可用 `status 任务号` 通过 HTTP 补查；详细字段见[设备音频分析接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-recognition.md)。
+上传超时时，先用输出的任务号查询，不要再次执行文件上传以免重复计量。设备 Token 失效时重新启动模拟器。识别结果通过设备现有 MQTT notify topic 自动显示，包含任务号、状态、文字结果及语音状态；Windows 外设模式在语音就绪时自动下载并播放，同时提供手动下载命令；其他平台只提示下载。模拟器按每个任务的 status_revision 忽略重复和旧通知，内存保留最近256个任务的版本。配置变更通知提示查看配置；上传仍读取最新配置。离线期间遗漏的通知可用 `status 任务号` 通过 HTTP 补查；详细字段见[设备音频分析接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-recognition.md)。
 
 ### Windows 一次录音识别与自动播放
 
@@ -1177,7 +1178,7 @@ recognize record
 
 录音期间暂停实时流并独占媒体资源，已有通话、多人对讲或待接来电时不启动录音；录音结束、取消或失败后释放麦克风并恢复实时流。输入 exit 或 Ctrl+C 可取消未完成录音，未完整录制时不上传。上传后等待 MQTT 异步结果；请求超时后只补查原任务，不自动重新采集或重复上传。
 
-Windows 收到 ready 语音通知后，由后台队列鉴权下载并按 WAV 文件头播放，扬声器复用通话模块的设备打开逻辑，必要时适配声卡原生采样率，不在 MQTT 回调里等待网络或声卡。同一运行周期内保留最近512个已播放子项标识，重复通知不会再次播放；文件保存在 `--down-media-dir/<device_id>/recognition/`。队列最多等待32项，媒体资源忙时等待最多120秒，超时、队列满或下载/播放失败时提示手动下载，不打断已有会话。播放期间暂停实时流，结束后恢复；退出时取消待播放任务并关闭声卡。
+Windows 外设模式收到 ready 语音通知后，由后台队列鉴权下载并按 WAV 文件头播放，扬声器复用通话模块的设备打开逻辑，必要时适配声卡原生采样率，不在 MQTT 回调里等待网络或声卡。同一运行周期内保留最近512个已播放子项标识，重复通知不会再次播放；文件保存在 `--down-media-dir/<device_id>/recognition/`。队列最多等待32项，媒体资源忙时等待最多120秒，超时、队列满或下载/播放失败时提示手动下载，不打断已有会话。播放期间暂停实时流，结束后恢复；退出时取消待播放任务并关闭声卡。
 
 仅文字类型不触发播放。Linux/macOS 的 `recognize record` 会提示不支持，PCM/WAV 文件上传和手动下载仍可使用。该指令是 Python 模拟器的终端输入，不是新增物理 UART 驱动；Linux C 示例不受影响。
 
@@ -1188,7 +1189,7 @@ Windows 收到 ready 语音通知后，由后台队列鉴权下载并按 WAV 文
 | 配置 | 预期结果 | 模拟器操作 |
 |---|---|---|
 | 文字（text） | result 有文字，speech.status=skipped；不调用 TTS | 查看异步结果即可，不需要下载音频 |
-| 语音（audio） | result=null，内部分析文字用于 TTS；成功后 speech.status=ready | Windows 自动下载播放；其他平台用 `recognize audio 任务号` 下载并手动试听 |
+| 语音（audio） | result=null，内部分析文字用于 TTS；成功后 speech.status=ready | Windows 外设模式自动下载播放；其他平台用 `recognize audio 任务号` 下载并手动试听 |
 | 文字＋语音（text_audio） | 先返回文字和 pending 语音状态，随后通知 ready；合成失败仍保留文字 | Windows 等待语音就绪后自动下载播放；其他平台手动下载 |
 
 `queued` 上传响应仅表示受理成功。任务开始后，文字完成、等待语音合成时，父任务保持 `processing`，子项分析状态可以为 `succeeded`；应结合 `speech.status` 判断进度，不要重复上传。最终状态及错误处理见 [接口参考](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md#recognition-task)。
@@ -1204,6 +1205,6 @@ Windows 收到 ready 语音通知后，由后台队列鉴权下载并按 WAV 文
 | 语音 failed/unknown | 查看 speech.error；unknown 时补查原任务，不重新上传触发重复调用 |
 | 重连后没有历史结果 | 模拟器不自动补查；使用已记录的 request_id 查询原任务 |
 
-模拟器自动展示 MQTT 结果；Windows 自动下载、播放就绪语音。单元测试不包含真实 SDK、硬件扬声器、Broker 或千问网络调用；实际消息收发和播放应单独验收。
+模拟器自动展示 MQTT 结果；Windows 外设模式自动下载、播放就绪语音。单元测试不包含真实 SDK、硬件扬声器、Broker 或千问网络调用；实际消息收发和播放应单独验收。
 
 识别任务输出中的 `name` 保留发布版本名称，`overall_status` 表示该类型整体进度；`status` 仍只表示分析阶段。模拟器显示 HTTP/MQTT 返回的完整任务，按任务版本过滤重复与迟到通知，并只在 `speech.status=ready` 时安排语音处理。旧服务缺少扩展字段时仍可接收结果和下载就绪语音。

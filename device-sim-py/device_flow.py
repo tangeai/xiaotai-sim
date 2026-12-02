@@ -471,12 +471,14 @@ def connect_mqtt_blocking(broker_host: str, broker_port: int,
     cmd_topic    = f"device/{client_id}/cmd"
     notify_topic = f"device/{client_id}/notify"
     hb_topic     = f"device/{client_id}/up"
+    from desktop_events import emit
     _own_stop    = stop_event is None
     if _own_stop:
         stop_event = threading.Event()
 
     def on_connect(client, userdata, flags, rc, props=None):
         if rc == 0:
+            emit(online=True, device=device_id)
             _ok(f"步骤 2/4  MQTT 正式连接成功  ClientID={client_id}")
             client.subscribe(cmd_topic, qos=1)
             client.subscribe(notify_topic, qos=1)
@@ -492,6 +494,7 @@ def connect_mqtt_blocking(broker_host: str, broker_port: int,
     def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
         # paho-mqtt Callback API v2 passes the reason code as the fifth
         # callback argument; DisconnectFlags does not contain it.
+        emit(online=False)
         rc = _mqtt_reason_value(reason_code)
         if stop_event.is_set():
             return

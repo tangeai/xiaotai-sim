@@ -55,7 +55,7 @@ class DeviceSimulatorTests(unittest.TestCase):
 
     def test_ai_file_format_override_requires_matching_file(self):
         with mock.patch.object(device_sim_main.sys, "argv", [
-                "device_sim_main.py", "--ai-up-audio-format", "pcm_16k"]), \
+                "device_sim_main.py", "--file-media", "--ai-up-audio-format", "pcm_16k"]), \
                 redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
             device_sim_main.main()
         self.assertIn("--ai-up-audio-file", error.getvalue())
@@ -67,7 +67,7 @@ class DeviceSimulatorTests(unittest.TestCase):
             with open(audio, "wb") as target:
                 target.write(bytes(160))
             with mock.patch.object(device_sim_main.sys, "argv", [
-                    "device_sim_main.py", "--ai-down-audio-format", "pcm_8k",
+                    "device_sim_main.py", "--file-media", "--ai-down-audio-format", "pcm_8k",
                     "--up-audio-file", audio, "--up-video-file", "",
                     "--down-media-dir", root]), \
                     mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery reached")):
@@ -83,11 +83,11 @@ class DeviceSimulatorTests(unittest.TestCase):
         discovery.assert_not_called()
 
     def test_audio_selection_requires_hardware_mode(self):
-        with mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py", "--mic-device", "1"]), \
+        with mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py", "--file-media", "--mic-device", "1"]), \
                 redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as raised:
             device_sim_main.main()
         self.assertEqual(raised.exception.code, 2)
-        self.assertIn("--with-mic", error.getvalue())
+        self.assertIn("--file-media", error.getvalue())
 
     def test_without_mic_does_not_probe_audio_dependencies(self):
         stderr = io.StringIO()
@@ -147,20 +147,19 @@ class DeviceSimulatorTests(unittest.TestCase):
         self.assertIn("requirements-camera.txt", stderr.getvalue())
         self.assertIn("opencv-python", stderr.getvalue())
 
-    def test_with_camera_is_rejected_outside_windows(self):
-        stderr = io.StringIO()
-        with mock.patch.object(device_sim_main.sys, "platform", "linux"), \
-                mock.patch.object(
-                    device_sim_main.sys,
-                    "argv",
-                    ["device_sim_main.py", "--with-camera"],
-                ), \
-                redirect_stderr(stderr), \
-                self.assertRaises(SystemExit) as raised:
-            device_sim_main.main()
-
-        self.assertEqual(raised.exception.code, 2)
-        self.assertIn("仅支持 Windows", stderr.getvalue())
+    def test_default_desktop_validates_microphone_and_camera_on_both_platforms(self):
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform), mock.patch.object(device_sim_main.sys, "platform", platform), \
+                    mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py"]), \
+                    mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
+                    mock.patch.dict("sys.modules", {"rtc_ai_hw": mock.Mock()}), \
+                    mock.patch("audio_device.configure_audio_devices") as audio, \
+                    mock.patch.object(device_sim_main, "validate_camera_source") as camera, \
+                    mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                    self.assertRaisesRegex(RuntimeError, "discovery"):
+                device_sim_main.main()
+            audio.assert_called_once_with(None, None)
+            camera.assert_called_once_with(0)
 
     def test_supported_python_versions_are_3_10_through_3_14(self):
         for minor in range(10, 15):

@@ -8,7 +8,6 @@ import time
 import unittest
 from unittest import mock
 
-os.environ.setdefault("TIRTC_SDK_VERSION", "2.5.0")
 
 import rtc_voip
 
@@ -146,6 +145,63 @@ class RtcVoipTests(unittest.TestCase):
             profile = rtc_voip.build_profile(with_video=False)
         self.assertNotIn("down_video_rotation", profile)
 
+    def test_prewarmed_keyframe_waits_for_answer_and_is_discarded_on_cancel(self):
+        for answered in (False, True):
+            with self.subTest(answered=answered):
+                prepared = threading.Event()
+                stop = threading.Event()
+                reader = mock.Mock()
+                reader.next_frame.return_value = (b"keyframe", True)
+                def logged(message):
+                    if "关键帧已准备" in message:
+                        prepared.set()
+                def send(*args):
+                    stop.set()
+                    return 8
+                with mock.patch.object(rtc_voip, "_stream_stop", stop), \
+                        mock.patch.object(rtc_voip, "_session_state", "CONNECTING"), \
+                        mock.patch.object(rtc_voip, "_active_hconn", 123), \
+                        mock.patch.object(rtc_voip, "_media_start_ms", int(time.monotonic() * 1000)), \
+                        mock.patch.object(rtc_voip, "_info", side_effect=logged), \
+                        mock.patch.object(rtc_voip, "open_video_source", return_value=reader), \
+                        mock.patch.object(rtc_voip.sdk, "TiRtcSendVideoStream", side_effect=send) as submit:
+                    worker = threading.Thread(target=rtc_voip._video_stream_worker,
+                                              args=(123, "camera://0"), kwargs={"prewarm": True})
+                    worker.start()
+                    try:
+                        self.assertTrue(prepared.wait(1))
+                        submit.assert_not_called()
+                    finally:
+                        with rtc_voip._media_ready:
+                            rtc_voip._session_state = "IN_CALL" if answered else "DISCONNECTING"
+                            rtc_voip._media_ready.notify_all()
+                        worker.join(2)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(submit.call_count, int(answered))
+                    reader.next_frame.assert_called_once_with(force_key=True)
+                    reader.close.assert_called_once()
+
+    def test_voip_camera_keyframe_uses_wechat_stream(self):
+        stop = threading.Event()
+        reader = mock.Mock()
+        reader.next_frame.return_value = (b"h264", True)
+        def send(conn, info, data):
+            if submit.call_count == 1:
+                return 0
+            stop.set()
+            self.assertGreaterEqual(info._obj.ts, 2900)
+            self.assertEqual(info._obj.stream_id, 1)
+            self.assertEqual(info._obj.flags, rtc_voip.TIRTC_FRAME_FLAG_KEY_FRAME)
+            return 4
+        with mock.patch.object(rtc_voip, "_stream_stop", stop), \
+                mock.patch.object(rtc_voip.time, "monotonic", return_value=12.9), \
+                mock.patch.object(rtc_voip, "open_video_source", return_value=reader) as opened, \
+                mock.patch.object(rtc_voip.sdk, "TiRtcSendVideoStream", side_effect=send) as submit:
+            rtc_voip._video_stream_worker(123, "camera://0", media_start_ms=10000)
+        opened.assert_called_once_with("camera://0", "h264", profile=(320, 240, 200000))
+        self.assertEqual(submit.call_count, 2)
+        self.assertEqual(reader.next_frame.call_args_list, [mock.call(force_key=True)] * 2)
+
     def test_start_session_waits_for_0x2000_before_starting_audio_and_video_threads(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)  # After tearDown closes receive files on Windows.
@@ -192,7 +248,13 @@ class RtcVoipTests(unittest.TestCase):
             self.assertIsNotNone(rtc_voip._connect_timer)
             self.assertEqual(thread_ctor.call_count, 0)
 
-            rtc_voip._start_media_threads(0x1234)
+            with mock.patch.object(rtc_voip.sdk, "TiRtcSubscribeVideo", return_value=0) as subscribe, \
+                    mock.patch.object(rtc_voip.sdk, "TiRtcSendCommand", return_value=0) as command:
+                rtc_voip._start_media_threads(0x1234)
+
+            self.assertEqual(subscribe.call_args.args[1], 1)
+            self.assertEqual(command.call_args.args[1] & 0xffff, 0x1105)
+            self.assertEqual(command.call_args.args[2]._obj.value, 1)
             self.assertEqual(rtc_voip._session_state, "IN_CALL")
             self.assertIsNotNone(rtc_voip._stream_thread)
             self.assertTrue(rtc_voip._stream_thread.started)

@@ -5,7 +5,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-os.environ.setdefault("TIRTC_SDK_VERSION", "2.5.0")
 
 from media_file_reader import AudioFileReader, VideoFileReader
 import media_source

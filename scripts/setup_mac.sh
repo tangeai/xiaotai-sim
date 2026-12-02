@@ -94,6 +94,6 @@ echo -e "${GREEN}═════════════════════
 echo ""
 echo "激活虚拟环境后运行:"
 echo "  source venv/bin/activate"
-echo "  # 如需 Windows 同类的麦克风/扬声器硬件链路，再额外安装: pip install sounddevice"
+echo "  # 文件模式请在启动命令后添加 --file-media"
 echo "  python3 device-sim-py/device_sim_main.py --endpoint=http://ep-open.tangeopen.com"
 echo ""

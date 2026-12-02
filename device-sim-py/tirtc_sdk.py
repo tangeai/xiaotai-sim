@@ -14,11 +14,11 @@ import os
 import platform
 import sys
 
-DEFAULT_SDK_VERSION = "2.5.0"
+from sdk_version import DEFAULT_SDK_VERSION
 
 # ── 加载动态库 ────────────────────────────────────────────────────────────
 # 目录布局: sdk/<platform>/<version>/{include,lib}/
-# 默认固定使用 2.5.0；也允许调用方通过 TIRTC_SDK_VERSION 显式覆盖。
+# 默认使用平台随附的版本；也允许调用方通过 TIRTC_SDK_VERSION 显式覆盖。
 _DIR = os.path.dirname(os.path.abspath(__file__))
 # PyInstaller frozen: 库已解压到 sys._MEIPASS/<platform>/<version>/lib
 _SDK_ROOT = getattr(sys, "_MEIPASS", None) or os.path.join(_DIR, "..", "sdk")

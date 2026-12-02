@@ -58,6 +58,7 @@ class _StreamConnection:
     talkback_subscribed: bool = False
     talkback_video_subscribed: bool = False
     video_waiting_for_key_frame: bool = False
+    received_video_subscription: bool = False
     consecutive_send_failures: int = 0
 
 # ── 模块状态 ──────────────────────────────────────────────────────────────────
@@ -67,6 +68,7 @@ _stop_event   = threading.Event()
 _connections: dict[int, _StreamConnection] = {}
 _active_thread: threading.Thread | None = None
 _force_key_frame = threading.Event()
+_live_video = False
 _force_key_lock = threading.Lock()
 _media_factory: "Callable[[], MediaSource] | None" = None
 
@@ -376,7 +378,9 @@ def _now_ms() -> int:
 
 
 def _stream_worker(source: MediaSource) -> None:
-    global _active_thread
+    global _active_thread, _live_video
+    _live_video = getattr(source, "live_video", False) is True
+    live_audio = getattr(source, "live_audio", False) is True
     _log("共享推流线程启动")
 
     has_video = source.has_video()
@@ -419,6 +423,8 @@ def _stream_worker(source: MediaSource) -> None:
                 if rc >= 0:
                     connection.consecutive_send_failures = 0
                     if is_video and is_key_frame:
+                        if connection.video_waiting_for_key_frame:
+                            _info(f"H5 关键帧已发送 hconn={hconn_val:#x} stream={fi.stream_id} bytes={fi.length}")
                         connection.video_waiting_for_key_frame = False
                 elif rc not in (
                         TIRTC_E_BUSY, TIRTC_E_INVALID_HANDLE,
@@ -530,8 +536,8 @@ def _stream_worker(source: MediaSource) -> None:
             # track is being viewed.  H5 commonly subscribes video first and
             # audio later; pausing the unrequested reader would make its
             # content start behind the already-playing track even if PTS match.
-            audio_clock_enabled = True
-            video_clock_enabled = has_video
+            audio_clock_enabled = audio_enabled or not live_audio
+            video_clock_enabled = has_video and (video_enabled or not _live_video)
             elapsed = _now_ms() - wall_start_ms
             if audio_clock_enabled and not audio_was_enabled:
                 audio_pts_ms = max(audio_pts_ms, elapsed)
@@ -542,15 +548,15 @@ def _stream_worker(source: MediaSource) -> None:
             audio_was_enabled = audio_clock_enabled
             video_was_enabled = video_clock_enabled
             target_pts = (
-                min(audio_pts_ms, video_pts_ms)
-                if video_clock_enabled else audio_pts_ms
+                min(audio_pts_ms if audio_clock_enabled else float("inf"),
+                    video_pts_ms if video_clock_enabled else float("inf"))
             )
             wait_ms    = target_pts - elapsed
             if wait_ms > 2:
                 time.sleep(wait_ms / 1000.0)
                 continue
 
-            if not video_clock_enabled or audio_pts_ms <= video_pts_ms:
+            if audio_clock_enabled and (not video_clock_enabled or audio_pts_ms <= video_pts_ms):
                 if not _send_audio(audio_targets):
                     break
             else:
@@ -561,6 +567,7 @@ def _stream_worker(source: MediaSource) -> None:
         with _state_lock:
             if _active_thread is threading.current_thread():
                 _active_thread = None
+            _live_video = False
         _log("共享推流线程退出")
 
 
@@ -620,21 +627,24 @@ def _build_callbacks() -> TIRTCCALLBACKS:
             _schedule_disconnect_after_callback(hconn_val)
 
 
+    def remove_viewer(hconn_val):
+        with _state_lock:
+            connection = _connections.pop(hconn_val, None)
+        if connection is not None and not connection.received_video_subscription:
+            _info(f"H5 连接结束前未收到视频订阅 hconn={hconn_val:#x} stream={VIDEO_STREAM_ID}")
+        _schedule_flush_talkback_if_unused()
+
     def on_conn_error(hconn, error):
         _log(f"on_conn_error: 连接错误 hconn={ctypes.cast(hconn, ctypes.c_void_p).value:#x} error={error}")
         hconn_val = ctypes.cast(hconn, ctypes.c_void_p).value
         _err(f"连接错误 hconn={hconn_val:#x}: {sdk.TiRtcGetErrorStr(error).decode()}")
-        with _state_lock:
-            _connections.pop(hconn_val, None)
-        _schedule_flush_talkback_if_unused()
+        remove_viewer(hconn_val)
         _schedule_disconnect_after_callback(hconn_val)
 
     def on_disconnected(hconn):
         _log(f"on_disconnected: 连接已断开 hconn={ctypes.cast(hconn, ctypes.c_void_p).value:#x}")
         hconn_val = ctypes.cast(hconn, ctypes.c_void_p).value
-        with _state_lock:
-            _connections.pop(hconn_val, None)
-        _schedule_flush_talkback_if_unused()
+        remove_viewer(hconn_val)
 
     def on_audio(hconn, pFi, data):
         if not data:
@@ -706,7 +716,7 @@ def _build_callbacks() -> TIRTCCALLBACKS:
                 for item in _connections.values()
             )
         if (accepted and stream_id == VIDEO_STREAM_ID and
-                video_subscribers == 1):
+                (video_subscribers == 1 or _live_video)):
             _request_key_frame()
 
     def on_subscribe_video(hconn, stream_id):
@@ -720,9 +730,10 @@ def _build_callbacks() -> TIRTCCALLBACKS:
                 for item in _connections.values()
             )
             if accepted:
+                connection.received_video_subscription = True
                 connection.send_video_subscribed = True
                 connection.video_waiting_for_key_frame = True
-        if accepted and not media_was_active:
+        if accepted and (_live_video or not media_was_active):
             # H5 attaches/subscribes only after connect() resolves, so the
             # IDR sent at connection acceptance may already be gone.
             _request_key_frame()

@@ -19,6 +19,7 @@ except ImportError:
     soxr = None
     HAS_SOXR = False
 
+import desktop_sound
 import queue
 import sys
 import threading
@@ -372,7 +373,7 @@ class MicCapture:
             self._pcm_pending.extend(pcm.tobytes())
         raw = bytes(self._pcm_pending[:self._packet_bytes])
         del self._pcm_pending[:self._packet_bytes]
-        return raw
+        return desktop_sound.microphone_pcm(raw)
 
     def close(self):
         self._pcm_pending.clear()
@@ -489,7 +490,7 @@ class SpeakerPlayback:
                     self._resampler = None
                     self._current_source_rate = None
                 try:
-                    self._stream.write(data)
+                    self._stream.write(desktop_sound.speaker_pcm(data))
                     self._written_samples += len(data) // 2
                     self._written_frames += 1
                     if self._diagnostic and time.monotonic() >= self._next_diagnostic:

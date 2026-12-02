@@ -10,6 +10,7 @@ from __future__ import annotations
 start_session() 的 audio_file 参数保留但忽略。
 """
 
+import desktop_sound
 import audioop
 import ctypes
 import json
@@ -653,7 +654,7 @@ def _mic_stream_worker(hconn_val: int, generation: int) -> None:
                 if overflowed:
                     _warn("麦克风输入溢出")
 
-                raw = bytes(pkt)
+                raw = desktop_sound.microphone_pcm(bytes(pkt))
                 if actual != SAMPLE_RATE:
                     raw, capture_resample_state = audioop.ratecv(
                         raw, 2, CHANNELS, actual, SAMPLE_RATE,
@@ -796,7 +797,7 @@ def _speaker_play_worker(generation: int) -> None:
                     playback_resample_state = None
                     playback_resample_rates = None
                 if data:
-                    spk.write(data)
+                    spk.write(desktop_sound.speaker_pcm(data))
     except Exception:
         _media_failed(generation, "AI 扬声器播放失败，请检查设备后重新发起对话")
     finally:

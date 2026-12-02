@@ -2,6 +2,7 @@
 
 from fractions import Fraction
 from types import SimpleNamespace
+import sys
 import time
 import unittest
 
@@ -151,7 +152,7 @@ class CameraVideoSourceTests(unittest.TestCase):
 
         self.assertTrue(payload.startswith(b"\x00\x00\x00\x01\x65"))
         self.assertTrue(is_key)
-        self.assertEqual(cv2.open_args, (1, cv2.CAP_DSHOW))
+        self.assertEqual(cv2.open_args, (1, cv2.CAP_DSHOW if sys.platform == "win32" else None))
         self.assertEqual(codec.width, CAMERA_WIDTH)
         self.assertEqual(codec.height, CAMERA_HEIGHT)
         self.assertEqual(codec.framerate, Fraction(CAMERA_FPS, 1))

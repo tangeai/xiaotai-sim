@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-"""Windows 摄像头采集与实时 H.264 Annex-B 编码。"""
+"""本机摄像头采集与实时 H.264 Annex-B 编码。"""
 
 from collections import deque
 from fractions import Fraction
+from typing import NamedTuple
+import sys
 import threading
 import time
 
@@ -16,6 +18,16 @@ CAMERA_HEIGHT = 720
 CAMERA_FPS = 15
 CAMERA_BIT_RATE = 2_000_000
 CAMERA_FIRST_FRAME_TIMEOUT_SEC = 5.0
+
+
+class CameraProfile(NamedTuple):
+    width: int
+    height: int
+    bitrate: int
+
+
+DEFAULT_CAMERA = CameraProfile(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_BIT_RATE)
+WECHAT_CAMERA = CameraProfile(320, 240, 200_000)
 
 
 def camera_source_uri(camera_index: int = 0) -> str:
@@ -41,22 +53,24 @@ def camera_index_from_uri(source: str) -> int:
     return camera_index
 
 
-def describe_video_source(source: str, video_format: str = "h264") -> str:
+def describe_video_source(source: str, video_format: str = "h264", *, profile=DEFAULT_CAMERA) -> str:
     if is_camera_source(source):
         camera_index = camera_index_from_uri(source)
+        codec = ("MJPEG" if video_format == "mjpeg" else
+                 f"H.264 目标 {profile.bitrate // 1000} kbit/s")
         return (
             f"摄像头[{camera_index}] "
-            f"{CAMERA_WIDTH}x{CAMERA_HEIGHT} {CAMERA_FPS}fps H.264"
+            f"{profile.width}x{profile.height} {CAMERA_FPS}fps {codec}"
         )
     return f"{source or '未启用'} ({video_format})"
 
 
-def open_video_source(source: str, video_format: str):
+def open_video_source(source: str, video_format: str, *, profile=DEFAULT_CAMERA):
     """打开文件或摄像头编码视频源，两者均提供 next_frame()."""
     if is_camera_source(source):
-        if video_format != "h264":
-            raise ValueError("摄像头视频源仅支持 h264")
-        return CameraVideoSource(camera_index_from_uri(source))
+        if video_format not in ("h264", "mjpeg"):
+            raise ValueError("摄像头视频源支持 h264 或 mjpeg")
+        return CameraVideoSource(camera_index_from_uri(source), profile=profile, video_format=video_format)
     return VideoFileReader(source, video_format)
 
 
@@ -78,9 +92,9 @@ def validate_camera_source(camera_index: int) -> None:
 
 
 class CameraVideoSource:
-    """采集 Windows 摄像头并输出 720P/15fps H.264 Annex-B 帧。"""
+    """采集本机摄像头并按业务配置输出 H.264 Annex-B 帧。"""
 
-    def __init__(self, camera_index: int = 0, *, cv2_module=None,
+    def __init__(self, camera_index: int = 0, *, profile=DEFAULT_CAMERA, video_format="h264", cv2_module=None,
                  av_module=None) -> None:
         if camera_index < 0:
             raise ValueError("摄像头编号不能小于 0")
@@ -89,6 +103,8 @@ class CameraVideoSource:
         if av_module is None:
             import av as av_module
 
+        self.video_format = video_format
+        self.profile = profile
         self.camera_index = camera_index
         self._cv2 = cv2_module
         self._av = av_module
@@ -117,7 +133,7 @@ class CameraVideoSource:
 
     def _open_capture(self):
         cv2 = self._cv2
-        backend = getattr(cv2, "CAP_DSHOW", None)
+        backend = getattr(cv2, "CAP_DSHOW", None) if sys.platform == "win32" else None
         capture = (
             cv2.VideoCapture(self.camera_index, backend)
             if backend is not None
@@ -125,7 +141,7 @@ class CameraVideoSource:
         )
         if not capture.isOpened():
             capture.release()
-            # 部分 Windows 摄像头只在 OpenCV 默认的 MSMF 后端可用。
+            # 部分 本机摄像头只在 OpenCV 默认的 MSMF 后端可用。
             capture = cv2.VideoCapture(self.camera_index)
         if not capture.isOpened():
             capture.release()
@@ -136,8 +152,8 @@ class CameraVideoSource:
         fourcc = getattr(cv2, "VideoWriter_fourcc", None)
         if callable(fourcc):
             capture.set(cv2.CAP_PROP_FOURCC, fourcc(*"MJPG"))
-        capture.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+        capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.profile.width)
+        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.profile.height)
         capture.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
         buffer_size = getattr(cv2, "CAP_PROP_BUFFERSIZE", None)
         if buffer_size is not None:
@@ -146,13 +162,18 @@ class CameraVideoSource:
 
     def _open_encoder(self):
         try:
-            codec = self._av.CodecContext.create("libx264", "w")
-            codec.width = CAMERA_WIDTH
-            codec.height = CAMERA_HEIGHT
-            codec.pix_fmt = "yuv420p"
+            mjpeg = self.video_format == "mjpeg"
+            codec = self._av.CodecContext.create("mjpeg" if mjpeg else "libx264", "w")
+            codec.width = self.profile.width
+            codec.height = self.profile.height
+            codec.pix_fmt = "yuvj420p" if mjpeg else "yuv420p"
             codec.time_base = Fraction(1, CAMERA_FPS)
             codec.framerate = Fraction(CAMERA_FPS, 1)
-            codec.bit_rate = CAMERA_BIT_RATE
+            if mjpeg:
+                codec.qmin = codec.qmax = 6
+                codec.open()
+                return codec
+            codec.bit_rate = self.profile.bitrate
             codec.gop_size = CAMERA_FPS * 2
             codec.max_b_frames = 0
             codec.options = {
@@ -163,11 +184,14 @@ class CameraVideoSource:
                     "repeat-headers=1:annexb=1:aud=1"
                 ),
             }
+            if self.profile == WECHAT_CAMERA:
+                codec.options = {**codec.options, "profile": "baseline", "forced-idr": "1",
+                                 "maxrate": str(self.profile.bitrate), "bufsize": str(self.profile.bitrate)}
             codec.open()
             return codec
         except Exception as exc:
             raise RuntimeError(
-                "无法创建 H.264 编码器；请安装 requirements-camera.txt 中的 PyAV"
+                f"无法创建 {self.video_format} 编码器；请安装 requirements-camera.txt 中的 PyAV"
             ) from exc
 
     def _capture_loop(self) -> None:
@@ -224,10 +248,10 @@ class CameraVideoSource:
                     raise RuntimeError("摄像头尚未产生视频帧")
                 image = self._latest_frame.copy()
 
-            if image.shape[1] != CAMERA_WIDTH or image.shape[0] != CAMERA_HEIGHT:
+            if image.shape[1] != self.profile.width or image.shape[0] != self.profile.height:
                 image = self._cv2.resize(
                     image,
-                    (CAMERA_WIDTH, CAMERA_HEIGHT),
+                    (self.profile.width, self.profile.height),
                     interpolation=getattr(self._cv2, "INTER_LINEAR", 1),
                 )
             frame = self._av.VideoFrame.from_ndarray(image, format="bgr24")
@@ -237,9 +261,10 @@ class CameraVideoSource:
                 frame.pict_type = self._av.video.frame.PictureType.I
             self._frame_index += 1
             for packet in self._codec.encode(frame):
-                self._pending_packets.append(
-                    (_as_annexb(bytes(packet)), bool(packet.is_keyframe))
-                )
+                if self.video_format == "mjpeg":
+                    self._pending_packets.append((bytes(packet), True))
+                else:
+                    self._pending_packets.append((_as_annexb(bytes(packet)), bool(packet.is_keyframe)))
             # zerolatency + 禁用 B 帧通常每次立即产出一帧；若编码器仍缓存，
             # 继续送入最新画面，直至拿到首个 packet。
             force_key = False

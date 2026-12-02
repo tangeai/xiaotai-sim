@@ -209,6 +209,18 @@ class SessionMessageRouterTests(unittest.TestCase):
 
 
 class TerminalControllerTests(unittest.TestCase):
+    def test_product_call_commands_keep_contact_types_separate(self):
+        voip, call = mock.Mock(), mock.Mock()
+        terminal = TerminalController(mock.Mock(), voip, mock.Mock(), call)
+        caller = {"remark": "家 人", "wx_open_id": "wx-user"}
+        voip.list_callers.return_value = [caller]
+        call.do_list_contacts.return_value = [caller, {"remark": "家 人", "device_id": "peer", "type": "device"}]
+        terminal.execute("wechat-call", threading.Event())
+        voip.do_call.assert_called_once()
+        self.assertEqual(voip.do_call.call_args.args[0]["wx_open_id"], "wx-user")
+        terminal.execute('device-call "家 人"', threading.Event())
+        call.do_call.assert_called_once_with("peer", "video")
+
     def test_command_loop_keeps_reading_while_command_executes(self):
         coordinator = mock.Mock(current=SessionKind.STREAM)
         terminal = TerminalController(

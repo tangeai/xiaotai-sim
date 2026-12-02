@@ -444,6 +444,35 @@ class SdkLifecycleTests(unittest.TestCase):
             rtc_stream._connections.clear()
             rtc_stream._connections.update(old_connections)
 
+    def test_h5_camera_reopen_delivers_key_without_opening_microphone(self):
+        callbacks = rtc_stream.runtime_callbacks()
+        source = mock.Mock(live_video=True, live_audio=True)
+        source.has_video.return_value = True
+        source.get_video_format.return_value.media = 9
+        source.next_video.side_effect = lambda force_key: (b"frame", force_key)
+        stop = threading.Event()
+        recipients = []
+        def sent(handle, info, data):
+            recipients.append(handle.value)
+            if handle.value == 1 and len(recipients) == 1:
+                self.assertEqual(callbacks.on_subscribe_video(2, 11), 0)
+            if handle.value == 2:
+                stop.set()
+            return 0
+        viewers = {n: rtc_stream._StreamConnection(pending=False) for n in (1, 2)}
+        with mock.patch.object(rtc_stream, "_connections", viewers), \
+                mock.patch.object(rtc_stream, "_stop_event", stop), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSendVideoStream", side_effect=sent):
+            callbacks.on_subscribe_video(1, 11)
+            timer = threading.Timer(1, stop.set)
+            timer.start()
+            try:
+                rtc_stream._stream_worker(source)
+            finally:
+                timer.cancel()
+        self.assertIn(2, recipients)
+        source.next_audio_packet.assert_not_called()
+
     def test_stream_worker_fans_one_frame_out_to_all_subscribed_viewers(self):
         old_connections = rtc_stream._connections.copy()
         old_stop_requested = rtc_stream._stop_event.is_set()

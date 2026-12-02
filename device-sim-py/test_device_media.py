@@ -39,6 +39,12 @@ class DeviceMediaTests(unittest.TestCase):
         self.assertEqual(profiles["call"]["up_video_mt"], ["h265"])
         self.assertEqual(profiles["call"]["down_video_mt"], ["mjpeg"])
         self.assertNotIn("camera_rotation", profiles["stream"])
+        runtime.config.up_video_file = "camera://0"
+        runtime.config.up_video_format = runtime.config.down_video_format = "h264"
+        profiles = runtime.profiles()
+        self.assertEqual(profiles["voip"]["up_video_mt"], "mjpeg")
+        self.assertEqual(profiles["voip"]["down_video_mt"], "h264")
+        self.assertEqual(profiles["stream"]["up_video_mt"], ["h264"])
         runtime.config.up_video_file = ""
         profiles = runtime.profiles()
         self.assertEqual(profiles["call"]["down_video_mt"], [])

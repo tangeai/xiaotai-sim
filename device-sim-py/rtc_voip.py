@@ -21,6 +21,7 @@ import math
 import os
 import requests
 import http_trace
+from itertools import count
 import sys
 import threading
 import time
@@ -29,6 +30,8 @@ from callback_work_queue import CallbackWorkQueue
 from camera_video_source import (
     close_video_source,
     describe_video_source,
+    is_camera_source,
+    WECHAT_CAMERA,
     open_video_source,
 )
 from alaw import alaw_decode, alaw_encode
@@ -38,7 +41,7 @@ from sdk_callback_guard import SdkCallbackGuard, join_worker_before_uninit
 
 import tirtc_sdk as sdk
 from tirtc_runtime import ServiceKind, process_tirtc_runtime
-from media_file_reader import AudioFileReader
+from media_file_reader import AudioFileReader, h264_nal_types
 from media_formats import (
     AUDIO_FORMATS,
     VIDEO_FORMATS,
@@ -55,13 +58,19 @@ from tirtc_sdk import (
     TIRTC_EVENT_SYS_STARTED, TIRTC_EVENT_SYS_STOPPED,
     TIRTC_OPT_SERVICE_ENDPOINT, TIRTC_OPT_MAX_SEND_BUFFER,
     TIRTC_OPT_DEVICE_SECRET_KEY,
-    AUDIO_STREAM_ID, VIDEO_STREAM_ID,
     TIRTC_AUDIO_ALAW, TIRTC_AUDIO_PCM,
     TIRTC_FRAME_FLAG_KEY_FRAME,
     CONN_FATAL_ERRORS,
 )
 
 # ── 常量 ──────────────────────────────────────────────────────────────────────
+from desktop_video import FRAME_ENV, RemoteVideo
+
+# 微信 VoIP 和 H5 实时查看使用各自的媒体流号。
+VOIP_AUDIO_STREAM_ID = 0
+VOIP_VIDEO_STREAM_ID = 1
+_remote_video = None
+_video_request_sequence = count(1)
 AUDIO_PKT_MS    = 40
 WHIP_CONNECT_TIMEOUT_SEC = 10
 CONNECT_ACK_TIMEOUT_SEC = 10
@@ -110,6 +119,8 @@ _callback_guard = SdkCallbackGuard()
 
 # ── 会话状态 ──────────────────────────────────────────────────────────────────
 _state_lock    = threading.Lock()
+_media_ready = threading.Condition(_state_lock)
+_media_start_ms = 0
 _session_state = "IDLE"          # IDLE | CONNECTING | IN_CALL | DISCONNECTING
 _active_hconn: "int | None" = None   # hconn_val (c_void_p 的整数值)
 _audio_file_path: "str | None" = None
@@ -163,6 +174,7 @@ def _schedule_disconnect_after_callback(hconn_val: int) -> None:
             # 由本线程取得断开所有权，避免终端 hangup/会话切换同时再调一次
             # Disconnect。保留 active_hconn，供 on_disconnected 精确匹配。
             _session_state = "DISCONNECTING"
+            _media_ready.notify_all()
         rc = sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
         if rc != 0:
             _err(
@@ -362,9 +374,13 @@ def _build_callbacks() -> TIRTCCALLBACKS:
             _log(f"收到对端挂断命令 0x2001 hconn={hval:#x}，回调返回后主动断开")
             _schedule_disconnect_after_callback(hval)
     def on_request_key_frame(hconn, stream_id):
-        if stream_id == VIDEO_STREAM_ID:
+        if stream_id == VOIP_VIDEO_STREAM_ID:
             _force_key_frame.set()
-    def on_subscribe_video(hconn, stream_id): return 0
+    def on_subscribe_video(hconn, stream_id):
+        if stream_id != VOIP_VIDEO_STREAM_ID:
+            return -1
+        _force_key_frame.set()
+        return 0
     def on_unsubscribe_video(hconn, stream_id): pass
     def on_subscribe_audio(hconn, stream_id): return 0
     def on_unsubscribe_audio(hconn, stream_id): pass
@@ -425,6 +441,7 @@ def _reset_session_state_locked() -> None:
     global _session_generation
     _session_generation += 1
     _session_state = "IDLE"
+    _media_ready.notify_all()
     _active_hconn = None
     _audio_file_path = None
     _stream_thread = None
@@ -490,6 +507,7 @@ def _handle_disconnect(hconn_val: int):
         # 线程引用必须在 reset 前保存，否则上层立即 Uninit 时可能仍有
         # TiRtcSendAudioStream/TiRtcSendVideoStream 正在底层 SDK 内执行。
         _session_state = "DISCONNECTING"
+        _media_ready.notify_all()
         _active_hconn = None
         t = _stream_thread
         vt = _video_thread
@@ -530,6 +548,8 @@ def _handle_audio(data: bytes):
 
 
 def _handle_video(data: bytes) -> None:
+    if _remote_video is not None:
+        _remote_video.receive(data)
     with _state_lock:
         f = _recv_video_file
     if f is not None:
@@ -563,6 +583,10 @@ def _close_receive_files() -> None:
                 f.close()
             except OSError:
                 pass
+    global _remote_video
+    if _remote_video is not None:
+        _remote_video.close()
+        _remote_video = None
     if audio_path:
         spec = AUDIO_FORMATS[_down_audio_format]
         fmt_info = {
@@ -575,10 +599,10 @@ def _close_receive_files() -> None:
 
 
 def _start_media_threads(hconn_val: int) -> None:
-    global _session_state, _stream_thread, _video_thread
+    global _session_state, _stream_thread, _video_thread, _media_start_ms
 
     with _state_lock:
-        if _active_hconn != hconn_val:
+        if _active_hconn != hconn_val or _session_state not in ("CONNECTING", "IN_CALL"):
             _log(f"忽略媒体启动：当前活动连接已切换 hconn={hconn_val:#x}")
             return
         if _stream_thread is not None and _stream_thread.is_alive():
@@ -586,13 +610,15 @@ def _start_media_threads(hconn_val: int) -> None:
             return
         audio_file = _audio_file_path
         video_file = _session_video_file
+        media_start_ms = _media_start_ms = int(time.monotonic() * 1000)
         _session_state = "IN_CALL"
+        _media_ready.notify_all()
 
     _cancel_connect_timer()
 
     t = threading.Thread(
         target=_audio_stream_worker,
-        args=(hconn_val, audio_file),
+        args=(hconn_val, audio_file, media_start_ms),
         daemon=True,
         name="voip-audio-stream",
     )
@@ -601,21 +627,28 @@ def _start_media_threads(hconn_val: int) -> None:
     t.start()
 
     if video_file:
-        vt = threading.Thread(
-            target=_video_stream_worker,
-            args=(hconn_val, video_file),
-            daemon=True,
-            name="voip-video-stream",
-        )
+        conn = ctypes.c_void_p(hconn_val)
+        rc = sdk.TiRtcSubscribeVideo(conn, VOIP_VIDEO_STREAM_ID)
+        _info(f"微信下行视频订阅 stream={VOIP_VIDEO_STREAM_ID} rc={rc}")
+        if rc >= 0:
+            # 小钛微信桥使用 0x1105 开启对端视频生产。
+            command = ((next(_video_request_sequence) & 0xffff) << 16) | 0x1105
+            enabled = ctypes.c_uint8(1)
+            result = sdk.TiRtcSendCommand(conn, command, ctypes.byref(enabled), 1)
+            _info(f"请求微信开启下行视频 cmd=0x1105 rc={result}")
         with _state_lock:
-            _video_thread = vt
-        vt.start()
+            if (_active_hconn == hconn_val and
+                    (_video_thread is None or not _video_thread.is_alive())):
+                _video_thread = threading.Thread(
+                    target=_video_stream_worker, args=(hconn_val, video_file, media_start_ms),
+                    daemon=True, name="voip-video-stream")
+                _video_thread.start()
         _info("收到 0x2000，视频对讲建立，开始发送本地音频和视频")
     else:
         _info("收到 0x2000，音频对讲建立，开始收发音频")
 
 
-def _audio_stream_worker(hconn_val: int, audio_file: str) -> None:
+def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | None = None) -> None:
     hconn = ctypes.c_void_p(hconn_val)
     audio_format = AUDIO_FORMATS[_up_audio_format]
     source_kind = "mic" if _mic_capture is not None else "file"
@@ -639,8 +672,9 @@ def _audio_stream_worker(hconn_val: int, audio_file: str) -> None:
             _err(f"无法打开音频文件 {audio_file}: {e}")
             return
 
-    audio_pts_ms  = 0
-    wall_start_ms = int(time.monotonic() * 1000)
+    now_ms = int(time.monotonic() * 1000)
+    wall_start_ms = now_ms if media_start_ms is None else media_start_ms
+    audio_pts_ms = now_ms - wall_start_ms
     sent_packets = 0
     sent_bytes = 0
 
@@ -675,7 +709,7 @@ def _audio_stream_worker(hconn_val: int, audio_file: str) -> None:
                     break
 
             fi = TIRTCFRAMEINFO()
-            fi.stream_id = AUDIO_STREAM_ID
+            fi.stream_id = VOIP_AUDIO_STREAM_ID
             fi.media     = audio_format.media
             fi.flags     = audio_format.flags
             fi.reserved  = 0
@@ -714,28 +748,61 @@ def _audio_stream_worker(hconn_val: int, audio_file: str) -> None:
         _log("音频推流线程退出")
 
 
-def _video_stream_worker(hconn_val: int, video_file: str) -> None:
+def _check_first_h264_frame(data: bytes) -> None:
+    """Inspect the exact access unit submitted to the SDK without saving video."""
+    types = h264_nal_types(data)
+    headers = f"SPS={7 in types} PPS={8 in types} IDR={5 in types}"
+    try:
+        import av
+        decoder = av.CodecContext.create("h264", "r")
+        frames = decoder.decode(av.Packet(data)) + decoder.decode(None)
+    except Exception as exc:
+        _warn(f"微信上行首帧本地解码失败 {headers} error={exc}")
+        return
+    if frames:
+        _info(f"微信上行首帧本地解码成功 {headers} {frames[0].width}x{frames[0].height} profile={decoder.profile}")
+    else:
+        _warn(f"微信上行首帧未解出图像 {headers}")
+
+
+def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | None = None,
+                         *, prewarm=False) -> None:
     """发送文件或摄像头视频源，固定按 15fps 节奏。"""
     hconn = ctypes.c_void_p(hconn_val)
-    source_label = describe_video_source(video_file, _up_video_format)
+    source_label = describe_video_source(video_file, _up_video_format, profile=WECHAT_CAMERA)
     _log(f"视频推流线程启动 source={source_label}")
     reader = None
     try:
-        reader = open_video_source(video_file, _up_video_format)
+        reader = open_video_source(video_file, _up_video_format, profile=WECHAT_CAMERA)
     except (ImportError, OSError, RuntimeError, ValueError) as e:
         _err(f"无法打开视频源 {source_label}: {e}")
         return
 
-    video_pts_ms = 0.0
-    wall_start_ms = int(time.monotonic() * 1000)
-    first_video = True
     sent_frames = 0
-    consecutive_errors = 0
     try:
+        prepared = None
+        if prewarm:
+            prepared = reader.next_frame(force_key=True)
+            if not prepared or not prepared[1]:
+                _err("微信摄像头未生成首个关键帧")
+                return
+            _info(f"微信上行关键帧已准备 bytes={len(prepared[0])}")
+            with _media_ready:
+                _media_ready.wait_for(lambda: _session_state != "CONNECTING" or _active_hconn != hconn_val)
+                if _session_state != "IN_CALL" or _active_hconn != hconn_val:
+                    return
+                media_start_ms = _media_start_ms
+
+        now_ms = int(time.monotonic() * 1000)
+        wall_start_ms = now_ms if media_start_ms is None else media_start_ms
+        video_pts_ms = float(now_ms - wall_start_ms)
+        first_video = True
+        consecutive_errors = 0
         while not _stream_stop.is_set():
             force_key = first_video or _force_key_frame.is_set()
             _force_key_frame.clear()
-            result = reader.next_frame(force_key=force_key)
+            result = prepared or reader.next_frame(force_key=force_key)
+            prepared = None
             if result is None:
                 _err("视频源不包含可发送帧")
                 break
@@ -749,9 +816,9 @@ def _video_stream_worker(hconn_val: int, video_file: str) -> None:
                     break
 
             fi = TIRTCFRAMEINFO()
-            fi.stream_id = VIDEO_STREAM_ID
+            fi.stream_id = VOIP_VIDEO_STREAM_ID
             fi.media = VIDEO_FORMATS[_up_video_format].media
-            fi.flags = TIRTC_FRAME_FLAG_KEY_FRAME if (is_key or first_video) else 0
+            fi.flags = TIRTC_FRAME_FLAG_KEY_FRAME if is_key else 0
             fi.reserved = 0
             fi.ts = int(video_pts_ms) & 0xFFFFFFFF
             fi.length = len(frame_data)
@@ -760,9 +827,11 @@ def _video_stream_worker(hconn_val: int, video_file: str) -> None:
             if rc in CONN_FATAL_ERRORS:
                 _err(f"视频发送连接已关闭 rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})")
                 break
-            if rc < 0:
+            if rc <= 0:
                 consecutive_errors += 1
-                _err(f"TiRtcSendVideoStream 失败 rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()}) frame={sent_frames}")
+                detail = sdk.TiRtcGetErrorStr(rc).decode() if rc < 0 else "SDK 接收字节数为零"
+                _err(f"TiRtcSendVideoStream 失败 rc={rc} ({detail}) frame={sent_frames}")
+                _force_key_frame.set()
                 if consecutive_errors >= 10:
                     _err("视频连续发送失败 10 次，停止视频线程")
                     break
@@ -770,14 +839,18 @@ def _video_stream_worker(hconn_val: int, video_file: str) -> None:
                 consecutive_errors = 0
                 sent_frames += 1
                 if sent_frames == 1:
-                    _info(f"VoIP 首个 {VIDEO_FORMATS[_up_video_format].name} 视频帧发送成功 bytes={len(frame_data)} key={is_key}")
+                    _info(f"VoIP 首个 {VIDEO_FORMATS[_up_video_format].name} 视频帧发送成功 stream={fi.stream_id} bytes={len(frame_data)} key={is_key} pts={fi.ts}ms sdk_rc={rc}")
+                    if _up_video_format == "h264":
+                        _check_first_h264_frame(frame_data)
                 elif sent_frames % 150 == 0:
                     _log(f"VoIP 视频已发送 {sent_frames} 帧")
-            first_video = first_video and rc < 0
+            first_video = first_video and rc <= 0
             video_pts_ms += VIDEO_FRAME_MS
+    except (OSError, RuntimeError, ValueError) as exc:
+        _err(f"微信视频采集或编码失败：{exc}")
     finally:
         close_video_source(reader)
-        _log("视频推流线程退出")
+        _log(f"视频推流线程退出，SDK 已接收 {sent_frames} 帧")
 
 
 def start_session(peer_id: str, token: str, audio_file: str,
@@ -832,11 +905,18 @@ def start_session(peer_id: str, token: str, audio_file: str,
         _recv_video_path = video_recv_path
     _info(f"接收音频 → {audio_recv_path}")
     if vf is not None:
+        global _remote_video
+        if os.environ.get(FRAME_ENV):
+            try:
+                _remote_video = RemoteVideo(os.environ[FRAME_ENV], _down_video_format, _warn)
+            except Exception as exc:
+                _warn(f"无法启动微信视频显示：{exc}")
         _info(f"接收视频 → {video_recv_path}")
 
     _stream_stop.clear()
 
     def connect_cb(error, hconn, user_data):
+        global _video_thread
         global _active_hconn, _connect_timer, _whip_connect_timer
         hconn_val = ctypes.cast(hconn, ctypes.c_void_p).value if hconn else None
         with _state_lock:
@@ -900,6 +980,11 @@ def start_session(peer_id: str, token: str, audio_file: str,
                 stale_success = False
                 cancel_after_connect = _cancel_on_connect
                 _active_hconn = hconn_val
+                if is_camera_source(selected_video_file) and not cancel_after_connect:
+                    _video_thread = threading.Thread(
+                        target=_video_stream_worker, args=(hconn_val, selected_video_file),
+                        kwargs={"prewarm": True}, daemon=True, name="voip-camera-prewarm")
+                    _video_thread.start()
             if not stale_success and not cancel_after_connect:
                 _connect_timer = threading.Timer(
                     CONNECT_ACK_TIMEOUT_SEC, _on_connect_ack_timeout, args=(hconn_val,)
@@ -992,6 +1077,7 @@ def stop_session() -> None:
             t = _stream_thread
             vt = _video_thread
             _session_state = "DISCONNECTING"
+            _media_ready.notify_all()
             _active_hconn = None
         else:
             t = None

@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 
-import os
 import unittest
 
-os.environ.setdefault("TIRTC_SDK_VERSION", "2.5.0")
 
 from media_formats import (
     AUDIO_FORMATS,

@@ -384,6 +384,14 @@ class CallState:
         except requests.RequestException as e:
             _warn(f"拒接异常: {e}")
 
+    def end_call(self) -> None:
+        with self._lock:
+            ringing = self._role == "caller" and self._cancel_timer is not None
+        if ringing:
+            self.do_cancel()
+        else:
+            self.do_hangup()
+
     def do_hangup(self) -> None:
         with self._lock:
             room_id = self._room_id

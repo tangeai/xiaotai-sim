@@ -13,7 +13,7 @@ import re
 import threading
 import time
 
-from camera_video_source import describe_video_source
+from camera_video_source import describe_video_source, is_camera_source
 from media_source import FileMediaSource
 from rtc_ai_session import AiCallState
 from rtc_call_session import CallState
@@ -55,6 +55,11 @@ class RuntimeConfig:
     ai_up_audio_format: str = ""
     ai_down_audio_format: str = ""
     ai_up_audio_file: str = ""
+    file_media: bool = False
+
+
+def _voip_up_video_format(config: RuntimeConfig) -> str:
+    return "mjpeg" if is_camera_source(config.up_video_file) else config.up_video_format
 
 
 def _device_report_metadata() -> dict:
@@ -143,7 +148,7 @@ class DeviceRtcRuntime:
         voip.configure_receive_dir(config.down_media_dir)
         voip.configure_media_formats(
             config.up_audio_format, config.down_audio_format,
-            config.up_video_format, config.down_video_format)
+            _voip_up_video_format(config), config.down_video_format)
         configure_ai_receive_dir = getattr(ai, "configure_receive_dir", None)
         if callable(configure_ai_receive_dir):
             configure_ai_receive_dir(config.down_media_dir)
@@ -236,9 +241,9 @@ class DeviceRtcRuntime:
         from audio_recognition import AudioRecognition
         self.recognition = AudioRecognition(config.recognition_server, config.mqtt_token,
                                             os.path.join(config.down_media_dir, config.device_id), device_id=config.device_id,
-                                            capture=self._capture_recognition)
+                                            capture=None if config.file_media else self._capture_recognition)
         self.recognition_playback = None
-        if platform.system() == "Windows":
+        if not config.file_media and platform.system() == "Windows":
             from recognition_playback import RecognitionPlayback
             self.recognition_playback = RecognitionPlayback(self.recognition.download, self._play_recognition)
             self.recognition.audio_ready = self.recognition_playback.submit
@@ -374,7 +379,7 @@ class DeviceRtcRuntime:
                 lambda: FileMediaSource(
                     c.up_video_file, c.up_audio_file,
                     audio_format=c.up_audio_format,
-                    video_format=c.up_video_format),
+                    video_format=c.up_video_format, hardware_audio=c.hardware_audio),
             )
         except BaseException:
             self._deactivate_runtime(
@@ -519,7 +524,7 @@ class DeviceRtcRuntime:
         }
         import rtc_voip
         profiles["voip"] = rtc_voip.build_profile(
-            bool(video), up_video_format=c.up_video_format,
+            bool(video), up_video_format=_voip_up_video_format(c),
             down_video_format=c.down_video_format,
             down_audio_format=c.down_audio_format)
         return profiles

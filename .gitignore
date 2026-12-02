@@ -31,3 +31,6 @@ obj/
 /assets/video_h264_annexb_*.h264
 /scripts/numbers_chinese_*
 /sdk/macos-arm64/lib/libTiRTC.dylib
+
+# Local SDK delivery inbox
+/.local/
