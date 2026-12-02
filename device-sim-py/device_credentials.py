@@ -5,9 +5,11 @@ import json
 import os
 import tempfile
 
+from app_paths import user_data_dir
+
 
 def get_creds_file(creds_file: str = "") -> str:
-    return creds_file or os.path.join(os.path.dirname(__file__), "device_creds.json")
+    return creds_file or str(user_data_dir() / "device_creds.json")
 
 
 def credentials_are_paired(device_id: str, device_key: str) -> bool:

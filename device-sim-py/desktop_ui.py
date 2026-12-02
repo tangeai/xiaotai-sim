@@ -362,10 +362,10 @@ class DeviceWindow:
         self.refresh()
         self.restart.state(["disabled"])
         self.process = subprocess.Popen(
-            [sys.executable, "-u", "-X", "faulthandler",
-             str(Path(__file__).with_name("device_sim_main.py")), *self.args],
+            _worker_command(self.args),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
             env={**os.environ, WORKER_ENV: "1", FRAME_ENV: str(self.video_path), "PYTHONIOENCODING": "utf-8"})
         def read(process):
             with process.stdout:
@@ -560,6 +560,16 @@ class DeviceWindow:
             if worker.poll() is None:
                 worker.kill()
         self.stop_timer = self.root.after(5000, force_if_stuck)
+
+
+def _worker_command(args):
+    executable = Path(sys.executable)
+    if getattr(sys, "frozen", False):
+        if sys.platform == "win32":
+            executable = executable.with_name("XiaoTai-Sim-Worker.exe")
+        return [str(executable), *args]
+    return [str(executable), "-u", "-X", "faulthandler",
+            str(Path(__file__).with_name("device_sim_main.py")), *args]
 
 
 class DesktopUnavailable(Exception):

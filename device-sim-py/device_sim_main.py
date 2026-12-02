@@ -18,7 +18,9 @@ import base64
 import signal
 import sys
 import threading
+from pathlib import Path
 
+from app_paths import user_data_dir
 from sdk_version import DEFAULT_SDK_VERSION
 from desktop_events import WORKER_ENV, emit
 
@@ -46,7 +48,7 @@ if not _is_supported_python():
 # Start the window before native SDK and media imports. Worker startup errors
 # (including a missing binary) are then visible inside the window.
 if (__name__ == "__main__" and os.environ.get(WORKER_ENV) != "1"
-        and not {"-h", "--help", "--list-audio-devices"}.intersection(sys.argv[1:])):
+        and not {"-h", "--help", "--list-audio-devices", "--package-smoke-test"}.intersection(sys.argv[1:])):
     from desktop_ui import DesktopUnavailable, launch
     try:
         sys.exit(launch(sys.argv[1:]))
@@ -54,6 +56,16 @@ if (__name__ == "__main__" and os.environ.get(WORKER_ENV) != "1"
         if not sys.platform.startswith("linux"):
             sys.exit(str(exc))
         print(f"[device] {exc} 使用终端和模拟音视频文件继续运行。", file=sys.stderr, flush=True)
+
+if getattr(sys, "frozen", False):
+    if sys.platform == "darwin":
+        ffmpeg_dir = str(Path(sys._MEIPASS) / "bin")
+        os.environ["PATH"] = ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
+    if os.environ.get(WORKER_ENV) == "1":
+        import faulthandler
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        faulthandler.enable()
 
 # ── 依赖检查 ──────────────────────────────────────────────────────────────────
 def _find_missing_deps(requirements):
@@ -295,7 +307,7 @@ def main():
     parser.add_argument("--device-key", default=os.getenv("DEVICE_KEY", ""),
                         dest="device_key", help="已知设备 KEY（出厂内置凭证场景）")
     parser.add_argument("--creds-file", default=os.getenv("CREDS_FILE", ""),
-                        dest="creds_file", help="设备凭证文件完整路径（默认当前脚本所在目录下的 device_creds.json）")
+                        dest="creds_file", help=f"设备凭证文件路径（默认 {user_data_dir() / 'device_creds.json'}）")
     parser.add_argument("--timeout",    default=190, type=int,
                         help="等待绑定超时秒数（默认 190）")
     parser.add_argument("--file-media", action="store_true",
@@ -336,8 +348,8 @@ def main():
                        choices=VIDEO_FORMAT_CHOICES,
                        help="下行视频格式（默认 h264）")
     media.add_argument("--down-media-dir", default=os.getenv("DOWN_MEDIA_DIR",
-                       os.path.join(os.path.dirname(__file__), "received")),
-                       help="下行音视频保存目录（默认 ./received）")
+                       str(user_data_dir() / "received")),
+                       help=f"下行音视频保存目录（默认 {user_data_dir() / 'received'}）")
     ai_audio = parser.add_argument_group("AI 对讲音频参数（独立于其他业务）")
     ai_audio.add_argument("--ai-up-audio-format", default=os.getenv("AI_UP_AUDIO_FORMAT") or None,
                           type=normalize_audio_format, choices=AI_AUDIO_FORMAT_CHOICES,
@@ -358,7 +370,31 @@ def main():
                         dest="sdk_version",
                         help=f"TiRTC SDK 版本（对应 sdk/<platform>/<version>/ 目录；默认 {DEFAULT_SDK_VERSION}，"
                              "也可用 TIRTC_SDK_VERSION 环境变量覆盖）")
+    parser.add_argument("--package-smoke-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.package_smoke_test:
+        import subprocess
+        import tkinter
+        from tirtc_sdk import TiRtcGetVersion
+
+        for path in (_default_audio_file, _default_video_file):
+            if not os.path.getsize(path):
+                parser.error(f"打包素材为空：{path}")
+        missing = _find_missing_deps(_OPTIONAL_HW_AUDIO_DEPS + (
+            _OPTIONAL_CAMERA_DEPS if sys.platform == "win32" else [("av", "av")]
+        ))
+        if missing:
+            parser.error(f"打包依赖缺失：{missing}")
+        if getattr(sys, "frozen", False) and sys.platform == "darwin":
+            devices = subprocess.check_output(
+                [str(Path(sys._MEIPASS) / "bin" / "ffmpeg"), "-hide_banner", "-devices"],
+                text=True,
+            )
+            if "avfoundation" not in devices:
+                parser.error("随附的 FFmpeg 缺少 AVFoundation")
+        print(f"Desktop package ready: Tk {tkinter.TkVersion}, TiRTC {TiRtcGetVersion().decode()}")
+        return
 
     if args.list_audio_devices:
         try:

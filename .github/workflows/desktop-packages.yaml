@@ -1,0 +1,41 @@
+name: Desktop packages
+
+on:
+  push:
+    branches:
+      - 'build/desktop-test-packages'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: Windows-x64
+          - runner: macos-15
+            target: macOS-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: device-sim-py/requirements*.txt
+      - name: Install packaging dependencies
+        run: python -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0
+      - name: Build and test desktop bundle
+        run: python scripts/package-desktop.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XiaoTai-Sim-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
