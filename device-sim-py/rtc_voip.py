@@ -770,10 +770,11 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
     """发送文件或摄像头视频源，固定按 15fps 节奏。"""
     hconn = ctypes.c_void_p(hconn_val)
     source_label = describe_video_source(video_file, _up_video_format, profile=WECHAT_CAMERA)
-    _log(f"视频推流线程启动 source={source_label}")
+    rotation = _video_rotation("VOIP_UPLINK_PIXEL_ROTATION", 0) if is_camera_source(video_file) else 0
+    _log(f"视频推流线程启动 source={source_label} 上行像素顺时针旋转={rotation}°")
     reader = None
     try:
-        reader = open_video_source(video_file, _up_video_format, profile=WECHAT_CAMERA)
+        reader = open_video_source(video_file, _up_video_format, profile=WECHAT_CAMERA, rotation=rotation)
     except (ImportError, OSError, RuntimeError, ValueError) as e:
         _err(f"无法打开视频源 {source_label}: {e}")
         return

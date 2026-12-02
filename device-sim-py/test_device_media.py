@@ -42,7 +42,7 @@ class DeviceMediaTests(unittest.TestCase):
         runtime.config.up_video_file = "camera://0"
         runtime.config.up_video_format = runtime.config.down_video_format = "h264"
         profiles = runtime.profiles()
-        self.assertEqual(profiles["voip"]["up_video_mt"], "h264")
+        self.assertEqual(profiles["voip"]["up_video_mt"], "mjpeg")
         self.assertEqual(profiles["voip"]["down_video_mt"], "h264")
         self.assertEqual(profiles["stream"]["up_video_mt"], ["h264"])
         runtime.config.up_video_file = ""

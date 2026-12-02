@@ -65,12 +65,12 @@ def describe_video_source(source: str, video_format: str = "h264", *, profile=DE
     return f"{source or '未启用'} ({video_format})"
 
 
-def open_video_source(source: str, video_format: str, *, profile=DEFAULT_CAMERA):
+def open_video_source(source: str, video_format: str, *, profile=DEFAULT_CAMERA, rotation=0):
     """打开文件或摄像头编码视频源，两者均提供 next_frame()."""
     if is_camera_source(source):
         if video_format not in ("h264", "mjpeg"):
             raise ValueError("摄像头视频源支持 h264 或 mjpeg")
-        return CameraVideoSource(camera_index_from_uri(source), profile=profile, video_format=video_format)
+        return CameraVideoSource(camera_index_from_uri(source), profile=profile, video_format=video_format, rotation=rotation)
     return VideoFileReader(source, video_format)
 
 
@@ -94,7 +94,7 @@ def validate_camera_source(camera_index: int) -> None:
 class CameraVideoSource:
     """采集本机摄像头并按业务配置输出 H.264 Annex-B 帧。"""
 
-    def __init__(self, camera_index: int = 0, *, profile=DEFAULT_CAMERA, video_format="h264", cv2_module=None,
+    def __init__(self, camera_index: int = 0, *, profile=DEFAULT_CAMERA, video_format="h264", rotation=0, cv2_module=None,
                  av_module=None) -> None:
         if camera_index < 0:
             raise ValueError("摄像头编号不能小于 0")
@@ -104,6 +104,7 @@ class CameraVideoSource:
             import av as av_module
 
         self.video_format = video_format
+        self.rotation = rotation
         self.profile = profile
         self.camera_index = camera_index
         self._cv2 = cv2_module
@@ -164,8 +165,11 @@ class CameraVideoSource:
         try:
             mjpeg = self.video_format == "mjpeg"
             codec = self._av.CodecContext.create("mjpeg" if mjpeg else "libx264", "w")
-            codec.width = self.profile.width
-            codec.height = self.profile.height
+            width, height = self.profile.width, self.profile.height
+            if self.rotation in (90, 270):
+                width, height = height, width
+            codec.width = width
+            codec.height = height
             codec.pix_fmt = "yuvj420p" if mjpeg else "yuv420p"
             codec.time_base = Fraction(1, CAMERA_FPS)
             codec.framerate = Fraction(CAMERA_FPS, 1)
@@ -254,6 +258,10 @@ class CameraVideoSource:
                     (self.profile.width, self.profile.height),
                     interpolation=getattr(self._cv2, "INTER_LINEAR", 1),
                 )
+            if self.rotation:
+                # NumPy rotates counterclockwise. Copy for PyAV's packed input.
+                import numpy as np
+                image = np.rot90(image, -(self.rotation // 90)).copy()
             frame = self._av.VideoFrame.from_ndarray(image, format="bgr24")
             frame.pts = self._frame_index
             frame.time_base = Fraction(1, CAMERA_FPS)

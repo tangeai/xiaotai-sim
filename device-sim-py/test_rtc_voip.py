@@ -226,7 +226,7 @@ class RtcVoipTests(unittest.TestCase):
                 mock.patch.object(rtc_voip, "open_video_source", return_value=reader) as opened, \
                 mock.patch.object(rtc_voip.sdk, "TiRtcSendVideoStream", side_effect=send) as submit:
             rtc_voip._video_stream_worker(123, "camera://0", media_start_ms=10000)
-        opened.assert_called_once_with("camera://0", "h264", profile=(320, 240, 200000))
+        opened.assert_called_once_with("camera://0", "h264", profile=(320, 240, 200000), rotation=0)
         self.assertEqual(submit.call_count, 2)
         self.assertEqual(reader.next_frame.call_args_list, [mock.call(force_key=True)] * 2)
 
