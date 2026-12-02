@@ -1,6 +1,6 @@
 # 探鸽小钛 · Python 设备模拟器
 
-启动 Python 模拟器会打开小钛设备的桌面窗口。可以在窗口内查看绑定码、发起 AI 对话、接听来电和查看设备消息。绑定后，在浏览器打开小钛设备页即可查看实时画面、收听声音。仓库自带 TiRTC SDK 和测试音视频，无需开发板。
+图形显示可用时，启动 Python 模拟器会打开小钛设备的桌面窗口。可以在窗口内查看绑定码、发起 AI 对话、接听来电和查看设备消息。绑定后，在浏览器打开小钛设备页即可查看实时画面、收听声音。仓库自带 TiRTC SDK 和测试音视频，无需开发板。
 
 [打开小钛设备页](https://xiaotai.chat/devices) · [观看模拟器操作演示](https://github.com/user-attachments/assets/80ee6d4c-35dc-4425-813f-476e63ab1b40) · [Python 模拟器指南](device-sim-py/README.md)
 
@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 python device_sim_main.py
 ```
 
-在 Ubuntu x86_64 或 WSL 中，同一条启动命令会打开桌面窗口，并默认使用仓库里的模拟音视频文件。Ubuntu 需要桌面图形环境，WSL 需要 WSLg 或已配置的图形显示环境。在 Windows 或 macOS 上可加 `--file-media` 使用测试素材。
+在 Ubuntu x86_64 或 WSL 中，同一条命令默认使用仓库里的模拟音视频文件。图形显示可用时会打开桌面窗口。没有图形显示时，模拟器在终端运行。在 Windows 或 macOS 上可加 `--file-media` 使用测试素材。
 
 ```bash
 python device_sim_main.py --file-media
@@ -27,6 +27,8 @@ python device_sim_main.py --file-media
 2. 在窗口点击「打开设备页」，用邮箱登录，再点击「添加设备」并输入绑定码。模拟器会保存凭证，供下次启动使用。
 3. 在设备列表打开刚绑定的设备，确认浏览器能播放所选来源的视频和音频。
 4. 多人同时查看时，每位有设备查看权限的用户用自己的浏览器打开同一台设备即可。一台模拟器最多支持 4 个观看连接，摄像头和文件模式均可使用。任一观看端退出后，其他人可以继续观看，空出的名额可供新观看端加入。
+
+在终端运行时，从日志读取六位绑定码，在宿主机浏览器打开小钛设备页完成绑定。[小钛设备页](https://xiaotai.chat/devices)
 
 ## 更多用法
 

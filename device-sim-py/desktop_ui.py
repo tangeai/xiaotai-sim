@@ -561,15 +561,19 @@ class DeviceWindow:
         self.stop_timer = self.root.after(5000, force_if_stuck)
 
 
+class DesktopUnavailable(Exception):
+    """Tk is missing or cannot connect to the display."""
+
+
 def launch(args):
     try:
         import tkinter as tk
-    except ImportError:
-        raise SystemExit("缺少 Tk 图形组件。Ubuntu 请安装 python3-tk，其他平台请使用带 Tk 的 Python。")
+    except ImportError as exc:
+        raise DesktopUnavailable("缺少 Tk 图形组件，请安装与当前 Python 匹配的 Tk。") from exc
     try:
         root = tk.Tk()
     except tk.TclError as exc:
-        raise SystemExit(f"无法打开图形窗口，请在桌面或 WSLg 中运行：{exc}")
+        raise DesktopUnavailable(f"无法打开图形窗口：{exc}") from exc
     window = DeviceWindow(root, args)
     try:
         root.mainloop()

@@ -26,8 +26,13 @@ from desktop_events import WORKER_ENV, emit
 # (including a missing binary) are then visible inside the window.
 if (__name__ == "__main__" and os.environ.get(WORKER_ENV) != "1"
         and not {"-h", "--help", "--list-audio-devices"}.intersection(sys.argv[1:])):
-    from desktop_ui import launch
-    sys.exit(launch(sys.argv[1:]))
+    from desktop_ui import DesktopUnavailable, launch
+    try:
+        sys.exit(launch(sys.argv[1:]))
+    except DesktopUnavailable as exc:
+        if not sys.platform.startswith("linux"):
+            sys.exit(str(exc))
+        print(f"[device] {exc} 使用终端和模拟音视频文件继续运行。", file=sys.stderr, flush=True)
 DEFAULT_AUDIO_FILENAME = "audio.g711a"
 EXPERIENCE_PLATFORM_URL = "https://xiaotai.chat"
 MIN_PYTHON_VERSION = (3, 10)
