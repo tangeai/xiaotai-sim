@@ -1,0 +1,57 @@
+name: Publish desktop v1.0.0
+
+on:
+  push:
+    branches: [release/desktop-v1.0.0]
+    paths: [.github/workflows/publish-desktop-v1.0.0.yaml]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency: publish-desktop-v1.0.0
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      BUILD_RUN: '46911758203'
+      BUILD_SHA: f7de818fb906b2f38cbe7f26ba02afec4b0f1f2d
+      TAG: v1.0.0
+    steps:
+      - name: Verify build run
+        run: |
+          gh run view "$BUILD_RUN" --json headSha,conclusion |
+            jq -e --arg sha "$BUILD_SHA" '.headSha == $sha and .conclusion == "success"'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.BUILD_RUN }}
+          pattern: XiaoTai-Sim-*
+          merge-multiple: true
+          path: artifacts
+      - name: Verify and publish the desktop packages
+        working-directory: artifacts
+        run: |
+          sed -i 's/\r$//' XiaoTai-Sim-Windows-x64.zip.sha256
+          sha256sum --check XiaoTai-Sim-Windows-x64.zip.sha256 XiaoTai-Sim-macOS-arm64.zip.sha256
+          unzip -tq XiaoTai-Sim-Windows-x64.zip
+          unzip -tq XiaoTai-Sim-macOS-arm64.zip
+          tar -tzf FFmpeg-8.0.2-source.tar.gz >/dev/null
+          cat > release-notes.md <<'NOTES'
+          小钛设备模拟器桌面版。解压后直接运行，无需安装 Python。
+
+          - **Windows x64**：完整解压 ZIP，打开 `XiaoTai-Sim.exe`，保留同目录的配套文件。
+          - **macOS（Apple 芯片）**：解压 ZIP，打开 `XiaoTai-Sim.app`。
+          - 首次启动时允许相机和麦克风权限。Windows 包未签名，macOS 包未公证。
+          - 附件包含 SHA-256 校验文件，以及 macOS 随包 FFmpeg 的对应源码和构建说明。
+          NOTES
+          gh release create "$TAG" --target "$BUILD_SHA" --title "小钛设备模拟器 $TAG" \
+            --draft --notes-file release-notes.md \
+            XiaoTai-Sim-Windows-x64.zip XiaoTai-Sim-Windows-x64.zip.sha256 \
+            XiaoTai-Sim-macOS-arm64.zip XiaoTai-Sim-macOS-arm64.zip.sha256 \
+            FFmpeg-8.0.2-source.tar.gz FFmpeg-build.txt
+          gh release edit "$TAG" --draft=false --latest
