@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - 'build/desktop-test-packages'
+  pull_request:
+    paths:
+      - '.github/workflows/desktop-packages.yaml'
+      - 'scripts/package-desktop.py'
+      - 'scripts/desktop-package.spec'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -40,9 +45,6 @@ jobs:
           cache-dependency-path: device-sim-py/requirements*.txt
       - name: Install packaging dependencies
         run: python -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0
-      - name: Install Windows SpeexDSP
-        if: runner.os == 'Windows'
-        run: vcpkg install speexdsp:x64-windows
       - name: Install macOS audio libraries
         if: runner.os == 'macOS'
         run: brew install speexdsp opus

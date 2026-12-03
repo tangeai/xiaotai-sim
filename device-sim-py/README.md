@@ -134,10 +134,9 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 
 在目标系统上用原生 Python 3.12 打包。从仓库根目录运行对应命令。
 
-**Windows x64（PowerShell）**。先安装 x64 版 Python 3.12 和 vcpkg，将 `VCPKG_ROOT` 设为 vcpkg 的安装目录。
+**Windows x64（PowerShell）**。先安装 x64 版 Python 3.12。脚本会下载、核验并缓存 MSYS2 的 SpeexDSP 预编译库。如果本机已通过 vcpkg 安装 `speexdsp:x64-windows`，脚本优先使用它，可通过 `VCPKG_ROOT` 指定 vcpkg 目录。[MSYS2 SpeexDSP 包](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-speexdsp)
 
 ```powershell
-vcpkg install speexdsp:x64-windows
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0
 .\.venv\Scripts\python.exe scripts/package-desktop.py

@@ -9,11 +9,60 @@ import platform
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from urllib.request import urlopen
 
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "XiaoTai-Sim"
 FFMPEG_COMMIT = "1c28c14f778a167936fe5e026e07b17223db39e5"
+SPEEXDSP_VERSION = "1.2.1-2"
+SPEEXDSP_URL = (
+    "https://mirror.msys2.org/mingw/ucrt64/"
+    f"mingw-w64-ucrt-x86_64-speexdsp-{SPEEXDSP_VERSION}-any.pkg.tar.zst"
+)
+SPEEXDSP_SHA256 = "397f3e3b7922cc7016c965ba42a67c22372ab8e0c4c144eddd26092a562acbf8"
+
+
+def windows_speexdsp(work: Path) -> tuple[Path, Path]:
+    vcpkg = os.environ.get("VCPKG_INSTALLATION_ROOT") or os.environ.get("VCPKG_ROOT")
+    if not vcpkg and (vcpkg_exe := shutil.which("vcpkg.exe")):
+        vcpkg = Path(vcpkg_exe).resolve().parent
+    if vcpkg:
+        native = Path(vcpkg).resolve() / "installed" / "x64-windows"
+        dll = native / "bin" / "libspeexdsp.dll"
+        license_file = native / "share" / "speexdsp" / "copyright"
+        if dll.is_file() and license_file.is_file():
+            return dll, license_file
+
+    cache = work / f"msys2-speexdsp-{SPEEXDSP_VERSION}"
+    dll = cache / "libspeexdsp.dll"
+    license_file = cache / "LICENSE"
+    if dll.is_file() and license_file.is_file():
+        return dll, license_file
+
+    print(f"Downloading SpeexDSP {SPEEXDSP_VERSION} for Windows x64 from MSYS2", flush=True)
+    tar = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
+    with TemporaryDirectory(dir=work) as tmp:
+        staging = Path(tmp)
+        archive = staging / "speexdsp.pkg.tar.zst"
+        with urlopen(SPEEXDSP_URL, timeout=30) as response:
+            content = response.read()
+        if hashlib.sha256(content).hexdigest() != SPEEXDSP_SHA256:
+            raise ValueError("MSYS2 SpeexDSP archive SHA-256 mismatch")
+        archive.write_bytes(content)
+        for member, target in (
+            ("ucrt64/bin/libspeexdsp-1.dll", dll),
+            ("ucrt64/share/licenses/speexdsp/LICENSE", license_file),
+        ):
+            data = subprocess.check_output([str(tar), "-xOf", str(archive), member])
+            if not data:
+                raise ValueError(f"Empty SpeexDSP archive member: {member}")
+            (staging / target.name).write_bytes(data)
+        cache.mkdir(exist_ok=True)
+        (staging / dll.name).replace(dll)
+        (staging / license_file.name).replace(license_file)
+    return dll, license_file
 
 
 def mac_ffmpeg(work: Path, artifacts: Path) -> Path:
@@ -74,18 +123,19 @@ def main():
     dist = work / "bundle"
     env = os.environ.copy()
     if is_windows:
-        vcpkg = os.environ.get("VCPKG_INSTALLATION_ROOT") or os.environ.get("VCPKG_ROOT")
-        if not vcpkg:
-            parser.error("Set VCPKG_ROOT to the vcpkg installation directory.")
-        native = Path(vcpkg) / "installed" / "x64-windows"
-        speex = native / "bin" / "libspeexdsp.dll"
-        speex_license = native / "share" / "speexdsp" / "copyright"
+        try:
+            speex, speex_license = windows_speexdsp(work)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            parser.error(
+                f"Could not prepare SpeexDSP from MSYS2: {exc}. "
+                "Alternatively install speexdsp:x64-windows with vcpkg and set VCPKG_ROOT."
+            )
     else:
         native = Path(subprocess.check_output(["brew", "--prefix", "speexdsp"], text=True).strip())
         speex = native / "lib" / "libspeexdsp.1.dylib"
         speex_license = native / "COPYING"
-    if not speex.is_file() or not speex_license.is_file():
-        parser.error("Install SpeexDSP with brew install speexdsp or vcpkg install speexdsp:x64-windows.")
+        if not speex.is_file() or not speex_license.is_file():
+            parser.error("Install SpeexDSP with brew install speexdsp.")
     env["XIAOTAI_PACKAGE_SPEEXDSP"] = str(speex)
     env["XIAOTAI_PACKAGE_SPEEXDSP_LICENSE"] = str(speex_license)
     if not is_windows:
