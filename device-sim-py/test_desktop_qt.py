@@ -186,6 +186,7 @@ class QtDesktopTests(unittest.TestCase):
             QTest.qWait(50)
 
             controls = window.findChild(QObject, "controlPanel")
+            right_panel = window.findChild(QObject, "rightPanel")
             logs = window.findChild(QObject, "logSection")
             log_view = window.findChild(QObject, "logView")
             for name in ("openDevicesButton", "primaryButton", "endButton", "roomButton", "wechatButton",
@@ -198,7 +199,8 @@ class QtDesktopTests(unittest.TestCase):
                     self.assertLessEqual(bottom(control), bottom(controls) + 1)
             self.assertLessEqual(bottom(controls), top(logs))
             self.assertTrue(log_view.property("visible"))
-            self.assertLessEqual(bottom(log_view), window.height())
+            self.assertLessEqual(bottom(log_view), bottom(right_panel))
+            self.assertLessEqual(bottom(right_panel), window.height())
         finally:
             del window, engine
             device.dispose()

@@ -10,6 +10,7 @@ ApplicationWindow {
     readonly property color ink: "#182823"
     readonly property color quiet: "#53665e"
     readonly property color accent: "#176a51"
+    readonly property bool compactHeight: height < 680
 
     width: 1100
     height: 740
@@ -44,7 +45,7 @@ ApplicationWindow {
     onActiveChanged: if (!active && device) device.setTalk(false)
 
     header: Rectangle {
-        height: 68
+        height: window.compactHeight ? 60 : 68
         color: "#fbfcfa"
         RowLayout {
             anchors.fill: parent
@@ -98,7 +99,7 @@ ApplicationWindow {
 
     RowLayout {
         anchors.fill: parent
-        anchors.margins: window.height < 680 ? 14 : 24
+        anchors.margins: window.compactHeight ? 12 : 24
         spacing: 20
 
         DeviceScreen {
@@ -110,6 +111,7 @@ ApplicationWindow {
         }
 
         Rectangle {
+            objectName: "rightPanel"
             Layout.preferredWidth: Math.min(376, Math.max(344, window.width * 0.41))
             Layout.fillHeight: true
             radius: 20
@@ -118,8 +120,8 @@ ApplicationWindow {
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: 14
-                spacing: 8
+                anchors.margins: window.compactHeight ? 12 : 14
+                spacing: window.compactHeight ? 6 : 8
 
                 ColumnLayout {
                     objectName: "controlPanel"
@@ -447,7 +449,7 @@ ApplicationWindow {
                         objectName: "logView"
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        Layout.minimumHeight: 88
+                        Layout.minimumHeight: window.compactHeight ? 60 : 88
                         Layout.preferredHeight: 140
                         contentWidth: availableWidth
                         clip: true
