@@ -148,15 +148,18 @@ class DeviceSimulatorTests(unittest.TestCase):
 
     def test_default_desktop_validates_microphone_and_camera_on_both_platforms(self):
         for platform in ("darwin", "win32"):
-            with self.subTest(platform=platform), mock.patch.object(device_sim_main.sys, "platform", platform), \
+            with self.subTest(platform=platform), \
+                    mock.patch("ai_audio_codec.validate_live_codecs") as codecs, \
+                    mock.patch("audio_device.configure_audio_devices") as audio, \
+                    mock.patch.object(device_sim_main.sys, "platform", platform), \
                     mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py"]), \
                     mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
                     mock.patch.dict("sys.modules", {"rtc_ai_hw": mock.Mock()}), \
-                    mock.patch("audio_device.configure_audio_devices") as audio, \
                     mock.patch.object(device_sim_main, "validate_camera_source") as camera, \
                     mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
                     self.assertRaisesRegex(RuntimeError, "discovery"):
                 device_sim_main.main()
+            codecs.assert_called_once()
             audio.assert_called_once_with(None, None)
             camera.assert_called_once_with(0)
 
