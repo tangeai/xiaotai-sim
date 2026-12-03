@@ -11,6 +11,7 @@ from typing import Dict, NamedTuple
 
 from callback_work_queue import CallbackWorkQueue
 from sdk_callback_guard import SdkCallbackGuard
+from sdk_version import SDK_DISPLAY_NAME
 import tirtc_sdk as sdk
 from tirtc_sdk import (
     OnAudioCB,
@@ -95,7 +96,7 @@ class TiRtcRuntime:
         with self._lock:
             if self._start_submitted:
                 raise RuntimeError(
-                    f"TiRTC 已启动，不能修改 {service.value} 回调")
+                    f"{SDK_DISPLAY_NAME} 已启动，不能修改 {service.value} 回调")
             self._handlers[service] = callbacks
             self._accepts_inbound[service] = accepts_inbound
             if callback_guard is not None:
@@ -124,9 +125,9 @@ class TiRtcRuntime:
             if self._started:
                 return
             if self._start_submitted:
-                raise RuntimeError("TiRTC SDK 正在启动")
+                raise RuntimeError(f"{SDK_DISPLAY_NAME} SDK 正在启动")
             if not self._handlers:
-                raise RuntimeError("没有注册 TiRTC 业务回调")
+                raise RuntimeError(f"没有注册 {SDK_DISPLAY_NAME} 业务回调")
             self._started_event.clear()
             self._stopped_event.clear()
             service_guards = tuple(self._service_guards.values())
@@ -201,10 +202,10 @@ class TiRtcRuntime:
             with self._lock:
                 self._start_submitted = True
             self._info(
-                f"TiRTC {sdk.TiRtcGetVersion().decode()} 启动中"
+                f"{SDK_DISPLAY_NAME} {sdk.TiRtcGetVersion().decode()} 启动中"
                 "（进程级单实例）")
             if not self._started_event.wait(timeout=10.0):
-                raise RuntimeError("等待 TiRTC SYS_STARTED 超时")
+                raise RuntimeError(f"等待 {SDK_DISPLAY_NAME} SYS_STARTED 超时")
         except BaseException:
             self.stop()
             raise
@@ -239,7 +240,7 @@ class TiRtcRuntime:
                     f"TiRtcStop rc={rc} "
                     f"({sdk.TiRtcGetErrorStr(rc).decode()})")
             if not self._stopped_event.wait(timeout=8.0):
-                raise RuntimeError("等待 TiRTC SYS_STOPPED 超时，保留 SDK 与回调资源")
+                raise RuntimeError(f"等待 {SDK_DISPLAY_NAME} SYS_STOPPED 超时，保留 SDK 与回调资源")
             self._callback_guard.wait_for_all()
             for guard in service_guards:
                 guard.wait_for_all()
@@ -277,12 +278,12 @@ class TiRtcRuntime:
                 timeout=8.0,
             )
         if not released:
-            raise RuntimeError("等待 TiRTC 连接释放超时，保留 SDK 与回调资源")
+            raise RuntimeError(f"等待 {SDK_DISPLAY_NAME} 连接释放超时，保留 SDK 与回调资源")
 
     def activate(self, service: ServiceKind) -> int:
         with self._lock:
             if not self._started:
-                raise RuntimeError("TiRTC SDK 尚未启动")
+                raise RuntimeError(f"{SDK_DISPLAY_NAME} SDK 尚未启动")
             if service not in self._handlers:
                 raise RuntimeError(f"{service.value} 未注册回调")
             if self._active_service is not None:
@@ -601,7 +602,7 @@ class TiRtcRuntime:
     @staticmethod
     def _write_sdk_log(data: bytes) -> None:
         line = data.decode(errors="replace")
-        print(f"\033[0;90m[TiRTC-SDK]\033[0m {line}", flush=True)
+        print(f"\033[0;90m[{SDK_DISPLAY_NAME}-SDK]\033[0m {line}", flush=True)
 
     @staticmethod
     def _handle_value(hconn) -> int | None:

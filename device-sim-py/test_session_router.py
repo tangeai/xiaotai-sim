@@ -214,6 +214,12 @@ class SessionMessageRouterTests(unittest.TestCase):
 
 
 class TerminalControllerTests(unittest.TestCase):
+    def test_version_displays_tirtc_brand(self):
+        terminal = TerminalController(mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
+        with redirect_stdout(io.StringIO()) as output:
+            terminal.execute("version", threading.Event())
+        self.assertIn("探鸽TiRTC ", output.getvalue())
+
     def test_firmware_only_commands_are_listed_and_reported_as_unsupported(self):
         commands = (
             "wifi-change", 'wifi-set "Home WiFi" "test-password"', "wifi-clear", "wificlear",
