@@ -1,5 +1,6 @@
 """Exercise Qt Quick controls and worker events without a device or display server."""
 
+import gc
 import importlib.util
 from pathlib import Path
 import sys
@@ -99,6 +100,13 @@ class QtDesktopTests(unittest.TestCase):
         data_dir = patch("desktop_ui.user_data_dir", return_value=self.data_dir)
         data_dir.start()
         self.addCleanup(data_dir.stop)
+
+    def tearDown(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+
+        # Drain each window's deferred deletions before Qt processes the next test's worker events.
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        gc.collect()
 
     def test_linux_without_a_display_does_not_start_qt(self):
         from desktop_ui import DesktopUnavailable, launch
