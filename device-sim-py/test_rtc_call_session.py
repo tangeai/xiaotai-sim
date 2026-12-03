@@ -198,10 +198,11 @@ class ContactHTTPTests(unittest.TestCase):
             "msg": "all targets offline",
         }
 
-        with mock.patch(
+        with mock.patch("rtc_call_session.emit") as feedback, mock.patch(
                 "rtc_call_session.requests.post",
                 return_value=response) as post:
             self.state.do_call("peer-device")
+        feedback.assert_called_once_with(call_error="offline")
 
         post.assert_called_once_with(
             "https://call.example/v1/call/request",

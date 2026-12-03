@@ -91,8 +91,8 @@ def set_log_level(level: str) -> None:
 
 
 def configure_talkback(enabled: bool = False, recv_dir: str = "",
-                       device_id: str = "", playback: bool = False) -> None:
-    """配置 H5 对讲录音及可选扬声器播放。在 start_service() 前调用。"""
+                       device_id: str = "", playback: bool = False):
+    """配置 H5 录音和播放，返回可共享给麦克风采集的 AEC。"""
     global _talkback_recorder, _talkback_speaker
     _close_talkback_playback()
     if enabled:
@@ -104,9 +104,12 @@ def configure_talkback(enabled: bool = False, recv_dir: str = "",
     if playback:
         try:
             from audio_device import SpeakerPlayback, select_speaker
+            from rtc_aec import create_desktop_aec
             speaker_device = select_speaker()
             _talkback_speaker = SpeakerPlayback(speaker_device)
+            _talkback_speaker.echo = create_desktop_aec(_info, _warn)
             _info(f"Web 对讲扬声器播放已启用: device={speaker_device}")
+            return _talkback_speaker.echo
         except Exception as exc:
             _talkback_speaker = None
             _warn(f"Web 对讲扬声器不可用，将仅保存录音: {exc}")
@@ -116,8 +119,12 @@ def _close_talkback_playback() -> None:
     global _talkback_speaker
     if _talkback_speaker is None:
         return
-    _talkback_speaker.close()
+    speaker = _talkback_speaker
     _talkback_speaker = None
+    speaker.close()
+    echo = getattr(speaker, "echo", None)
+    if echo is not None:
+        echo.close()
 
 
 def _open_talkback_file() -> None:

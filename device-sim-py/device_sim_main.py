@@ -13,11 +13,13 @@ device_sim_main.py — 模拟 RTC 设备完整生命周期
 import argparse
 import importlib
 import json
+import math
 import os
 import base64
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 
 from app_paths import user_data_dir
@@ -48,14 +50,21 @@ if not _is_supported_python():
 # Start the window before native SDK and media imports. Worker startup errors
 # (including a missing binary) are then visible inside the window.
 if (__name__ == "__main__" and os.environ.get(WORKER_ENV) != "1"
-        and not {"-h", "--help", "--list-audio-devices", "--package-smoke-test"}.intersection(sys.argv[1:])):
-    from desktop_ui import DesktopUnavailable, launch
+        and not {"-h", "--help", "--headless", "--list-audio-devices",
+                 "--package-smoke-test"}.intersection(sys.argv[1:])):
     try:
-        sys.exit(launch(sys.argv[1:]))
-    except DesktopUnavailable as exc:
-        if not sys.platform.startswith("linux"):
-            sys.exit(str(exc))
-        print(f"[device] {exc} 使用终端和模拟音视频文件继续运行。", file=sys.stderr, flush=True)
+        from desktop_ui import DesktopUnavailable, launch
+    except ImportError:
+        from desktop_i18n import desktop_language, translator
+        desktop_error = translator(desktop_language())("缺少 Qt 图形组件，请安装 requirements.txt 中的依赖。")
+    else:
+        try:
+            sys.exit(launch(sys.argv[1:]))
+        except DesktopUnavailable as exc:
+            desktop_error = str(exc)
+    if not sys.platform.startswith("linux"):
+        sys.exit(desktop_error)
+    print(f"[device] {desktop_error} 使用终端和模拟音视频文件继续运行。", file=sys.stderr, flush=True)
 
 if getattr(sys, "frozen", False):
     if sys.platform == "darwin":
@@ -139,6 +148,7 @@ from media_formats import (
     VIDEO_FORMAT_CHOICES,
     normalize_audio_format,
     AI_AUDIO_FORMAT_CHOICES,
+    DEFAULT_AI_DOWN_AUDIO_FORMAT,
     ai_audio_descriptor,
     validate_with_mic_audio_formats,
 )
@@ -149,7 +159,7 @@ from device_flow import (
     fetch_services,
     report_device, get_mqtt_token,
     connect_temp_mqtt, connect_mqtt_blocking, set_log_level,
-    DeviceResetError,
+    BindingTimeout, DeviceResetError,
 )
 _rtc_stream_available = False
 try:
@@ -220,6 +230,19 @@ def _fetch_binding_audio(server, code, token):
         emit(binding_error=str(exc), code=code)
 
 
+def _binding_expiry(temp_token):
+    # The server-issued exp controls display and refresh only. MQTT verifies the token.
+    try:
+        payload = temp_token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        expiry = claims["exp"]
+        if type(expiry) is int and 0 < expiry < 2**53:
+            return expiry
+    except (IndexError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def _bind_via_scan(args, server: str, broker_host: str, broker_port: int, broker_tls: bool,
                    device_id: str = "", device_key: str = "", homepage_url: str = ""):
     """阶段一：report → 展示验证码 → 临时 MQTT 等待绑定，返回 (device_id, device_key)。
@@ -233,14 +256,40 @@ def _bind_via_scan(args, server: str, broker_host: str, broker_port: int, broker
     # runtime credentials passed by the reset/rebind path.
     report_device_id = device_id or args.device_id
     report_device_key = device_key or args.device_key
+    desktop = os.environ.get(WORKER_ENV) == "1"
+    emit(binding_state="fetching")
+    while True:
+        try:
+            result = _wait_for_binding(args, server, broker_host, broker_port, broker_tls,
+                                       report_device_id, report_device_key, homepage_url, desktop)
+            break
+        except BindingTimeout:
+            if not desktop:
+                raise
+            emit(binding_state="refreshing")
+            time.sleep(1)
+    emit(binding_state="complete")
+    if result:
+        return result["device_id"], result["device_key"]
+    return report_device_id, report_device_key
+
+
+def _wait_for_binding(args, server, broker_host, broker_port, broker_tls,
+                      report_device_id, report_device_key, homepage_url, desktop):
     report_data = report_device(server, args.mac, report_device_id, report_device_key)
     code          = report_data["code"]
-    emit(binding=str(code))
     temp_token    = report_data["temp_token"]
     temp_client_id = report_data.get("temp_client_id")
     if not temp_client_id:
         print("服务端未返回 temp_client_id，请升级 device-server", file=sys.stderr)
         sys.exit(1)
+    expiry = _binding_expiry(temp_token)
+    timeout = args.timeout
+    if desktop and expiry is not None:
+        timeout = math.ceil(expiry - time.time())
+        if timeout <= 0:
+            raise BindingTimeout("验证码已过期")
+    emit(binding=str(code), binding_expires_at=expiry)
     print(f"\033[1;32m[device]\033[0m 验证码      : \033[1;30;103m {code} \033[0m  \033[92m← 设备 TTS 播报此 6 位数字\033[0m")
     print(f"\033[0;32m[device]\033[0m temp_token   : <hidden>")
     print(f"\033[0;32m[device]\033[0m temp_client  : {temp_client_id}")
@@ -254,35 +303,18 @@ def _bind_via_scan(args, server: str, broker_host: str, broker_port: int, broker
                          daemon=True, name="binding-audio").start()
     _print_bind_guide(homepage_url)
     print()
-    try:
-        result = connect_temp_mqtt(
-            broker_host=broker_host,
-            broker_port=broker_port,
-            temp_client_id=temp_client_id,
-            temp_token=temp_token,
-            timeout_sec=args.timeout,
-            use_tls=broker_tls,
-            existing_credentials=(report_device_id, report_device_key),
-            persist_credentials=lambda did, key: _save_creds(did, key, args.creds_file),
-        )
-    finally:
-        emit(binding="")
-    # bind_ok means we already have credentials (pre-burned path);
-    # auth_grant means we got new credentials (scan-code path).
-    if result:
-        device_id  = result["device_id"]
-        device_key = result["device_key"]
-    else:
-        device_id = report_device_id
-        device_key = report_device_key
-    print()
-    print(f"\033[0;32m[device]\033[0m ══════════════════════════════════════")
-    print(f"\033[0;32m[device]\033[0m  绑定完成！本地持久化存储（Flash）：")
-    print(f"\033[0;32m[device]\033[0m    device_id  = {device_id}")
-    print(f"\033[0;32m[device]\033[0m    device_key = <hidden>")
-    print(f"\033[0;32m[device]\033[0m    (来源: {'预烧凭证' if not result else 'auth_grant 下发'})")
-    print(f"\033[0;32m[device]\033[0m ══════════════════════════════════════")
-    return device_id, device_key
+    result = connect_temp_mqtt(
+        broker_host=broker_host,
+        broker_port=broker_port,
+        temp_client_id=temp_client_id,
+        temp_token=temp_token,
+        timeout_sec=timeout,
+        use_tls=broker_tls,
+        existing_credentials=(report_device_id, report_device_key),
+        persist_credentials=lambda did, key: _save_creds(did, key, args.creds_file),
+    )
+    print("\033[0;32m[device]\033[0m 绑定完成，凭证已保存", flush=True)
+    return result
 
 
 def main():
@@ -309,9 +341,10 @@ def main():
     parser.add_argument("--creds-file", default=os.getenv("CREDS_FILE", ""),
                         dest="creds_file", help=f"设备凭证文件路径（默认 {user_data_dir() / 'device_creds.json'}）")
     parser.add_argument("--timeout",    default=190, type=int,
-                        help="等待绑定超时秒数（默认 190）")
+                        help="终端等待绑定超时秒数（默认 190）；桌面窗口使用服务端验证码有效期")
     parser.add_argument("--file-media", action="store_true",
                         help="使用模拟音视频文件（Linux 默认；Windows 和 macOS 默认使用外设）")
+    parser.add_argument("--headless", action="store_true", help="从终端运行，不打开桌面窗口")
     parser.add_argument("--with-mic", action="store_true", dest="with_mic",
                         help="使用本机麦克风/扬声器；上下行必须使用相同的 "
                              "alaw_8khz 或 alaw_16khz")
@@ -354,9 +387,10 @@ def main():
     ai_audio.add_argument("--ai-up-audio-format", default=os.getenv("AI_UP_AUDIO_FORMAT") or None,
                           type=normalize_audio_format, choices=AI_AUDIO_FORMAT_CHOICES,
                           help="AI 上行格式，默认沿用 --up-audio-format")
-    ai_audio.add_argument("--ai-down-audio-format", default=os.getenv("AI_DOWN_AUDIO_FORMAT") or None,
+    ai_audio.add_argument("--ai-down-audio-format",
+                          default=os.getenv("AI_DOWN_AUDIO_FORMAT") or DEFAULT_AI_DOWN_AUDIO_FORMAT,
                           type=normalize_audio_format, choices=AI_AUDIO_FORMAT_CHOICES,
-                          help="AI 下行格式，默认沿用 --down-audio-format")
+                          help=f"AI 下行格式（默认 {DEFAULT_AI_DOWN_AUDIO_FORMAT}）")
     ai_audio.add_argument("--ai-up-audio-file", default=os.getenv("AI_UP_AUDIO_FILE", ""),
                           help="AI 上行预编码文件，默认沿用 --up-audio-file；麦克风模式忽略")
     parser.add_argument("--recognition-server", default=os.getenv("RECOGNITION_SERVER", ""),
@@ -375,17 +409,34 @@ def main():
 
     if args.package_smoke_test:
         import subprocess
-        import tkinter
+        from PySide6.QtCore import qVersion
+        from desktop_ui import smoke_test
         from tirtc_sdk import TiRtcGetVersion
 
-        for path in (_default_audio_file, _default_video_file):
-            if not os.path.getsize(path):
-                parser.error(f"打包素材为空：{path}")
+        assets = (_default_audio_file, _default_video_file,
+                  *(os.path.join(_assets, name) for name in
+                    ("app-icon.png", "wx_xiaotai.png",
+                     "kids_watch_incoming_tiny.wav", "kids_watch_outgoing_tiny.wav")))
+        for path in assets:
+            if not os.path.isfile(path) or not os.path.getsize(path):
+                parser.error(f"打包素材不存在或为空：{path}")
         missing = _find_missing_deps(_OPTIONAL_HW_AUDIO_DEPS + (
             _OPTIONAL_CAMERA_DEPS if sys.platform == "win32" else [("av", "av")]
         ))
         if missing:
             parser.error(f"打包依赖缺失：{missing}")
+        if getattr(sys, "frozen", False):
+            from ai_audio_codec import validate_live_codecs
+            from rtc_aec import AcousticEchoCanceller
+
+            validate_live_codecs("alaw_8khz", DEFAULT_AI_DOWN_AUDIO_FORMAT)
+            aec = AcousticEchoCanceller()
+            try:
+                silence = bytes(aec.frame_bytes)
+                if aec.process(silence) != silence:
+                    parser.error("随附的 SpeexDSP AEC 静音检查失败")
+            finally:
+                aec.close()
         if getattr(sys, "frozen", False) and sys.platform == "darwin":
             devices = subprocess.check_output(
                 [str(Path(sys._MEIPASS) / "bin" / "ffmpeg"), "-hide_banner", "-devices"],
@@ -393,7 +444,8 @@ def main():
             )
             if "avfoundation" not in devices:
                 parser.error("随附的 FFmpeg 缺少 AVFoundation")
-        print(f"Desktop package ready: Tk {tkinter.TkVersion}, TiRTC {TiRtcGetVersion().decode()}")
+        smoke_test()
+        print(f"Desktop package ready: Qt {qVersion()}, TiRTC {TiRtcGetVersion().decode()}")
         return
 
     if args.list_audio_devices:
@@ -423,17 +475,14 @@ def main():
     if args.with_camera and args.up_video_format != "h264":
         parser.error("--with-camera 要求 --up-video-format=h264")
     ai_up = args.ai_up_audio_format or args.up_audio_format
-    ai_down = args.ai_down_audio_format or args.down_audio_format
+    ai_down = args.ai_down_audio_format
     if (not args.with_mic and ai_up != args.up_audio_format
             and not args.ai_up_audio_file):
         parser.error("AI 上行格式与通用格式不同时，需要提供匹配的 --ai-up-audio-file")
     try:
         ai_audio_descriptor(ai_up)
         ai_audio_descriptor(ai_down)
-        if args.with_mic:
-            from ai_audio_codec import validate_live_codecs
-            validate_live_codecs(ai_up, ai_down)
-    except (ValueError, RuntimeError, OSError, AttributeError) as exc:
+    except ValueError as exc:
         parser.error(f"AI 音频配置失败：{exc}")
     if args.with_mic:
         try:
@@ -454,6 +503,11 @@ def main():
                 "python -m pip install -r requirements-audio.txt "
                 f"（缺少: {missing}）"
             )
+        try:
+            from ai_audio_codec import validate_live_codecs
+            validate_live_codecs(ai_up, ai_down)
+        except (ValueError, RuntimeError, OSError, AttributeError) as exc:
+            parser.error(f"AI 音频配置失败：{exc}")
         try:
             from audio_device import configure_audio_devices
             configure_audio_devices(args.mic_device, args.speaker_device)
@@ -487,8 +541,11 @@ def main():
     if AUDIO_FORMATS[args.down_audio_format].codec not in ("alaw", "amr", "opus"):
         parser.error("--down-audio-format 必须使用 VoIP 支持的 alaw/amr/opus 编码")
 
-    emit(media={"audio": "麦克风" if args.with_mic else args.up_audio_file,
+    emit(media={"audio": None if args.with_mic else args.up_audio_file,
                 "video": args.up_video_file, "speaker": args.with_mic})
+    if os.environ.get(WORKER_ENV) == "1" and args.with_mic:
+        from audio_device import select_speaker
+        emit(ringtone_speaker=select_speaker())
     for label, path in (("上行音频", "" if args.with_mic else args.up_audio_file), ("上行视频", args.up_video_file),
                         ("AI 上行音频", "" if args.with_mic else args.ai_up_audio_file)):
         if (path and not is_camera_source(path)
@@ -602,12 +659,17 @@ def main():
             def report_session():
                 previous = None
                 while not stop_event.is_set():
-                    pending = runtime.arbiter.pending
-                    owner = runtime.arbiter.current
+                    owner, pending, _ = runtime.arbiter.status()
                     session = (pending.value if pending else "", owner.value if owner else "")
-                    if previous != session:
-                        emit(session=session)
-                        previous = session
+                    phase, name = "", ""
+                    kind = pending or owner
+                    if kind and kind.value in ("call", "voip"):
+                        call = runtime.call if kind.value == "call" else runtime.voip
+                        phase, name = call.desktop_call_status(bool(pending))
+                    snapshot = (session, phase, name)
+                    if previous != snapshot:
+                        emit(session=session, ringing=phase, caller_name=name)
+                        previous = snapshot
                     stop_event.wait(0.2)
             threading.Thread(target=report_session, daemon=True, name="desktop-status").start()
         command_thread = threading.Thread(

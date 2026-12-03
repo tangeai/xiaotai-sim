@@ -46,7 +46,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libopus0 libopencore-amrnb0 libopencore-amrwb0 libvo-amrwbenc0
+          sudo apt-get install --yes libopus0 libopencore-amrnb0 libopencore-amrwb0 libvo-amrwbenc0 libspeexdsp1
       - name: Python simulator tests
         working-directory: device-sim-py
         env:

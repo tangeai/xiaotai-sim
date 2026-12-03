@@ -1,0 +1,594 @@
+import QtQuick
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+Rectangle {
+    id: stage
+    required property QtObject device
+    required property var screenState
+
+    color: "#dfe8df"
+    Material.theme: Material.Dark
+    Material.accent: "#9ed9b6"
+    radius: 20
+    border.color: "#d1ddd3"
+
+    Rectangle {
+        id: enclosure
+        anchors.centerIn: parent
+        width: Math.min(stage.width - 32, 492, (stage.height - 34) * 1.03)
+        height: width / 1.03
+        radius: 32
+        color: "#21302a"
+        border.color: "#31433a"
+        border.width: 2
+
+        Rectangle {
+            width: 7
+            height: 7
+            radius: 4
+            color: "#738a7c"
+            border.color: "#10251b"
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: 14
+        }
+
+        Rectangle {
+            id: screen
+            objectName: "deviceScreen"
+            anchors.fill: parent
+            anchors.margins: 14
+            anchors.topMargin: 32
+            anchors.bottomMargin: 36
+            radius: 20
+            clip: true
+            color: "#0e211a"
+            border.color: "#375748"
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 15
+                spacing: 9
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: (stage.screenState.page === "home" && !stage.screenState.ringing
+                              && !stage.screenState.callFeedback)
+                             || !!stage.screenState.binding
+                    Label {
+                        text: stage.device.text("◉ 小钛")
+                        font.pixelSize: 14
+                        font.weight: Font.DemiBold
+                        color: "#b6e5ca"
+                    }
+                    Item { Layout.fillWidth: true }
+                    Label {
+                        text: stage.screenState.binding ? stage.device.text("绑定设备") : stage.screenState.status
+                        color: "#a4c5b4"
+                        font.pixelSize: 13
+                    }
+                }
+
+                StackLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    currentIndex: stage.screenState.binding ? 1 :
+                                  stage.screenState.ringing ? 5 :
+                                  stage.screenState.online && stage.screenState.callFeedback ? 6 :
+                                  stage.screenState.page === "menu" ? 2 :
+                                  stage.screenState.page === "contacts" ? 3 :
+                                  stage.screenState.page === "room" ? 4 : 0
+
+                    Item {
+                        ColumnLayout {
+                            anchors.fill: parent
+                            spacing: 8
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+
+                                Item {
+                                    anchors.centerIn: parent
+                                    width: Math.min(parent.width * 0.70, 208)
+                                    height: Math.min(parent.height * 0.70, 150)
+                                    visible: !preview.visible
+
+                                    Row {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.verticalCenterOffset: -6
+                                        spacing: parent.width * 0.21
+                                        Repeater {
+                                            model: 2
+                                            Rectangle {
+                                                width: Math.min(51, parent.parent.width * 0.26)
+                                                height: Math.min(58, parent.parent.height * 0.52)
+                                                radius: width / 2.8
+                                                color: "#bef3d3"
+                                                Rectangle {
+                                                    width: parent.width * 0.31
+                                                    height: parent.height * 0.57
+                                                    radius: width / 2
+                                                    x: parent.width * 0.53
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    color: "#24513b"
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        anchors.bottom: parent.bottom
+                                        anchors.bottomMargin: 4
+                                        width: Math.min(26, parent.height * 0.29)
+                                        height: stage.screenState.owner === "ai" ? 11 : 5
+                                        radius: height / 2
+                                        color: "#9ed9b6"
+                                        Behavior on height { NumberAnimation { duration: 150 } }
+                                    }
+                                }
+
+                                Image {
+                                    id: preview
+                                    objectName: "videoPreview"
+                                    anchors.fill: parent
+                                    visible: status === Image.Ready
+                                    source: stage.screenState.preview
+                                    fillMode: Image.PreserveAspectFit
+                                    cache: false
+                                }
+
+                                TapHandler {
+                                    enabled: stage.screenState.online
+                                    onTapped: stage.device.primary()
+                                }
+                            }
+                            Label {
+                                objectName: "aiCaption"
+                                Layout.fillWidth: true
+                                visible: stage.screenState.online && stage.screenState.owner === "ai"
+                                         && !stage.screenState.pending && text.length > 0
+                                text: stage.screenState.aiCaption
+                                textFormat: Text.PlainText
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                                font.pixelSize: 16
+                                color: "#e4faed"
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: stage.device.text(!stage.screenState.online ? "请查看设备日志" :
+                                                           stage.screenState.pending ? "点屏幕接听" :
+                                                           stage.screenState.owner ? "点屏幕结束会话" :
+                                                           "点屏幕开始 AI 对话")
+                                    color: "#a4c5b4"
+                                    font.pixelSize: 13
+                                    wrapMode: Text.WordWrap
+                                }
+                                ActionButton {
+                                    visible: !!stage.screenState.pending
+                                    text: stage.device.text("拒接")
+                                    onClicked: stage.device.end()
+                                }
+                                ActionButton {
+                                    enabled: stage.screenState.online
+                                    text: stage.device.text("设备菜单")
+                                    onClicked: stage.device.showMenu()
+                                }
+                            }
+                        }
+                    }
+
+
+                    ColumnLayout {
+                        spacing: 6
+                        Item { Layout.fillHeight: true }
+                        Label {
+                            Layout.fillWidth: true
+                            visible: stage.screenState.binding !== "waiting"
+                            text: stage.device.text(stage.screenState.binding === "complete" ? "绑定成功，正在启动…" :
+                                                    stage.screenState.binding === "refreshing" ? "正在刷新验证码…" :
+                                                    "正在获取验证码…")
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: 19
+                            color: "#e4faed"
+                        }
+                        ColumnLayout {
+                            visible: stage.screenState.binding === "waiting"
+                            Layout.fillWidth: true
+                            spacing: 5
+                            Repeater {
+                                model: ["打开 https://xiaotai.chat", "首次使用先注册，已有账号直接登录",
+                                        "选择「添加设备」，输入下方验证码"]
+                                Label {
+                                    required property string modelData
+                                    Layout.fillWidth: true
+                                    horizontalAlignment: Text.AlignHCenter
+                                    wrapMode: Text.WordWrap
+                                    text: stage.device.text(modelData)
+                                    color: "#d7eee0"
+                                    font.pixelSize: 13
+                                }
+                            }
+                            RowLayout {
+                                objectName: "pairingDigits"
+                                Layout.alignment: Qt.AlignHCenter
+                                Layout.topMargin: 8
+                                Layout.bottomMargin: 4
+                                spacing: 5
+                                Repeater {
+                                    model: stage.screenState.code.split("")
+                                    Rectangle {
+                                        required property string modelData
+                                        Layout.preferredWidth: Math.min(42, (screen.width - 48) / 6)
+                                        Layout.preferredHeight: Math.min(52, screen.height * 0.19)
+                                        radius: 8
+                                        color: "#254538"
+                                        Label {
+                                            anchors.centerIn: parent
+                                            text: parent.modelData
+                                            color: "#dafee7"
+                                            font.pixelSize: Math.min(29, parent.height * 0.63)
+                                            font.weight: Font.DemiBold
+                                            font.features: { "tnum": 1 }
+                                        }
+                                    }
+                                }
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                visible: stage.screenState.remaining >= 0
+                                text: stage.device.text("有效期剩余 {seconds} 秒").replace("{seconds}", stage.screenState.remaining)
+                                horizontalAlignment: Text.AlignHCenter
+                                color: "#bef3d3"
+                                font.pixelSize: 13
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: stage.device.text(stage.screenState.fileMedia ? "等待绑定" : "等待绑定，验证码将语音播报 3 次")
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.WordWrap
+                                color: "#a4c5b4"
+                                font.pixelSize: 12
+                            }
+                        }
+                        Item { Layout.fillHeight: true }
+                    }
+
+                    ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                Layout.fillWidth: true
+                                text: stage.device.text("设备菜单")
+                                color: "#e4faed"
+                                font.pixelSize: 18
+                            }
+                            ActionButton { text: stage.device.text("返回"); onClicked: stage.device.home() }
+                        }
+                        GridLayout {
+                            Layout.fillWidth: true
+                            columns: 2
+                            uniformCellWidths: true
+                            ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 对话"); onClicked: stage.device.primary() }
+                            ActionButton { Layout.fillWidth: true; text: stage.device.text("多人对讲"); onClicked: stage.device.showRoom() }
+                            ActionButton { Layout.fillWidth: true; text: stage.device.text("呼叫设备"); onClicked: stage.device.showContacts("call") }
+                            ActionButton { Layout.fillWidth: true; text: stage.device.text("呼叫微信"); onClicked: stage.device.showContacts("wxcall") }
+                        }
+                        ActionButton { text: stage.device.text("命令帮助"); onClicked: stage.device.send("help") }
+                        Item { Layout.fillHeight: true }
+                    }
+
+                    ColumnLayout {
+                        id: contactsPage
+                        readonly property bool wechat: stage.screenState.contactKind === "wxcall"
+                        readonly property bool hasContacts: stage.screenState.contacts.length > 0
+                        spacing: 8
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                Layout.fillWidth: true
+                                text: stage.device.text(contactsPage.wechat ? "呼叫微信" : "呼叫设备")
+                                color: "#e4faed"
+                                font.pixelSize: 18
+                            }
+                            ActionButton { text: stage.device.text("返回"); onClicked: stage.device.home() }
+                        }
+                        RowLayout {
+                            visible: !contactsPage.hasContacts
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            spacing: 12
+                            Image {
+                                visible: contactsPage.wechat && stage.screenState.contactsReady
+                                source: visible ? stage.device.wechatQr : ""
+                                Layout.preferredWidth: Math.min(110, screen.width * 0.36)
+                                Layout.preferredHeight: width
+                                fillMode: Image.PreserveAspectFit
+                                Accessible.name: stage.device.text("添加微信联系人")
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                color: "#c2dfd0"
+                                text: stage.device.text(!stage.screenState.contactsReady ? "正在读取联系人…" :
+                                        contactsPage.wechat ? "用微信扫码登录小程序，选择这台设备并授权呼叫。" :
+                                        "暂无联系人，请在设备页添加。")
+                            }
+                        }
+                        ListView {
+                            id: names
+                            visible: contactsPage.hasContacts
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            clip: true
+                            model: stage.screenState.contacts
+                            onModelChanged: currentIndex = count ? 0 : -1
+                            delegate: ItemDelegate {
+                                required property int index
+                                required property var modelData
+                                width: names.width
+                                text: (modelData.name || stage.device.text("未命名微信联系人"))
+                                      + (modelData.offline ? " · " + stage.device.text("离线") : "")
+                                highlighted: ListView.isCurrentItem
+                                palette.buttonText: "#e4faed"
+                                palette.highlight: "#275441"
+                                onClicked: names.currentIndex = index
+                            }
+                            ScrollBar.vertical: ScrollBar {}
+                        }
+                        RowLayout {
+                            visible: contactsPage.hasContacts
+                            Layout.fillWidth: true
+                            enabled: stage.screenState.online && names.currentIndex >= 0
+                            ActionButton {
+                                objectName: "voiceCallButton"
+                                Layout.fillWidth: true
+                                highlighted: true
+                                text: stage.device.text("语音呼叫")
+                                onClicked: stage.device.dial(names.currentIndex, "audio")
+                            }
+                            ActionButton {
+                                Layout.fillWidth: true
+                                text: stage.device.text("视频呼叫")
+                                onClicked: stage.device.dial(names.currentIndex, "video")
+                            }
+                        }
+                    }
+
+                    ColumnLayout {
+                        spacing: 8
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                Layout.fillWidth: true
+                                text: stage.device.text("多人对讲")
+                                color: "#e4faed"
+                                font.pixelSize: 18
+                            }
+                            ActionButton { text: stage.device.text("返回"); onClicked: stage.device.home() }
+                        }
+                        GridLayout {
+                            Layout.fillWidth: true
+                            enabled: stage.screenState.online
+                            columns: 2
+                            uniformCellWidths: true
+                            ActionButton {
+                                objectName: "createRoomButton"
+                                Layout.fillWidth: true
+                                text: stage.device.text("创建房间")
+                                onClicked: stage.device.roomOperation("room create")
+                            }
+                            ActionButton {
+                                Layout.fillWidth: true
+                                text: stage.device.text("加入房间")
+                                onClicked: {
+                                    roomCode.clear();
+                                    joinDialog.open();
+                                    roomCode.forceActiveFocus();
+                                }
+                            }
+                        }
+                        Label {
+                            objectName: "roomFeedback"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            text: stage.screenState.roomFeedback
+                            color: "#c2dfd0"
+                            wrapMode: Text.WordWrap
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        ActionButton {
+                            objectName: "talkButton"
+                            Layout.fillWidth: true
+                            implicitHeight: 45
+                            enabled: stage.screenState.online && stage.screenState.page === "room"
+                            highlighted: true
+                            text: stage.device.text(pressed ? "松开结束" : "按住说话")
+                            onPressedChanged: stage.device.setTalk(pressed)
+                        }
+                        ActionButton {
+                            Layout.fillWidth: true
+                            enabled: stage.screenState.online
+                            text: stage.device.text("退出房间")
+                            onClicked: stage.device.roomOperation("room-leave")
+                        }
+                    }
+                    ColumnLayout {
+                        objectName: "waitingCallScreen"
+                        readonly property bool incoming: stage.screenState.ringing === "incoming"
+                        spacing: 12
+
+                        Item { Layout.fillHeight: true }
+                        Rectangle {
+                            Layout.alignment: Qt.AlignHCenter
+                            Layout.preferredWidth: 64
+                            Layout.preferredHeight: 64
+                            radius: 32
+                            color: "#254538"
+                            Label {
+                                anchors.centerIn: parent
+                                text: stage.screenState.pending === "voip" || stage.screenState.owner === "voip"
+                                      ? stage.device.text("微信") : stage.device.text("设备")
+                                font.pixelSize: 16
+                                color: "#d7eee0"
+                            }
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: stage.screenState.callerName ||
+                                  stage.device.text(parent.incoming ? (stage.screenState.pending === "voip" ?
+                                                    "微信来电" : "设备来电") : "正在呼叫")
+                            textFormat: Text.PlainText
+                            horizontalAlignment: Text.AlignHCenter
+                            elide: Text.ElideRight
+                            font.pixelSize: 24
+                            color: "#e4faed"
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: stage.device.text(parent.incoming ? "等待接听" : "等待对方接听")
+                            horizontalAlignment: Text.AlignHCenter
+                            color: "#a4c5b4"
+                        }
+                        Item { Layout.fillHeight: true }
+                        RowLayout {
+                            Layout.alignment: Qt.AlignHCenter
+                            spacing: 12
+                            ActionButton {
+                                implicitWidth: 105
+                                implicitHeight: 44
+                                text: stage.device.text(stage.screenState.ringing === "incoming" ? "拒接" : "取消呼叫")
+                                onClicked: stage.device.end()
+                            }
+                            ActionButton {
+                                objectName: "screenAnswer"
+                                implicitWidth: 105
+                                implicitHeight: 44
+                                visible: stage.screenState.ringing === "incoming"
+                                highlighted: true
+                                text: stage.device.text("接听")
+                                onClicked: stage.device.primary()
+                            }
+                        }
+                    }
+                    Item {
+                        objectName: "callResultScreen"
+
+                        Rectangle {
+                            anchors.centerIn: parent
+                            width: Math.min(parent.width, 294)
+                            height: resultContent.implicitHeight + 36
+                            radius: 18
+                            color: "#193329"
+                            border.color: "#365347"
+
+                            ColumnLayout {
+                                id: resultContent
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
+                                anchors.margins: 18
+                                spacing: 9
+
+                                Rectangle {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    Layout.preferredWidth: 42
+                                    Layout.preferredHeight: 42
+                                    radius: 21
+                                    color: "#483a25"
+                                    border.color: "#625236"
+                                    Label {
+                                        anchors.centerIn: parent
+                                        text: "!"
+                                        font.pixelSize: 23
+                                        font.weight: Font.DemiBold
+                                        color: "#f4ca88"
+                                    }
+                                }
+                                Label {
+                                    objectName: "callFeedback"
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 2
+                                    text: stage.screenState.callFeedback
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WordWrap
+                                    horizontalAlignment: Text.AlignHCenter
+                                    font.pixelSize: 22
+                                    font.weight: Font.DemiBold
+                                    color: "#eef9f1"
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    visible: !!text
+                                    text: stage.screenState.callFeedbackDetail
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.WordWrap
+                                    horizontalAlignment: Text.AlignHCenter
+                                    font.pixelSize: 13
+                                    color: "#b4cfc0"
+                                }
+                                ActionButton {
+                                    objectName: "dismissCallResult"
+                                    Layout.alignment: Qt.AlignHCenter
+                                    Layout.topMargin: 6
+                                    Layout.preferredWidth: 116
+                                    Layout.preferredHeight: 38
+                                    highlighted: true
+                                    text: stage.device.text("确定")
+                                    onClicked: stage.device.dismissCallFeedback()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Label {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 10
+            color: "#a4b9aa"
+            text: "XIAOTAI"
+            font.pixelSize: 11
+            font.letterSpacing: 4
+        }
+    }
+
+    Dialog {
+        id: joinDialog
+        title: stage.device.text("加入房间")
+        modal: true
+        anchors.centerIn: parent
+        onAccepted: stage.device.roomOperation("room-join " + roomCode.text)
+
+        TextField {
+            id: roomCode
+            placeholderText: stage.device.text("六位房间号")
+            inputMethodHints: Qt.ImhDigitsOnly
+            maximumLength: 6
+            validator: RegularExpressionValidator { regularExpression: /^[0-9]{6}$/ }
+            onAccepted: if (acceptableInput) joinDialog.accept()
+        }
+        footer: DialogButtonBox {
+            ActionButton {
+                text: stage.device.text("确定")
+                enabled: roomCode.acceptableInput
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            ActionButton {
+                text: stage.device.text("取消")
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+        }
+    }
+}

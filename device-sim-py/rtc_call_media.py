@@ -120,7 +120,7 @@ _audio_enabled = False
 _video_enabled = False
 _video_generation = 0
 
-# 回声门控（替代 AEC，远端有声时衰减近端麦克风）
+# 硬件音频回声处理
 _echo_gate = None
 
 
@@ -362,16 +362,17 @@ def start() -> None:
         _receive_work.start()
         _stream_stop.clear()
 
-        # 硬件模式下创建回声门控（替代 AEC）
-        if hardware_audio_ready and _ECHO_GATE_AVAILABLE and _ECHO_GATE_ACTIVE:
-            fmt_cfg = AUDIO_FORMATS[_hw_audio_fmt]
-            gate_rate = fmt_cfg.sample_rate
-            _echo_gate = EchoGate.create(sample_rate=gate_rate, frame_ms=20, attenuation_db=_ECHO_GATE_ATTEN_DB)
-            _info(f"回声门控已启用 ({gate_rate}Hz, 衰减 {_ECHO_GATE_ATTEN_DB}dB)")
-        else:
-            _echo_gate = None
+        if hardware_audio_ready:
+            from rtc_aec import create_desktop_aec
+            gate_rate = AUDIO_FORMATS[_hw_audio_fmt].sample_rate
+            _echo_gate = create_desktop_aec(_info, _warn, sample_rate=gate_rate)
+            if _echo_gate is None and _ECHO_GATE_AVAILABLE and _ECHO_GATE_ACTIVE:
+                _echo_gate = EchoGate.create(sample_rate=gate_rate, frame_ms=20, attenuation_db=_ECHO_GATE_ATTEN_DB)
+                _info(f"回声门控已启用 ({gate_rate}Hz, 衰减 {_ECHO_GATE_ATTEN_DB}dB)")
+            _hw_spk.echo = _echo_gate
     except Exception as e:
         if _echo_gate is not None:
+            _hw_spk.echo = None
             _echo_gate.close()
             _echo_gate = None
         if _receive_work is not None:
@@ -420,6 +421,8 @@ def stop() -> None:
     global _mic_thread, _speaker_thread, _video_thread
     global _play_queue, _echo_gate, _receive_work
 
+    if _hw_spk is not None:
+        _hw_spk.echo = None
     if _echo_gate is not None:
         _echo_gate.close()
         _echo_gate = None
@@ -443,6 +446,8 @@ def stop() -> None:
 
     if _receive_work is not None:
         _receive_work.stop()
+    if _hw_spk is not None:
+        _hw_spk.flush()
     _play_queue = None
     _close_receive_outputs(convert_video=True)
     reset_session()
@@ -498,12 +503,6 @@ def _process_audio_frame(fi: TIRTCFRAMEINFO, buf: bytes) -> None:
             return
 
         source_rate = 16000 if fi.flags == TIRTC_AUDIOSAMPLE_16K16B1C else 8000
-
-        # 喂入回声门控远端参考（必须在推扬声器之前）
-        # 远端采样率可能与门控不同（如 8kHz G.711a → 16kHz），
-        # feed_far_end 内部会自动重采样对齐
-        if _echo_gate is not None:
-            _echo_gate.feed_far_end(pcm, source_rate=source_rate)
 
         try:
             _play_queue.put_nowait((pcm, source_rate))
@@ -573,11 +572,15 @@ def _mic_worker(fmt_cfg) -> None:
                      if actual_rate != target_rate else None)
 
         audio_ts_ms = 0
+        subscription_deadline = time.monotonic() + 2
         frames = actual_rate * AUDIO_PKT_MS // 1000
         with mic:
             while not _stream_stop.is_set():
                 audio_enabled, _, _, _ = _subscription_state()
                 if not audio_enabled:
+                    if time.monotonic() >= subscription_deadline:
+                        _warn(f"尚未收到对端音频订阅 stream={AUDIO_STREAM_ID}，麦克风上行等待中")
+                        subscription_deadline = float("inf")
                     time.sleep(0.01)
                     continue
                 try:
@@ -594,15 +597,15 @@ def _mic_worker(fmt_cfg) -> None:
                     if len(pcm) == 0:
                         continue
 
-                # 回声门控（替代 AEC）
-                if _echo_gate is not None:
+                echo = _echo_gate
+                if echo is not None:
                     pcm_bytes = pcm.tobytes()
-                    fb = _echo_gate.frame_bytes
+                    fb = echo.frame_bytes
                     if len(pcm_bytes) < fb:
                         pcm_bytes = pcm_bytes + b'\x00' * (fb - len(pcm_bytes))
                     elif len(pcm_bytes) > fb:
                         pcm_bytes = pcm_bytes[:fb]
-                    cleaned = _echo_gate.process(pcm_bytes)
+                    cleaned = echo.process(pcm_bytes)
                     pcm = np.frombuffer(cleaned, dtype=np.int16)
 
                 if encode_mode == "alaw":
@@ -629,6 +632,8 @@ def _mic_worker(fmt_cfg) -> None:
                     break
                 buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
                 rc = sdk.TiRtcSendAudioStream(_hconn, ctypes.byref(fi), buf)
+                if audio_ts_ms == 0:
+                    _info(f"麦克风上行首帧 stream={AUDIO_STREAM_ID} bytes={len(raw)} rc={rc}")
                 if rc in CONN_FATAL_ERRORS:
                     _log("连接已关闭，退出麦克风采集")
                     break

@@ -73,7 +73,29 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     dist = work / "bundle"
     env = os.environ.copy()
+    if is_windows:
+        vcpkg = os.environ.get("VCPKG_INSTALLATION_ROOT") or os.environ.get("VCPKG_ROOT")
+        if not vcpkg:
+            parser.error("Set VCPKG_ROOT to the vcpkg installation directory.")
+        native = Path(vcpkg) / "installed" / "x64-windows"
+        speex = native / "bin" / "libspeexdsp.dll"
+        speex_license = native / "share" / "speexdsp" / "copyright"
+    else:
+        native = Path(subprocess.check_output(["brew", "--prefix", "speexdsp"], text=True).strip())
+        speex = native / "lib" / "libspeexdsp.1.dylib"
+        speex_license = native / "COPYING"
+    if not speex.is_file() or not speex_license.is_file():
+        parser.error("Install SpeexDSP with brew install speexdsp or vcpkg install speexdsp:x64-windows.")
+    env["XIAOTAI_PACKAGE_SPEEXDSP"] = str(speex)
+    env["XIAOTAI_PACKAGE_SPEEXDSP_LICENSE"] = str(speex_license)
     if not is_windows:
+        opus_prefix = Path(subprocess.check_output(["brew", "--prefix", "opus"], text=True).strip())
+        opus = opus_prefix / "lib" / "libopus.0.dylib"
+        opus_license = opus_prefix / "COPYING"
+        if not opus.is_file() or not opus_license.is_file():
+            parser.error("Install Opus with brew install opus.")
+        env["XIAOTAI_PACKAGE_OPUS"] = str(opus)
+        env["XIAOTAI_PACKAGE_OPUS_LICENSE"] = str(opus_license)
         env["XIAOTAI_PACKAGE_FFMPEG"] = str(mac_ffmpeg(work, artifacts))
 
     subprocess.run([

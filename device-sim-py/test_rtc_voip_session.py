@@ -26,6 +26,45 @@ class _FakeTimer:
 
 
 class VoipCallStateTests(unittest.TestCase):
+    def test_outgoing_screen_waits_for_wechat_answer_after_ringback(self):
+        target = {"wx_open_id": "openid-1", "wx_app_id": "app-1", "wx_model_id": "model-1"}
+        with mock.patch("rtc_voip_session.rtc_voip") as media, \
+                mock.patch("rtc_voip_session.http_trace.request") as request, \
+                mock.patch("rtc_voip_session.threading.Timer", _FakeTimer):
+            media._LOG_LEVEL = 40
+            media.refresh_contacts.return_value = [target]
+            media.is_active.return_value = False
+            media.get_state.return_value = "IDLE"
+            media.start_session.side_effect = lambda *args, **kwargs: setattr(
+                media.get_state, "return_value", "CONNECTING")
+            request.return_value.configure_mock(
+                status_code=200, headers={"Content-Type": "application/json"},
+            )
+            request.return_value.json.return_value = {"code": 0, "data": {"call_id": "call-1"}}
+            state = VoipCallState(
+                "https://voip.example.com", "dev-1", "mqtt-token", "audio.g711a",
+                auth_list=[target], before_start=lambda action: action(),
+            )
+
+            state.do_call(target, "audio")
+            self.assertEqual(state.desktop_call_status(False), ("outgoing", ""))
+
+            state.on_call_incoming({
+                "peer_id": "peer-1", "token": "token-1", "wx_room_id": "room-1",
+                "wx_call_id": "call-1", "wx_open_id": "openid-1",
+            })
+            self.assertEqual(state.desktop_call_status(False), ("outgoing", ""))
+            request.assert_called_once()
+
+            media.get_state.return_value = "IN_CALL"
+            self.assertEqual(state.desktop_call_status(False), ("", ""))
+            media.stop_session.side_effect = lambda: setattr(
+                media.get_state, "return_value", "IDLE")
+            state.cancel()
+            self.assertEqual(state.desktop_call_status(False), ("", ""))
+            state.on_session_end()
+            self.assertEqual(state.desktop_call_status(False), ("", ""))
+
     def test_explicit_video_is_rejected_without_video(self):
         target = {
             "wx_open_id": "openid-1",
@@ -48,6 +87,21 @@ class VoipCallStateTests(unittest.TestCase):
 
             rtc_voip.refresh_contacts.assert_not_called()
             request.assert_not_called()
+
+    def test_accept_voice_incoming_does_not_start_video(self):
+        with mock.patch("rtc_voip_session.rtc_voip") as media, redirect_stdout(io.StringIO()):
+            media._LOG_LEVEL = 40
+            media.is_active.return_value = False
+            state = VoipCallState("https://voip.example.com", "dev-1", "mqtt-token", "audio.g711a")
+            state.on_call_incoming({
+                "peer_id": "peer-1", "token": "token-1", "wx_room_id": "room-1",
+                "wx_room_type": "voice",
+            })
+            state.accept()
+
+        media.start_session.assert_called_once_with(
+            "peer-1", "token-1", "audio.g711a", session_role="wx_caller", with_video=False,
+        )
 
     def test_failed_accept_restores_local_pending_call(self):
         with mock.patch("rtc_voip_session.rtc_voip") as rtc_voip:
@@ -350,6 +404,22 @@ class VoipCallStateTests(unittest.TestCase):
 
             self.assertFalse(state.is_outgoing())
             rtc_voip.stop_session.assert_not_called()
+
+    def test_remote_cancel_after_ringback_displays_no_answer(self):
+        with mock.patch("rtc_voip_session.rtc_voip") as media, \
+                mock.patch("rtc_voip_session.emit") as feedback:
+            media._LOG_LEVEL = 40
+            media.get_state.return_value = "CONNECTING"
+            state = VoipCallState("https://voip.example.com", "dev-1", "mqtt-token", "audio.g711a")
+            state._active_room_id = "room-1"
+            state._active_room_outgoing = True
+
+            state.on_call_cancel({"wx_room_id": "room-old"})
+            feedback.assert_not_called()
+            state.on_call_cancel({"wx_room_id": "room-1"})
+
+            feedback.assert_called_once_with(call_error="unanswered")
+            media.stop_session.assert_called_once()
 
     def test_call_cancel_clears_requested_outgoing_cancel_state(self):
         with mock.patch("rtc_voip_session.rtc_voip") as rtc_voip:

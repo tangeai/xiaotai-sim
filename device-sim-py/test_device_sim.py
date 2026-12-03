@@ -41,7 +41,6 @@ class DeviceSimulatorTests(unittest.TestCase):
             ([], {"AI_UP_AUDIO_FORMAT": "opus_8k"}),
             ([], {"AI_DOWN_AUDIO_FORMAT": "opus_8khz"}),
             (["--up-audio-format", "opus_8khz"], {}),
-            (["--down-audio-format", "opus_8khz"], {}),
         ]
         for args, env in cases:
             with self.subTest(args=args, env=env), \
@@ -176,23 +175,14 @@ class DeviceSimulatorTests(unittest.TestCase):
     def test_unsupported_python_is_rejected_before_opening_window(self):
         import runpy
 
+        desktop = mock.Mock()
         with mock.patch.object(device_sim_main.sys, "version_info", (3, 9, 6)), \
                 mock.patch.object(device_sim_main.sys, "argv", [device_sim_main.__file__]), \
                 mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch("desktop_ui.launch") as launch, \
+                mock.patch.dict("sys.modules", {"desktop_ui": desktop}), \
                 self.assertRaisesRegex(SystemExit, "请使用 Python 3.10"):
             runpy.run_path(device_sim_main.__file__, run_name="__main__")
-        launch.assert_not_called()
-
-    def test_macos_rejects_legacy_tk_before_creating_window(self):
-        from desktop_ui import DesktopUnavailable, launch
-
-        tkinter = mock.Mock(TkVersion=8.5)
-        with mock.patch.object(device_sim_main.sys, "platform", "darwin"), \
-                mock.patch.dict("sys.modules", {"tkinter": tkinter}), \
-                self.assertRaisesRegex(DesktopUnavailable, "Tk 8.6"):
-            launch([])
-        tkinter.Tk.assert_not_called()
+        desktop.launch.assert_not_called()
 
     def test_supported_python_versions_are_3_10_through_3_14(self):
         for minor in range(10, 15):

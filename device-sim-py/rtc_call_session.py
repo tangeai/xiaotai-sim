@@ -18,7 +18,8 @@ import time
 import requests
 import rtc_call
 import http_trace
-from call_type_policy import CallTypeError, resolve_call_type
+from call_type_policy import CallTypeError, VideoUnavailableError, resolve_call_type
+from desktop_events import emit
 from terminal_ui import print_box
 
 
@@ -61,6 +62,7 @@ class CallState:
         self._lock = threading.Lock()
         self._cancel_timer: "threading.Timer | None" = None
         self._contact_list: list = []
+        self._peer_answered = False
         rtc_call.register_p2p_connected_cb(self._on_p2p_connected)
         rtc_call.register_connect_failed_cb(self._on_connect_failed)
         if send_audio or send_video:
@@ -118,6 +120,7 @@ class CallState:
         with self._lock:
             if self._room_id != room_id:
                 return
+            self._peer_answered = True
         # Keep the call's deadline until P2P really connects. Duplicate answer
         # notifications must not extend the deadline indefinitely.
         self._before_continue(lambda: None)
@@ -135,11 +138,14 @@ class CallState:
             if self._room_id != room_id:
                 _log(f"room_cancel room_id={room_id} 跟当前状态不匹配，忽略")
                 return
+            unanswered = self._role == "caller" and self._cancel_timer is not None
             self._room_id = None
             self._role    = None
             self._call_type = None
             self._incoming_generation += 1
         self._cancel_ring_timer()
+        if unanswered and reason == "all_rejected":
+            emit(call_error="unanswered")
         _warn(f"通话已结束 room_id={room_id} reason={reason}")
         if rtc_call.is_active():
             rtc_call.hangup()
@@ -152,6 +158,7 @@ class CallState:
         _warn(f"对方拒接 room_id={room_id} reason={p.get('reason')}")
         with self._lock:
             is_current = bool(self._room_id and self._room_id == room_id)
+            outgoing = is_current and self._role == "caller"
             if is_current:
                 self._room_id = None
                 self._role = None
@@ -161,6 +168,8 @@ class CallState:
             self._cancel_ring_timer()
             rtc_call.clear_expected_room()
             rtc_call.clear_call_type()
+            if outgoing:
+                emit(call_error="busy" if p.get("reason") == "busy" else "declined")
             self._after_stop()
 
     def on_device_callers_update(self, payload: dict | None = None) -> None:
@@ -200,6 +209,14 @@ class CallState:
         with self._lock:
             return bool(self._room_id and self._role == "caller")
 
+    def desktop_call_status(self, incoming):
+        with self._lock:
+            if incoming:
+                call = self._pending_call
+                return ("incoming", call.get("caller_name", "") or call["caller_id"]) if call else ("", "")
+            ringing = self._role == "caller" and self._cancel_timer is not None and not self._peer_answered
+            return ("outgoing", "") if ringing else ("", "")
+
     def has_room(self) -> bool:
         """本地是否持有服务端房间，包括进程重启后由 room 命令恢复的状态。"""
         with self._lock:
@@ -214,10 +231,13 @@ class CallState:
                 subject="设备通话")
         except CallTypeError as exc:
             _warn(str(exc))
+            if isinstance(exc, VideoUnavailableError):
+                emit(call_error="video_unavailable")
             return
         with self._lock:
             if self._room_id:
                 _warn(f"已在房间 {self._room_id} 中，不能发起新呼叫")
+                emit(call_error="existing_call")
                 return
         self._before_start(lambda: None)
         rtc_call.set_call_type(call_type)
@@ -229,11 +249,13 @@ class CallState:
             resp = r.json()
         except (requests.RequestException, ValueError) as e:
             _warn(f"发起呼叫异常: {e}")
+            emit(call_error="failed")
             rtc_call.clear_call_type()
             self._after_stop()
             return
         if not isinstance(resp, dict):
             _warn("发起呼叫失败：响应不是 JSON 对象")
+            emit(call_error="failed")
             rtc_call.clear_call_type()
             self._after_stop()
             return
@@ -243,6 +265,7 @@ class CallState:
                 data.get("room_id", "") if isinstance(data, dict) else "")
             if not room_id:
                 _warn("发起呼叫失败：成功响应缺少 data.room_id")
+                emit(call_error="failed")
                 rtc_call.clear_call_type()
                 self._after_stop()
                 return
@@ -250,11 +273,15 @@ class CallState:
                 self._room_id = room_id
                 self._role    = "caller"
                 self._call_type = call_type
+                self._peer_answered = False
             rtc_call.set_expected_room(room_id)
             _ok(f"已发起呼叫 room_id={room_id}，等待接听（30s 超时）")
             self._start_ring_timer(room_id)
         else:
-            _warn(f"发起呼叫失败（code={resp.get('code')}）: {resp.get('msg')}")
+            code = resp.get("code")
+            _warn(f"发起呼叫失败（code={code}）: {resp.get('msg')}")
+            error = {40201: "offline", 40202: "existing_call", 40205: "contact_unavailable"}
+            emit(call_error=error.get(code, "failed") if isinstance(code, int) else "failed")
             rtc_call.clear_call_type()
             self._after_stop()
 
@@ -428,8 +455,9 @@ class CallState:
             rtc_call.hangup()
             rtc_call.clear_expected_room()
             rtc_call.clear_call_type()
-            self._after_stop()
             _warn(f"等待超时（30s），自动取消呼叫 room_id={room_id}")
+            emit(call_error="timeout")
+            self._after_stop()
             try:
                 http_trace.request(
                     "POST", f"{self._call_server}/v1/call/cancel",

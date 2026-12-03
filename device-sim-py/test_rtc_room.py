@@ -191,6 +191,29 @@ class RoomSessionTests(unittest.TestCase):
                 self.assertEqual(request.call_args.args[1],
                                  'https://call.example.test/v1/call/group/device/' + path)
 
+    def test_desktop_create_reports_the_room_code_or_conflict(self):
+        from session_router import TerminalController
+
+        terminal = TerminalController(mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock(),
+                                      room=self.room)
+        response = mock.Mock(content=b'{}', status_code=200)
+        for data, expected in (
+            ({'code': 200, 'data': {'room_code': '001234'}},
+             {'operation': 'create', 'room_code': '001234'}),
+            ({'code': 40923, 'msg': 'already assigned'},
+             {'operation': 'create', 'error': 40923}),
+        ):
+            with self.subTest(code=data['code']):
+                response.json.return_value = data
+                with mock.patch.object(self.room.http, 'request', return_value=response) as request, \
+                        mock.patch('rtc_room.emit') as emit:
+                    terminal.execute('room create', threading.Event())
+                    self.room._event(self.room.events.get_nowait())
+                self.assertEqual(request.call_args.args,
+                                 ('POST', 'https://call.example.test/v1/call/group/device/create'))
+                self.assertEqual(request.call_args.kwargs['json'], {})
+                emit.assert_called_once_with(room_result=expected)
+
     def test_join_and_members_are_announced_without_private_payloads(self):
         import io
         from contextlib import redirect_stdout

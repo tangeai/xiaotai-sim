@@ -123,6 +123,34 @@ class RtcCallVideoPolicyTests(unittest.TestCase):
         audio.assert_called_once_with(10)
         video.assert_called_once_with(11)
 
+    def test_peer_audio_subscription_during_connect_callback_enables_uplink(self):
+        callbacks = rtc_call._build_callbacks()
+        rtc_call._service_active = True
+        rtc_call._session_state = "IDLE"
+        rtc_call._active_hconn = None
+        rtc_call._pending_hconn = None
+        acknowledged = []
+
+        def bind(service, handle):
+            acknowledged.append(callbacks.on_subscribe_audio(handle, rtc_call.sdk.AUDIO_STREAM_ID))
+            return True
+
+        def connect(peer, token, callback, userdata):
+            callback(0, 0x1234, userdata)
+            return 0
+
+        with mock.patch.object(rtc_call.process_tirtc_runtime, "bind_active_connection", side_effect=bind), \
+                mock.patch.object(rtc_call.sdk, "TiRtcConnect", side_effect=connect), \
+                mock.patch.object(rtc_call.sdk, "TiRtcSubscribeAudio", return_value=0), \
+                mock.patch.object(rtc_call.sdk, "TiRtcSendCommand"), \
+                mock.patch.object(rtc_call, "_on_p2p_connected_cb", None), \
+                mock.patch.object(rtc_call._media, "_hconn", None), \
+                mock.patch.object(rtc_call._media, "start",
+                                  side_effect=lambda: self.assertTrue(rtc_call._media._subscription_state()[0])):
+            rtc_call.connect_to("peer", "test-token", "room", call_type="audio")
+
+        self.assertEqual(acknowledged, [0])
+
     def test_receive_callbacks_only_accept_locally_subscribed_streams(self):
         callbacks = rtc_call._build_callbacks()
         rtc_call._active_hconn = 0x1234

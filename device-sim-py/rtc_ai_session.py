@@ -12,6 +12,7 @@ rtc_ai_session.py — AI 对话状态机
 import threading
 import datetime
 import rtc_ai
+from desktop_events import emit
 
 
 def _ts() -> str:
@@ -67,6 +68,14 @@ class AiCallState:
             prefix = "ASR" if caption_type == 0 else "TTS"
             suffix = " [final]" if is_final else ""
             _info(f"[{prefix}] {text}{suffix}")
+            if caption_type in (0, 1) and isinstance(text, str) and text:
+                emit(ai_caption={
+                    "caption_type": caption_type,
+                    "utterance_id": params.get("utterance_id"),
+                    "mode": params.get("mode"),
+                    "is_final": is_final is True,
+                    "text": text,
+                })
         elif method == "round_start":
             _info("── 本轮对话开始 ──")
         elif method == "round_end":

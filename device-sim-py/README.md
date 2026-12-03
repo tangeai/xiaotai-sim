@@ -2,6 +2,10 @@
 
 用桌面窗口操作一台模拟的小钛设备。Windows 和 macOS 可使用电脑摄像头、麦克风和扬声器。Ubuntu 和 WSL 使用测试音视频文件。
 
+模拟器启动时读取系统显示语言。中文系统显示简体中文，其他语言显示英文。更改系统语言后，关闭窗口并重新启动模拟器。
+
+首次绑定或平台解绑后，左侧设备屏幕显示六位验证码和有效期。在小钛设备页选择「添加设备」并输入验证码。验证码过期后自动刷新，设备重新上线后返回首页。
+
 [首次安装与绑定](../README.md#快速开始) · [媒体配置](#媒体配置) · [场景操作](#按验证场景使用) · [故障排查](#故障排查)
 
 ## 媒体配置
@@ -18,6 +22,8 @@ python device_sim_main.py --mic-device 1 --speaker-device 3 --camera-index 0
 ```
 
 设备编号以本机列表为准，摄像头编号默认是 `0`。`--with-mic` 或 `--with-camera` 可单独开启一类外设，另一类继续使用文件。通用硬件音频的上下行必须采用同一 A-law 格式，支持 `alaw_8khz` 和 `alaw_16khz`。
+
+Windows 和 macOS 的电脑外设模式可以用 SpeexDSP 做声学回声消除（AEC）。桌面包内置该库。从源码运行时，Apple 芯片 Mac 执行 `brew install speexdsp`，Windows 使用 vcpkg 安装 `speexdsp:x64-windows` 后，将 `XIAOTAI_SPEEXDSP_LIBRARY` 设为 `libspeexdsp.dll` 的完整路径。音频会话中看到「SpeexDSP AEC 已启用」表示加载成功。
 
 | 摄像头使用场景 | 上行视频 |
 |---|---|
@@ -57,20 +63,22 @@ python device_sim_main.py --file-media --up-video-file audio-only
 
 ### AI 对讲音频
 
-`--ai-up-audio-format` 和 `--ai-down-audio-format` 可独立配置 AI 对讲，缺省时沿用通用音频格式。支持 8/16 kHz 的 A-law、PCM 和 AMR，以及 16 kHz Opus。硬件模式使用 AMR 或 Opus 时需要相应原生编解码库。文件模式更换上行格式时，通过 `--ai-up-audio-file` 指定匹配素材。
+AI 对讲默认上行是 8 kHz、单声道 G.711 A-law，下行是 16 kHz、单声道 Opus。未指定 AI 上行格式时沿用通用上行格式。用 `--ai-up-audio-format` 和 `--ai-down-audio-format` 分别调整。支持 8/16 kHz 的 A-law、PCM 和 AMR，以及 16 kHz Opus。文件模式更换上行格式时，用 `--ai-up-audio-file` 指定匹配素材。
+
+电脑外设模式使用 AMR 或 Opus 时需要相应的原生库。Windows 和 macOS 桌面包内置 Opus。Windows 从源码运行时由 Python 依赖安装 Opus，Apple 芯片 Mac 执行 `brew install opus`。使用其他安装目录时，设置 `AI_CODEC_LIBRARY_DIR` 指向动态库所在目录。
 
 ## 按验证场景使用
 
-窗口显示「在线」后开始操作。「设备命令」和无图形环境的终端共用同一组命令。输入 `help` 查看完整列表，展开「设备消息」查看结果。
+窗口显示「在线」后开始操作。「设备命令」和无图形环境的终端共用同一组命令。输入 `help` 查看完整列表，展开「设备日志」查看结果。
 
 | 场景 | 操作 |
 |---|---|
 | H5 实时查看 | 在浏览器设备列表打开本机。最多 4 个观看连接，各自订阅音视频 |
-| AI 语音对讲 | 点击设备屏幕或「AI 对话」。也可用 `ai-start` 和 `ai-stop` |
-| 微信 VoIP | 打开「微信联系人」，选择已授权联系人，再点「语音呼叫」或「视频呼叫」。也可用 `wechat-call "联系人名称"` |
-| 设备互呼 | 在「设备通讯录」选择联系人，或输入 `device-call "联系人名称"` |
-| 来电 | 点「接听」或「拒接」。命令为 `call-answer`、`reject`，接通后可用 `call-hangup` |
-| 多人对讲 | 在「多人对讲」创建或加入房间，按住「按住说话」发言。可用 `room-status` 查询状态 |
+| AI 语音对讲 | 点击设备屏幕或「AI 对话」。左侧屏幕底部显示当前的用户或 AI 字幕，最多两行。也可用 `ai-start` 和 `ai-stop` |
+| 微信 VoIP | 打开「呼叫微信」，选择已授权联系人，再点「语音呼叫」或「视频呼叫」。列表为空时，用微信扫码登录小程序，选择这台设备并授权呼叫。也可用 `wechat-call "联系人名称"` |
+| 设备互呼 | 在「呼叫设备」选择联系人，或输入 `device-call "联系人名称"` |
+| 呼入和呼出 | 左侧屏幕显示待接听画面，并通过本机扬声器播放 xiaotai 对应铃声。来电可点「接听」或「拒接」，呼出等待时可点「取消呼叫」。接通后可用 `call-hangup` |
+| 多人对讲 | 在「多人对讲」创建房间，记下页面显示的六位房间号供其他设备加入。设备已有房间时，先点「退出房间」。加入后按住「按住说话」发言，或用 `room-status` 查询状态 |
 
 AI、微信 VoIP、设备互呼和多人对讲占用同一套会话资源。前台业务开始后会暂停实时查看，恢复空闲后可从浏览器继续查看。
 
@@ -93,18 +101,19 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 | 现象 | 检查 |
 |---|---|
 | macOS 提示无法验证桌面包的开发者 | 见[首次打开 macOS 桌面包](#首次打开-macos-桌面包) |
-| macOS 黑窗或提示系统 Tk 已弃用 | 使用根 README 创建的 `.venv-macos`。检查 `./.venv-macos/bin/python -c 'import sys, tkinter; print(sys.version.split()[0], tkinter.TkVersion)'`，应为 Python 3.10–3.14 和 Tk 8.6 或更新版本 |
+| Qt 界面组件缺失 | 在启动模拟器的虚拟环境执行 `python -m pip install -r requirements.txt` |
 | `No module named pip3` | 使用目标虚拟环境的 Python 执行 `python -m pip install -r requirements.txt` |
 | macOS 无法打开摄像头 | 检查相机权限、`--camera-index` 和 `ffmpeg -version`。退出其他正在使用相机的应用后再启动 |
+| Ubuntu 或 WSL 提示无法加载 `xcb` | 安装[快速开始](../README.md#ubuntu-x64--wsl)列出的系统库。仅使用终端时加 `--headless` |
 | WSL 没有窗口 | 图形显示不可用时从终端操作。启用 WSLg 或配置图形显示后重启可打开窗口 |
-| 设备离线或浏览器未出画面 | 确认模拟器显示「在线」且未占用其他会话。打开「设备消息」，按同一连接的 `hconn` 查看视频订阅和首个关键帧发送记录 |
+| 设备离线或浏览器未出画面 | 确认模拟器显示「在线」且未占用其他会话。打开「设备日志」，按同一连接的 `hconn` 查看视频订阅和首个关键帧发送记录 |
 | 微信端画面方向与配置不符 | 核对启动日志里的 `voip.camera_rotation`，刷新手机小程序的设备列表，再发起新通话 |
 | 微信接通后单边黑屏 | 模拟器显示「微信下行首帧已解码」表示收到手机画面。上行发送成功表示本地 SDK 接受了帧。手机仍无画面时，需按房间号查媒体桥收帧和转发 |
 
 ## 二次开发
 
 - 自建环境用 `--endpoint` 指定服务发现入口。设备凭证默认保存在 `device-sim-py/device_creds.json`，也可用 `--creds-file` 指定。接收媒体默认写入 `received/<device_id>/`。
-- `device_sim_main.py` 和 `desktop_ui.py` 分别承接设备运行和桌面交互。`device_rtc_runtime.py` 集成业务，`tirtc_runtime.py` 管理 SDK 生命周期，`session_arbiter.py` 和 `session_coordinator.py` 管理会话切换。
+- `device_sim_main.py` 运行设备后台。`desktop_ui.py` 将后台消息和操作接入 `desktop_qml/` 的 Qt Quick 界面。`device_rtc_runtime.py` 集成设备业务，`tirtc_runtime.py` 管理 SDK 生命周期，`session_arbiter.py` 和 `session_coordinator.py` 管理会话切换。
 - 修改 Python 代码后，在本目录运行 `python -m unittest discover -p 'test_*.py'`。硬件外设与线上通话需另做实机验证。
 - 设备协议、字段含义与错误码以服务端文档为准。[HTTP / MQTT API](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md) · [设备接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-integration.md) · [会话模型](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-model.md) · [会话仲裁](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-arbiter.md)
 - 各场景的接入说明见服务端文档。[H5 实时查看](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-h5-live.md) · [AI 对讲](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-ai.md) · [微信 VoIP](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-voip.md) · [设备互呼](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-call.md) · [多人对讲](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-room.md)
@@ -113,9 +122,10 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 
 在目标系统上用原生 Python 3.12 打包。从仓库根目录运行对应命令。
 
-**Windows x64（PowerShell）**。先安装 x64 版 Python 3.12。
+**Windows x64（PowerShell）**。先安装 x64 版 Python 3.12 和 vcpkg，将 `VCPKG_ROOT` 设为 vcpkg 的安装目录。
 
 ```powershell
+vcpkg install speexdsp:x64-windows
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0
 .\.venv\Scripts\python.exe scripts/package-desktop.py
@@ -124,7 +134,7 @@ py -3.12 -m venv .venv
 **macOS（Apple 芯片）**。先安装 Homebrew 和 Xcode Command Line Tools，后者可用 `xcode-select --install` 安装。脚本会获取并编译随包分发的 FFmpeg。
 
 ```bash
-brew install python@3.12 python-tk@3.12
+brew install python@3.12 speexdsp opus
 python3.12 -m venv .venv-macos-build
 ./.venv-macos-build/bin/python -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0 &&
   ./.venv-macos-build/bin/python scripts/package-desktop.py

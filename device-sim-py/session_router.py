@@ -8,7 +8,8 @@ import sys
 import threading
 
 from callback_work_queue import CallbackWorkQueue
-from call_type_policy import CallTypeError, resolve_call_type
+from call_type_policy import CallTypeError, VideoUnavailableError, resolve_call_type
+from desktop_events import emit
 from session_arbiter import IncomingDecision
 from session_coordinator import SessionKind
 from terminal_ui import print_box
@@ -426,6 +427,8 @@ class TerminalController:
             self._execute(line, stop_event)
         except CallTypeError as exc:
             self._pending_selection = None
+            emit(call_error="video_unavailable" if isinstance(exc, VideoUnavailableError)
+                 else "failed")
             print(f"[terminal] {exc}", flush=True)
 
     def _execute(self, line: str, stop_event) -> None:
@@ -511,7 +514,6 @@ class TerminalController:
         command = self._COMMAND_ALIASES.get(parts[0].lower(), parts[0].lower())
         if command in ("mic", "volume"):
             import desktop_sound
-            from desktop_events import emit
             if command == "mic" and parts[1:] in (["on"], ["off"]):
                 desktop_sound.muted = parts[1] == "off"
                 emit(muted=desktop_sound.muted)
@@ -660,9 +662,11 @@ class TerminalController:
         return False
 
     def _show_wxcall_selection(self, call_type: str) -> None:
+        from desktop_events import emit_contacts
+
         callers = self.voip.list_callers()
         self._pending_selection = {"kind": "wxcall", "call_type": call_type}
-        self._notify_contacts(callers)
+        emit_contacts("wxcall", callers)
         rows = []
         for index, caller in enumerate(callers):
             remark = caller.get("remark", "")
@@ -677,18 +681,13 @@ class TerminalController:
         print(f"[terminal] 输入序号发起{'视频' if call_type == 'video' else '语音'}呼叫，或输入其他命令取消本次选择", flush=True)
 
     def _show_call_selection(self, call_type: str) -> None:
+        from desktop_events import emit_contacts
+
         contacts = self.call.do_list_contacts()
         self._pending_selection = {"kind": "call", "call_type": call_type}
-        self._notify_contacts(contacts or [])
+        emit_contacts("call", contacts or [])
         if contacts:
             print(f"[terminal] 输入序号发起{'视频' if call_type == 'video' else '语音'}呼叫，或输入其他命令取消本次选择", flush=True)
-
-    @staticmethod
-    def _notify_contacts(contacts):
-        from desktop_events import emit
-        emit(contacts=[{"name": c.get("remark") or c.get("device_id") or "微信联系人",
-                        "target": c.get("wx_open_id") or c.get("device_id")}
-                       for c in contacts if c.get("wx_open_id") or c.get("device_id")])
 
     def _dial_contact_index(self, index: int, call_type: str) -> bool:
         contacts = self.call.get_cached_contacts()
