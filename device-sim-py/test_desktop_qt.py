@@ -125,6 +125,20 @@ class QtDesktopTests(unittest.TestCase):
                 self.fail("Qt desktop did not reach the expected state")
             QTest.qWait(10)
 
+    def test_worker_restart_waits_for_finished_signal_to_return(self):
+        from desktop_ui import DeviceController
+
+        device = DeviceController(["--file-media"], "en")
+        try:
+            device._restart_pending = True
+            with patch.object(device, "start") as start:
+                device._worker_finished(0)
+                start.assert_not_called()
+                self.wait_until(lambda: start.called)
+                start.assert_called_once_with(rebinding=False)
+        finally:
+            device.dispose()
+
     def test_log_panel_is_visible_and_full_log_keeps_early_worker_output(self):
         from PySide6.QtCore import QObject
 
@@ -299,14 +313,14 @@ class QtDesktopTests(unittest.TestCase):
                 self.assertEqual(started.call_count, 1)
 
                 device._event({"session": ["voip", ""]})
-                self.assertFalse(apply.property("enabled"))
+                self.wait_until(lambda: not apply.property("enabled"))
                 device._event({"session": ["", "stream"]})
-                self.assertTrue(apply.property("enabled"))
+                self.wait_until(lambda: apply.property("enabled"))
                 self.assertTrue(QMetaObject.invokeMethod(apply, "clicked"))
                 self.wait_until(lambda: started.call_count == 2 and device.state["online"])
+                self.wait_until(lambda: not save_status.property("visible"))
                 self.assertEqual(started.call_args.args[0][-2:], ["--voip-up-video-format", "mjpeg"])
                 self.assertEqual(device.state["voipUpVideoFormat"], "mjpeg")
-                self.assertFalse(save_status.property("visible"))
                 settings.setValue.assert_called_once_with("voip/upVideoFormat", "mjpeg")
 
                 settings.value.return_value = "mjpeg"

@@ -55,9 +55,10 @@ python device_sim_main.py --file-media --up-video-file audio-only
 
 | 环境变量 | 默认值 | 用途 |
 |---|---:|---|
-| `VOIP_CAMERA_ROTATION` | `180` | 微信端呈现设备上行画面时的顺时针角度，随能力上报，适用于双方发起的通话 |
+| `VOIP_CAMERA_ROTATION` | `270` | 微信端呈现设备上行画面时的顺时针角度，随能力上报，适用于双方发起的通话 |
 | `VOIP_PREVIEW_ROTATION` | `90` | 模拟器窗口呈现手机画面时的顺时针角度 |
 | `VOIP_UPLINK_PIXEL_ROTATION` | `0` | 摄像头画面在编码前的顺时针旋转角度，例如用于校正不同安装方向。使用此项校正时可将上报角度设为 `0`，避免重复旋转 |
+| `VOIP_ASPECT_RATIO` | 4:3 | 上报画面宽高比，可用大于 0 的数字覆盖 |
 | `VOIP_OBJECT_FIT` | `contain` | 微信端按原比例完整显示，`fill` 可填满显示区域 |
 | `VOIP_DOWN_VIDEO_ROTATION` | `0` | 微信下行编码方向。`0` 省略该字段，`1` 请求正向画面，`2` 保留旋转画面 |
 

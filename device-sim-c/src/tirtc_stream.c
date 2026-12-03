@@ -26,6 +26,7 @@ static int s_service_active;
 
 static pthread_mutex_t s_conn_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t s_handoff_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t s_send_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t s_push_thread;
 static int s_push_thread_created;
 static int s_push_running;
@@ -41,6 +42,12 @@ static MediaRxLog s_rx_log = MEDIA_RX_LOG_INITIALIZER;
 static SdkCallbackGuard s_callback_guard = SDK_CALLBACK_GUARD_INITIALIZER;
 
 static void *_push_thread(void *arg);
+
+static void _disconnect_viewer(void *opaque) {
+    pthread_mutex_lock(&s_send_mtx);
+    TiRtcDisconnect((tirtc_conn_t)opaque);
+    pthread_mutex_unlock(&s_send_mtx);
+}
 
 static void _flush_downlink_if_unused(void *opaque) {
     (void)opaque;
@@ -145,16 +152,15 @@ static void _accept_connection(void *opaque) {
                     stream_connection_is_pending(&s_connections, hconn);
     pthread_mutex_unlock(&s_conn_mtx);
     if (!announced) {
-        TiRtcDisconnect(hconn);
         pthread_mutex_unlock(&s_handoff_mtx);
         return;
     }
 
     if (!_ensure_push_thread()) {
         pthread_mutex_lock(&s_conn_mtx);
-        (void)stream_connection_remove(&s_connections, hconn);
+        int removed = stream_connection_remove(&s_connections, hconn);
         pthread_mutex_unlock(&s_conn_mtx);
-        TiRtcDisconnect(hconn);
+        if (removed) _disconnect_viewer(hconn);
         pthread_mutex_unlock(&s_handoff_mtx);
         return;
     }
@@ -163,7 +169,6 @@ static void _accept_connection(void *opaque) {
     if (!s_service_active ||
         !stream_connection_activate(&s_connections, hconn)) {
         pthread_mutex_unlock(&s_conn_mtx);
-        TiRtcDisconnect(hconn);
         pthread_mutex_unlock(&s_handoff_mtx);
         return;
     }
@@ -183,13 +188,8 @@ static void _accept_connection(void *opaque) {
     size_t active_count = stream_connection_active_count(&s_connections);
     pthread_mutex_unlock(&s_conn_mtx);
     if (!current) {
-        if (audio_rc >= 0)
-            (void)TiRtcUnsubscribeAudio(hconn, STREAM_ID_DOWN_AUDIO);
-        if (video_rc >= 0)
-            (void)TiRtcUnsubscribeVideo(hconn, STREAM_ID_DOWN_VIDEO);
         LOG_E("实时流连接在订阅下行媒体时失效 audio_rc=%d video_rc=%d",
               audio_rc, video_rc);
-        TiRtcDisconnect(hconn);
     } else {
         LOG_I("客户端已连接（%zu/%d），下行订阅 audio=%s video=%s；上行媒体等待该端订阅",
               active_count, STREAM_MAX_CONNECTIONS,
@@ -225,10 +225,10 @@ static void _on_conn_error(tirtc_conn_t hconn, int error) {
     sdk_callback_enter(&s_callback_guard);
     LOG_E("on_conn_error: %s", TiRtcGetErrorStr(error));
     pthread_mutex_lock(&s_conn_mtx);
-    (void)stream_connection_remove(&s_connections, hconn);
+    int removed = stream_connection_remove(&s_connections, hconn);
     pthread_mutex_unlock(&s_conn_mtx);
     _schedule_downlink_flush_if_unused();
-    if (sdk_defer_disconnect(&s_callback_guard, hconn) != 0)
+    if (removed && sdk_defer_action(&s_callback_guard, _disconnect_viewer, hconn) != 0)
         LOG_E("无法延后断开错误连接");
     sdk_callback_leave(&s_callback_guard);
 }
@@ -432,6 +432,7 @@ static void *_push_thread(void *arg) {
         size_t target_count = send_audio ? audio_count : video_count;
         for (size_t i = 0; i < target_count; ++i) {
             tirtc_conn_t hconn = targets[i];
+            pthread_mutex_lock(&s_send_mtx);
             pthread_mutex_lock(&s_conn_mtx);
             int allowed = send_audio
                               ? stream_connection_audio_frame_allowed(
@@ -439,10 +440,14 @@ static void *_push_thread(void *arg) {
                               : stream_connection_video_frame_allowed(
                                     &s_connections, hconn, packet.key_frame);
             pthread_mutex_unlock(&s_conn_mtx);
-            if (!allowed) continue;
+            if (!allowed) {
+                pthread_mutex_unlock(&s_send_mtx);
+                continue;
+            }
             int rc = send_audio
                          ? TiRtcSendAudioStream(hconn, &frame, packet.data)
                          : TiRtcSendVideoStream(hconn, &frame, packet.data);
+            pthread_mutex_unlock(&s_send_mtx);
             int disconnect = 0;
             if (rc >= 0) {
                 pthread_mutex_lock(&s_conn_mtx);
@@ -480,10 +485,10 @@ static void *_push_thread(void *arg) {
             if (disconnect) {
                 LOG_W("单个实时流连接发送失败，断开该连接");
                 pthread_mutex_lock(&s_conn_mtx);
-                (void)stream_connection_remove(&s_connections, hconn);
+                int removed = stream_connection_remove(&s_connections, hconn);
                 pthread_mutex_unlock(&s_conn_mtx);
                 _schedule_downlink_flush_if_unused();
-                TiRtcDisconnect(hconn);
+                if (removed) _disconnect_viewer(hconn);
             }
         }
     }
@@ -535,9 +540,11 @@ int stream_service_start(const char *video_path, const char *audio_path,
 }
 
 void stream_service_stop(void) {
+    pthread_mutex_lock(&s_handoff_mtx);
     pthread_mutex_lock(&s_conn_mtx);
     if (!s_service_active) {
         pthread_mutex_unlock(&s_conn_mtx);
+        pthread_mutex_unlock(&s_handoff_mtx);
         return;
     }
     s_service_active = 0;
@@ -546,6 +553,7 @@ void stream_service_stop(void) {
         &s_connections, handles, STREAM_MAX_CONNECTIONS);
     stream_connection_set_init(&s_connections, s_video_path[0] != '\0');
     pthread_mutex_unlock(&s_conn_mtx);
+    pthread_mutex_unlock(&s_handoff_mtx);
 
     _stop_push_thread();
     for (size_t i = 0; i < count; ++i) TiRtcDisconnect(handles[i]);

@@ -38,6 +38,7 @@ class DeviceMediaTests(unittest.TestCase):
         self.assertNotIn("ai", profiles)
         self.assertNotIn("up_audio_streamid", profiles["voip"])
         self.assertNotIn("up_video_streamid", profiles["voip"])
+        self.assertNotIn("no_video", profiles["voip"])
         self.assertEqual(profiles["voip"]["up_video_mt"], "h264")
         self.assertEqual(profiles["voip"]["down_video_mt"], "mjpeg")
         self.assertEqual(profiles["stream"]["down_audio_mt"], ["alaw"])
@@ -59,7 +60,9 @@ class DeviceMediaTests(unittest.TestCase):
         profiles = runtime.profiles()
         self.assertEqual(profiles["call"]["down_video_mt"], [])
         self.assertTrue(profiles["call"]["no_video"])
-        self.assertTrue(profiles["voip"]["no_video"])
+        self.assertNotIn("no_video", profiles["voip"])
+        self.assertEqual(profiles["voip"]["up_video_mt"], "none")
+        self.assertEqual(profiles["voip"]["down_video_mt"], "none")
 
     @patch.dict(os.environ, {
         "STREAM_ASPECT_RATIO": "4:3", "STREAM_OBJECT_FIT": "cover",

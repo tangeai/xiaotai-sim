@@ -26,9 +26,17 @@ class RemoteVideo:
                 return
             frame = frames[-1]
             image = frame.to_image()
+            pixel_ratio = self.decoder.sample_aspect_ratio
+            if pixel_ratio and pixel_ratio > 0 and pixel_ratio != 1:
+                # Convert to square pixels before rotation, without enlarging the frame.
+                width, height = image.size
+                if pixel_ratio > 1:
+                    height = max(1, round(height / pixel_ratio))
+                else:
+                    width = max(1, round(width * pixel_ratio))
+                image = image.resize((width, height))
             if self.rotation:
                 image = image.rotate(-self.rotation, expand=True)
-            image.thumbnail((320, 230))
             temp = self.path.with_suffix(".tmp")
             image.save(temp, format="PNG", compress_level=1)
             os.replace(temp, self.path)

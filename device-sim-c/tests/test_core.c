@@ -43,7 +43,7 @@ static void test_device_media_profile(void) {
     char body[1024];
     assert(device_media_profile_json(body, sizeof(body), "pcm_s16le_16khz",
                                      "opus_16khz", "h265", "mjpeg", 1,
-                                     "{\"no_video\":false}", NULL) == 0);
+                                     "{\"up_video_mt\":\"h264\"}", NULL) == 0);
     cJSON *root = cJSON_Parse(body);
     assert(root);
     cJSON *hardware = cJSON_GetObjectItem(root, "hardware");
@@ -72,7 +72,7 @@ static void test_device_media_profile(void) {
     cJSON_Delete(root);
     assert(device_media_profile_json(body, sizeof(body), "alaw_8khz",
                                      "alaw_8khz", "h264", "h264", 0,
-                                     "{\"no_video\":true}", NULL) == 0);
+                                     "{\"up_video_mt\":\"none\",\"down_video_mt\":\"none\"}", NULL) == 0);
     root = cJSON_Parse(body);
     call = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "profiles"), "call");
     assert(cJSON_GetArraySize(cJSON_GetObjectItem(call, "up_video_mt")) == 0);
@@ -92,7 +92,7 @@ static void test_device_media_profile(void) {
     };
     assert(device_media_profile_json(body, sizeof(body), "pcm_s16le_16khz",
                                      "opus_16khz", "h265", "mjpeg", 1,
-                                     "{\"no_video\":false}", &presentation) == 0);
+                                     "{}", &presentation) == 0);
     root = cJSON_Parse(body);
     assert(root);
     stream = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "profiles"), "stream");
@@ -107,7 +107,7 @@ static void test_device_media_profile(void) {
     presentation.camera_rotation = "90junk";
     assert(device_media_profile_json(body, sizeof(body), "pcm_s16le_16khz",
                                      "opus_16khz", "h265", "mjpeg", 1,
-                                     "{\"no_video\":false}", &presentation) == 0);
+                                     "{}", &presentation) == 0);
     root = cJSON_Parse(body);
     stream = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "profiles"), "stream");
     assert(!cJSON_GetObjectItem(stream, "aspect_ratio"));
@@ -115,18 +115,39 @@ static void test_device_media_profile(void) {
     cJSON_Delete(root);
 
     assert(unsetenv("VOIP_DOWN_VIDEO_ROTATION") == 0);
+    assert(unsetenv("VOIP_ASPECT_RATIO") == 0);
+    assert(unsetenv("VOIP_OBJECT_FIT") == 0);
     assert(voip_profile_json(body, sizeof(body)) == 0);
     root = cJSON_Parse(body);
     assert(root);
     assert(!cJSON_GetObjectItem(root, "down_video_rotation"));
+    assert(!cJSON_GetObjectItem(root, "no_video"));
+    double aspect_ratio = cJSON_GetNumberValue(cJSON_GetObjectItem(root, "aspect_ratio"));
+    assert(aspect_ratio > 1.33333333 && aspect_ratio < 1.33333334);
+    cJSON *object_fit = cJSON_GetObjectItem(root, "object_fit");
+    assert(cJSON_IsString(object_fit));
+    assert(strcmp(cJSON_GetStringValue(object_fit), "contain") == 0);
     cJSON_Delete(root);
     assert(setenv("VOIP_DOWN_VIDEO_ROTATION", "2", 1) == 0);
+    assert(setenv("VOIP_OBJECT_FIT", "fill", 1) == 0);
     assert(voip_profile_json(body, sizeof(body)) == 0);
     root = cJSON_Parse(body);
     assert(root);
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(root, "down_video_rotation")) == 2);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(root, "object_fit")), "fill") == 0);
     cJSON_Delete(root);
     assert(unsetenv("VOIP_DOWN_VIDEO_ROTATION") == 0);
+    assert(unsetenv("VOIP_OBJECT_FIT") == 0);
+
+    assert(voip_configure_profile("alaw_8khz", "alaw_8khz", "h264", "h264", 0) == 0);
+    assert(voip_profile_json(body, sizeof(body)) == 0);
+    root = cJSON_Parse(body);
+    assert(root);
+    assert(!cJSON_GetObjectItem(root, "no_video"));
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(root, "up_video_mt")), "none") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(root, "down_video_mt")), "none") == 0);
+    cJSON_Delete(root);
+    assert(voip_configure_profile("alaw_8khz", "alaw_8khz", "h264", "h264", 1) == 0);
 }
 
 static void test_hmac_sha256_b64(void) {

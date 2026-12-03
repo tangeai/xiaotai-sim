@@ -2,9 +2,12 @@
 
 from fractions import Fraction
 from types import SimpleNamespace
+import subprocess
 import sys
+import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from camera_video_source import (
     CAMERA_FPS,
@@ -132,9 +135,46 @@ def _fake_av():
 
 
 class CameraVideoSourceTests(unittest.TestCase):
+    def test_capture_is_released_by_the_read_thread_after_read_returns(self):
+        entered = threading.Event()
+        unblock = threading.Event()
+        released = threading.Event()
+        reader_ids = set()
+        release_ids = []
+
+        class Capture(_FakeCapture):
+            def read(self):
+                reader_ids.add(threading.get_ident())
+                if entered.is_set():
+                    unblock.wait(2)
+                else:
+                    entered.set()
+                    return True, _FakeImage()
+                return True, _FakeImage()
+
+            def release(self):
+                release_ids.append(threading.get_ident())
+                released.set()
+
+        class CV2(_FakeCv2):
+            def VideoCapture(self, index, backend=None):
+                return Capture()
+
+        source = CameraVideoSource(0, cv2_module=CV2(), av_module=_fake_av())
+        stop = threading.Thread(target=source.close)
+        stop.start()
+        try:
+            self.assertTrue(source._stop_event.wait(1))
+            self.assertFalse(released.is_set())
+        finally:
+            unblock.set()
+            stop.join(2)
+        self.assertFalse(stop.is_alive())
+        self.assertEqual(set(release_ids), reader_ids)
+        self.assertEqual(len(release_ids), 1)
+
     def test_macos_camera_reads_complete_frames_from_ffmpeg(self):
         import io
-        from unittest.mock import patch
         from camera_video_source import CameraProfile, _MacCameraCapture
 
         with patch("camera_video_source.shutil.which", return_value="/opt/homebrew/bin/ffmpeg"), \
@@ -155,6 +195,58 @@ class CameraVideoSourceTests(unittest.TestCase):
                 capture.release()
         process.terminate.assert_called_once()
         self.assertTrue(process.stdout.closed)
+
+    def test_macos_interrupt_stops_subprocess_without_closing_the_reader_pipe(self):
+        from camera_video_source import CameraProfile, _MacCameraCapture
+
+        with patch("camera_video_source.shutil.which", return_value="ffmpeg"), \
+                patch("camera_video_source.subprocess.Popen") as popen:
+            capture = _MacCameraCapture(0, CameraProfile(3, 2, 1000))
+            capture.interrupt()
+        popen.return_value.kill.assert_called_once()
+        popen.return_value.stdout.close.assert_not_called()
+
+    def test_macos_camera_close_reaps_child_during_partial_frame_read(self):
+        from camera_video_source import CameraProfile, _MacCameraCapture
+
+        reading_second_frame = threading.Event()
+        profile = CameraProfile(3, 2, 1000)
+        child = subprocess.Popen(
+            [sys.executable, "-u", "-c",
+             "import sys, time; sys.stdout.buffer.write(bytes(19)); time.sleep(60)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        )
+        read = _MacCameraCapture.read
+        first_frame_read = False
+
+        def capture_read(capture):
+            nonlocal first_frame_read
+            if first_frame_read:
+                reading_second_frame.set()
+            result = read(capture)
+            first_frame_read = True
+            return result
+
+        try:
+            with patch("camera_video_source.sys", SimpleNamespace(platform="darwin")), \
+                    patch("camera_video_source.shutil.which", return_value="ffmpeg"), \
+                    patch("camera_video_source.subprocess.Popen", return_value=child), \
+                    patch.object(_MacCameraCapture, "read", capture_read):
+                source = CameraVideoSource(0, profile=profile, av_module=_fake_av())
+                reader = source._capture_thread
+                try:
+                    self.assertTrue(reading_second_frame.wait(2))
+                    self.assertIsNone(child.poll())
+                finally:
+                    source.close()
+            self.assertFalse(reader.is_alive())
+            self.assertIsNotNone(child.poll())
+            self.assertTrue(child.stdout.closed)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=2)
+            child.stdout.close()
 
     def test_camera_uri_helpers(self):
         uri = camera_source_uri(2)

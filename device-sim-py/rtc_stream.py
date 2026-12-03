@@ -64,6 +64,7 @@ class _StreamConnection:
 # ── 模块状态 ──────────────────────────────────────────────────────────────────
 _state_lock   = threading.Lock()
 _activation_lock = threading.Lock()
+_send_lock = threading.Lock()
 _stop_event   = threading.Event()
 _connections: dict[int, _StreamConnection] = {}
 _active_thread: threading.Thread | None = None
@@ -205,9 +206,8 @@ def _take_key_frame_request() -> bool:
 def _schedule_disconnect_after_callback(hconn_val: int) -> None:
     """避免从 SDK 回调内部重入 Disconnect。"""
     def disconnect():
-        if not _service_active:
-            return
-        rc = sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
+        with _send_lock:
+            rc = sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
         if rc != 0:
             _sdk_err("TiRtcDisconnect", rc)
 
@@ -225,7 +225,6 @@ def _activate_connection_after_callback(hconn_val: int) -> None:
                      connection is not None and connection.pending)
             need_worker = _active_thread is None
         if not valid:
-            sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
             return
 
         source = None
@@ -235,8 +234,9 @@ def _activate_connection_after_callback(hconn_val: int) -> None:
             except BaseException as exc:
                 _err(f"创建媒体源失败 hconn={hconn_val:#x}: {exc}")
                 with _state_lock:
-                    _connections.pop(hconn_val, None)
-                sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
+                    connection = _connections.pop(hconn_val, None)
+                if connection is not None:
+                    sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
                 return
 
         with _state_lock:
@@ -261,7 +261,6 @@ def _activate_connection_after_callback(hconn_val: int) -> None:
         if not current:
             if source is not None:
                 source.close()
-            sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
             return
 
         hconn = ctypes.c_void_p(hconn_val)
@@ -286,11 +285,6 @@ def _activate_connection_after_callback(hconn_val: int) -> None:
                 connection.talkback_video_subscribed = video_subscribed
             active_count = sum(not item.pending for item in _connections.values())
         if not current:
-            if audio_subscribed:
-                sdk.TiRtcUnsubscribeAudio(hconn, TALKBACK_STREAM_ID)
-            if video_subscribed:
-                sdk.TiRtcUnsubscribeVideo(hconn, TALKBACK_VIDEO_STREAM_ID)
-            sdk.TiRtcDisconnect(hconn)
             return
         if audio_subscribed and not already_receiving_audio:
             _open_talkback_file()
@@ -350,20 +344,15 @@ def stop_service() -> None:
             _active_thread_local = _active_thread
             _active_thread = None
 
+    join_worker_before_uninit(_active_thread_local, _warn, "实时音视频推流")
     for hconn_val in connections:
         sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
-
-    if _active_thread_local is not None:
-        _active_thread_local.join(timeout=8.0)
 
     _callback_guard.wait_for_all()
     _close_talkback_file()
     if _talkback_work is not None:
         _talkback_work.stop()
     _close_talkback_playback()
-    if _active_thread_local is not None and _active_thread_local.is_alive():
-        join_worker_before_uninit(
-            _active_thread_local, _warn, "实时音视频推流", timeout=3.0)
     _info("实时流业务已停止")
 
 
@@ -401,27 +390,28 @@ def _stream_worker(source: MediaSource) -> None:
     def _send_to_targets(targets, fi, buf, is_video: bool,
                          is_key_frame: bool = False) -> None:
         for hconn_val in targets:
-            with _state_lock:
-                connection = _connections.get(hconn_val)
-                unavailable = connection is None or connection.pending
-                if is_video:
-                    unavailable = (
-                        unavailable or
-                        not connection.send_video_subscribed or
-                        (connection.video_waiting_for_key_frame and
-                         not is_key_frame)
-                    )
-                else:
-                    unavailable = (
-                        unavailable or
-                        not connection.send_audio_subscribed
-                    )
-            if unavailable:
-                continue
-            hconn = ctypes.c_void_p(hconn_val)
-            rc = (sdk.TiRtcSendVideoStream(hconn, ctypes.byref(fi), buf)
-                  if is_video else
-                  sdk.TiRtcSendAudioStream(hconn, ctypes.byref(fi), buf))
+            with _send_lock:
+                with _state_lock:
+                    connection = _connections.get(hconn_val)
+                    unavailable = connection is None or connection.pending
+                    if is_video:
+                        unavailable = (
+                            unavailable or
+                            not connection.send_video_subscribed or
+                            (connection.video_waiting_for_key_frame and
+                             not is_key_frame)
+                        )
+                    else:
+                        unavailable = (
+                            unavailable or
+                            not connection.send_audio_subscribed
+                        )
+                if unavailable:
+                    continue
+                hconn = ctypes.c_void_p(hconn_val)
+                rc = (sdk.TiRtcSendVideoStream(hconn, ctypes.byref(fi), buf)
+                      if is_video else
+                      sdk.TiRtcSendAudioStream(hconn, ctypes.byref(fi), buf))
             disconnect = rc in CONN_FATAL_ERRORS
             with _state_lock:
                 connection = _connections.get(hconn_val)
@@ -464,9 +454,10 @@ def _stream_worker(source: MediaSource) -> None:
             if disconnect:
                 _warn(f"单个实时流连接发送失败，断开 hconn={hconn_val:#x}")
                 with _state_lock:
-                    _connections.pop(hconn_val, None)
-                _schedule_flush_talkback_if_unused()
-                sdk.TiRtcDisconnect(hconn)
+                    connection = _connections.pop(hconn_val, None)
+                if connection is not None:
+                    _schedule_flush_talkback_if_unused()
+                    sdk.TiRtcDisconnect(hconn)
 
     def _send_audio(targets) -> bool:
         nonlocal audio_pts_ms
@@ -640,13 +631,14 @@ def _build_callbacks() -> TIRTCCALLBACKS:
         if connection is not None and not connection.received_video_subscription:
             _info(f"H5 连接结束前未收到视频订阅 hconn={hconn_val:#x} stream={VIDEO_STREAM_ID}")
         _schedule_flush_talkback_if_unused()
+        return connection
 
     def on_conn_error(hconn, error):
         _log(f"on_conn_error: 连接错误 hconn={ctypes.cast(hconn, ctypes.c_void_p).value:#x} error={error}")
         hconn_val = ctypes.cast(hconn, ctypes.c_void_p).value
         _err(f"连接错误 hconn={hconn_val:#x}: {sdk.TiRtcGetErrorStr(error).decode()}")
-        remove_viewer(hconn_val)
-        _schedule_disconnect_after_callback(hconn_val)
+        if remove_viewer(hconn_val) is not None:
+            _schedule_disconnect_after_callback(hconn_val)
 
     def on_disconnected(hconn):
         _log(f"on_disconnected: 连接已断开 hconn={ctypes.cast(hconn, ctypes.c_void_p).value:#x}")
