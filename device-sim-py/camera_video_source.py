@@ -10,6 +10,7 @@ from typing import NamedTuple
 import sys
 import threading
 import time
+import warnings
 
 from media_file_reader import VideoFileReader
 
@@ -66,6 +67,10 @@ class _MacCameraCapture:
             self.process.kill()
             self.process.wait()
         self.process.stdout.close()
+
+    def interrupt(self):
+        # Stop the subprocess to unblock read(), leaving stdout to its owner.
+        self.process.kill()
 
 
 def camera_source_uri(camera_index: int = 0) -> str:
@@ -250,7 +255,6 @@ class CameraVideoSource:
         self._pending_packets = deque()
         self._frame_index = 0
         try:
-            self._capture = self._open_capture()
             self._codec = _open_video_encoder(self._av, video_format, profile, rotation)
             self._capture_thread = threading.Thread(
                 target=self._capture_loop,
@@ -296,8 +300,11 @@ class CameraVideoSource:
 
     def _capture_loop(self) -> None:
         failures = 0
-        capture = self._capture
+        capture = None
         try:
+            capture = self._open_capture()
+            with self._frame_ready:
+                self._capture = capture
             while not self._stop_event.is_set():
                 ok, frame = capture.read()
                 if not ok or frame is None:
@@ -316,6 +323,11 @@ class CameraVideoSource:
             with self._frame_ready:
                 self._capture_error = exc
                 self._frame_ready.notify_all()
+        finally:
+            with self._frame_ready:
+                self._capture = None
+            if capture is not None:
+                capture.release()
 
     def _wait_for_first_frame(self) -> None:
         deadline = time.monotonic() + CAMERA_FIRST_FRAME_TIMEOUT_SEC
@@ -378,17 +390,17 @@ class CameraVideoSource:
         if self._stop_event.is_set():
             return
         self._stop_event.set()
-        capture, self._capture = self._capture, None
-        if capture is not None:
-            capture.release()
+        with self._frame_ready:
+            capture = self._capture
+            self._frame_ready.notify_all()
+        if isinstance(capture, _MacCameraCapture):
+            capture.interrupt()
         thread, self._capture_thread = self._capture_thread, None
         if (thread is not None and thread.is_alive()
                 and thread is not threading.current_thread()):
             thread.join(timeout=2.0)
             if thread.is_alive():
-                # release() normally unblocks VideoCapture.read().  Do not
-                # leave a capture worker behind while its codec is released.
-                thread.join()
+                warnings.warn("摄像头驱动仍在读取，采集线程将在读取返回后释放摄像头", RuntimeWarning)
         codec, self._codec = self._codec, None
         if codec is not None:
             # CodecContext.close() was removed in PyAV 14.  Older releases
@@ -396,8 +408,6 @@ class CameraVideoSource:
             close_codec = getattr(codec, "close", None)
             if callable(close_codec):
                 close_codec()
-        with self._frame_ready:
-            self._frame_ready.notify_all()
 
 
 def _as_annexb(data: bytes) -> bytes:

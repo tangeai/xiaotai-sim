@@ -498,16 +498,12 @@ int voip_profile_json(char *profile, size_t capacity) {
     }
     int hor_mirror = voip_env_bool("VOIP_HOR_MIRROR");
     int vert_mirror = voip_env_bool("VOIP_VERT_MIRROR");
-    char object_fit_field[40] = "";
-    const char *object_fit_env = getenv("VOIP_OBJECT_FIT");
-    if (object_fit_env && object_fit_env[0] != '\0') {
-        if (strcmp(object_fit_env, "fill") == 0 ||
-            strcmp(object_fit_env, "contain") == 0) {
-            snprintf(object_fit_field, sizeof(object_fit_field),
-                     "\"object_fit\":\"%s\",", object_fit_env);
-        } else {
-            LOG_W("VOIP_OBJECT_FIT 仅支持 fill/contain，已回退为微信默认值");
-        }
+    const char *object_fit = getenv("VOIP_OBJECT_FIT");
+    if (!object_fit || object_fit[0] == '\0') {
+        object_fit = "contain";
+    } else if (strcmp(object_fit, "fill") != 0 && strcmp(object_fit, "contain") != 0) {
+        LOG_W("VOIP_OBJECT_FIT 仅支持 fill/contain，已回退为 contain");
+        object_fit = "contain";
     }
     const char *video_res_mode = getenv("VOIP_VIDEO_RES_MODE");
     if (!video_res_mode || video_res_mode[0] == '\0') {
@@ -524,24 +520,21 @@ int voip_profile_json(char *profile, size_t capacity) {
     }
     int written = snprintf(profile, capacity,
              "{\"screen_width\":%d,\"screen_height\":%d,"
-             "\"camera_rotation\":%d,\"aspect_ratio\":%.10g,"
-             "%s%s"
+             "\"camera_rotation\":%d,\"aspect_ratio\":%.10g,\"object_fit\":\"%s\","
+             "%s"
              "\"hor_mirror\":%s,\"vert_mirror\":%s,"
              "\"audio_rate\":%d,\"audio_channels\":1,"
              "\"up_video_mt\":\"%s\",\"down_video_mt\":\"%s\","
              "\"down_audio_mt\":\"%s\",\"video_res_mode\":\"%s\","
-             "\"no_video\":%s,"
              "\"calling_timeout_sec\":30}",
              screen_width, screen_height,
-             camera_rotation, aspect_ratio, down_video_rotation_field,
-             object_fit_field,
+             camera_rotation, aspect_ratio, object_fit, down_video_rotation_field,
              hor_mirror ? "true" : "false",
              vert_mirror ? "true" : "false",
              down->sample_rate,
              s_voip_has_video ? up_video->codec : "none",
              s_voip_has_video ? down_video->codec : "none",
-             down->codec, video_res_mode,
-             s_voip_has_video ? "false" : "true");
+             down->codec, video_res_mode);
     if (written < 0 || (size_t)written >= capacity) { profile[0] = '\0'; return -1; }
     return 0;
 }
@@ -589,7 +582,7 @@ int voip_refresh_contacts(const char *voip_server, const char *mqtt_token,
 static SdkCallbackGuard s_voip_callback_guard = SDK_CALLBACK_GUARD_INITIALIZER;
 
 /* Forward declaration of the call state machine callbacks */
-static void _voip_handle_disconnect(VoipState *vs);
+static void _voip_handle_disconnect(VoipState *vs, tirtc_conn_t hconn, int release);
 static void *_voip_push_thread(void *arg);
 
 static VoipState *_active_voip(void) {
@@ -613,8 +606,7 @@ static void _deferred_disconnect_session(void *opaque) {
     tirtc_conn_t hconn = (tirtc_conn_t)opaque;
     VoipState *vs = _active_voip();
     if (vs) pthread_mutex_lock(&vs->control_lock);
-    if (_voip_hconn_matches(vs, hconn)) _voip_handle_disconnect(vs);
-    TiRtcDisconnect(hconn);
+    _voip_handle_disconnect(vs, hconn, 1);
     if (vs) pthread_mutex_unlock(&vs->control_lock);
 }
 
@@ -622,7 +614,7 @@ static void _deferred_finish_disconnect(void *opaque) {
     tirtc_conn_t hconn = (tirtc_conn_t)opaque;
     VoipState *vs = _active_voip();
     if (vs) pthread_mutex_lock(&vs->control_lock);
-    if (_voip_hconn_matches(vs, hconn)) _voip_handle_disconnect(vs);
+    _voip_handle_disconnect(vs, hconn, 0);
     if (vs) pthread_mutex_unlock(&vs->control_lock);
 }
 
@@ -929,9 +921,13 @@ static void *_voip_push_thread(void *arg) {
 
 /* ── Session management ──────────────────────────────────────────────────── */
 
-static void _voip_handle_disconnect(VoipState *vs) {
+static void _voip_handle_disconnect(VoipState *vs, tirtc_conn_t hconn, int release) {
     if (!vs) return;
     pthread_mutex_lock(&vs->lock);
+    if (!vs->active_hconn_set || vs->active_hconn != hconn) {
+        pthread_mutex_unlock(&vs->lock);
+        return;
+    }
     vs->push_running = 0;
     int join_push = vs->push_thread_created;
     pthread_t push_thread = vs->push_thread;
@@ -948,6 +944,7 @@ static void _voip_handle_disconnect(VoipState *vs) {
     pthread_mutex_unlock(&vs->lock);
     if (join_push && !pthread_equal(pthread_self(), push_thread))
         pthread_join(push_thread, NULL);
+    if (release) TiRtcDisconnect(hconn);
     pthread_mutex_lock(&vs->lock);
     vs->session_state = SESS_IDLE;
     pthread_mutex_unlock(&vs->lock);
@@ -1116,6 +1113,8 @@ void voip_stop_session(VoipState *vs) {
     vs->active_room_id[0] = '\0';
     vs->session_with_video = 0;
     pthread_mutex_unlock(&vs->lock);
+    if (join_push && !pthread_equal(pthread_self(), push_thread))
+        pthread_join(push_thread, NULL);
     if (h) {
         LOG_I("发送 hangup 命令 0x2001");
         const char *hangup = "{\"reason\":0}";
@@ -1123,8 +1122,6 @@ void voip_stop_session(VoipState *vs) {
                          (uint32_t)strlen(hangup));
         TiRtcDisconnect(h);
     }
-    if (join_push && !pthread_equal(pthread_self(), push_thread))
-        pthread_join(push_thread, NULL);
     pthread_mutex_lock(&vs->lock);
     vs->session_state = SESS_IDLE;
     pthread_mutex_unlock(&vs->lock);

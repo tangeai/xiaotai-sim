@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 
 import ctypes
+from fractions import Fraction
+import gc
 import os
 import tempfile
 import threading
 import time
 import unittest
+import weakref
 from unittest import mock
 
 
@@ -113,7 +116,7 @@ class RtcVoipTests(unittest.TestCase):
         rtc_voip._video_file_path = "video.h264"
 
         with mock.patch.dict(os.environ, {
-            "VOIP_CAMERA_ROTATION": "270",
+            "VOIP_CAMERA_ROTATION": "180",
             "VOIP_DOWN_VIDEO_ROTATION": "1",
             "VOIP_ASPECT_RATIO": "1.7777777778",
             "VOIP_SCREEN_WIDTH": "1024",
@@ -126,7 +129,7 @@ class RtcVoipTests(unittest.TestCase):
                 mock.patch.object(rtc_voip, "_down_video_format", "mjpeg"):
             profile = rtc_voip.build_profile(with_video=True)
 
-        self.assertEqual(profile["camera_rotation"], 270)
+        self.assertEqual(profile["camera_rotation"], 180)
         self.assertEqual(profile["down_video_rotation"], 1)
         self.assertEqual(profile["screen_width"], 1024)
         self.assertEqual(profile["screen_height"], 600)
@@ -137,13 +140,69 @@ class RtcVoipTests(unittest.TestCase):
         self.assertEqual(profile["down_video_mt"], "mjpeg")
         self.assertEqual(profile["video_res_mode"], "fit_screen")
 
+    def test_reject_callback_survives_after_sdk_accepts_the_request(self):
+        def accept_request(_path, _body, _token, callback, _context):
+            callbacks.append(weakref.ref(callback))
+            return 0
+
+        callbacks = []
+        with mock.patch.object(rtc_voip.sdk, "TiRtcServiceRequest", side_effect=accept_request):
+            for room in ("first-room", "second-room"):
+                rtc_voip.reject_session("app", "model", "test-token", room, "", 5)
+            gc.collect()
+            callback = callbacks[0]()
+            self.assertIsNotNone(callback)
+            self.assertIs(callback, callbacks[1]())
+            callback(b'{"code":0}', None)
+
+    def test_voip_hangup_waits_for_in_flight_media_subscription(self):
+        entered, release, disconnected = (threading.Event() for _ in range(3))
+
+        def subscribe(_conn, _stream):
+            entered.set()
+            release.wait(2)
+            return 0
+
+        def disconnect(_conn):
+            disconnected.set()
+            return 0
+
+        rtc_voip._active_hconn = 0x1234
+        rtc_voip._session_state = "CONNECTING"
+        rtc_voip._stream_thread = rtc_voip._video_thread = None
+        with mock.patch.object(rtc_voip.sdk, "TiRtcSubscribeAudio", side_effect=subscribe), \
+                mock.patch.object(rtc_voip.sdk, "TiRtcSendCommand"), \
+                mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect", side_effect=disconnect), \
+                mock.patch.object(rtc_voip, "_close_receive_files"):
+            start = threading.Thread(target=rtc_voip._start_media_threads, args=(0x1234,))
+            stop = threading.Thread(target=rtc_voip.stop_session)
+            start.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                stop.start()
+                self.assertTrue(rtc_voip._stream_stop.wait(1))
+                self.assertFalse(disconnected.wait(0.05))
+            finally:
+                release.set()
+                start.join(2)
+                if stop.ident is not None:
+                    stop.join(2)
+            self.assertTrue(disconnected.is_set())
+            self.assertFalse(stop.is_alive())
+
     def test_preview_rotation_does_not_change_reported_camera_rotation(self):
-        with mock.patch.dict(os.environ, {"VOIP_PREVIEW_ROTATION": "270"}, clear=True):
+        with mock.patch.dict(os.environ, {"VOIP_PREVIEW_ROTATION": "180"}, clear=True):
             profile = rtc_voip.build_profile(with_video=True)
-            self.assertEqual(rtc_voip._video_rotation("VOIP_PREVIEW_ROTATION", 90), 270)
-        self.assertEqual(profile["camera_rotation"], 180)
+            self.assertEqual(rtc_voip._video_rotation("VOIP_PREVIEW_ROTATION", 90), 180)
+        self.assertEqual(profile["camera_rotation"], 270)
+        self.assertEqual(profile["aspect_ratio"], 4 / 3)
         self.assertEqual(profile["object_fit"], "contain")
         self.assertNotIn("down_video_rotation", profile)
+
+    def test_build_profile_falls_back_to_contain_for_invalid_object_fit(self):
+        with mock.patch.dict(os.environ, {"VOIP_OBJECT_FIT": "cover"}):
+            profile = rtc_voip.build_profile(with_video=True)
+        self.assertEqual(profile["object_fit"], "contain")
 
     def test_remote_preview_rotates_clockwise(self):
         import sys
@@ -154,6 +213,7 @@ class RtcVoipTests(unittest.TestCase):
         image = Image.new("RGB", (3, 2))
         image.putpixel((0, 0), (255, 0, 0))
         decoder = mock.Mock()
+        decoder.sample_aspect_ratio = None
         decoder.decode.return_value = [mock.Mock(width=3, height=2, to_image=lambda: image)]
         av = mock.Mock()
         av.CodecContext.create.return_value = decoder
@@ -164,6 +224,26 @@ class RtcVoipTests(unittest.TestCase):
             with Image.open(path) as rotated:
                 self.assertEqual(rotated.size, (2, 3))
                 self.assertEqual(rotated.getpixel((1, 0)), (255, 0, 0))
+
+    def test_remote_preview_preserves_frame_size_and_display_ratio_after_rotation(self):
+        import sys
+        from pathlib import Path
+        from PIL import Image
+        from desktop_video import RemoteVideo
+
+        image = Image.new("RGB", (640, 480))
+        decoder = mock.Mock()
+        decoder.decode.return_value = [mock.Mock(width=640, height=480, to_image=lambda: image)]
+        av = mock.Mock()
+        av.CodecContext.create.return_value = decoder
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {"av": av}):
+            path = Path(directory) / "frame.png"
+            for pixel_ratio, expected_size in ((None, (480, 640)), (Fraction(4, 3), (360, 640))):
+                with self.subTest(pixel_ratio=pixel_ratio):
+                    decoder.sample_aspect_ratio = pixel_ratio
+                    RemoteVideo(path, "h264", mock.Mock(), rotation=90).receive(b"frame")
+                    with Image.open(path) as rotated:
+                        self.assertEqual(rotated.size, expected_size)
 
     def test_build_profile_omits_default_down_video_rotation(self):
         with mock.patch.dict(os.environ, {"VOIP_DOWN_VIDEO_ROTATION": "0"}):
@@ -408,7 +488,7 @@ class RtcVoipTests(unittest.TestCase):
                     mock.patch.object(rtc_voip, "convert_video_to_mp4"), \
                     mock.patch.object(rtc_voip, "emit") as feedback, \
                     mock.patch.object(rtc_voip.sdk, "TiRtcWhipConnect", side_effect=whip_connect), \
-                    mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect") as disconnect, \
+                    mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect", return_value=0) as disconnect, \
                     mock.patch.object(rtc_voip.threading, "Timer", side_effect=_FakeTimer):
                 rtc_voip.start_session(
                     "whips://peer",
@@ -634,6 +714,43 @@ class RtcVoipTests(unittest.TestCase):
         disconnect.assert_called_once()
         self.assertEqual(disconnect.call_args.args[0].value, 0x1234)
 
+    def test_hangup_releases_connection_after_both_media_workers_exit(self):
+        for local_hangup in (True, False):
+            with self.subTest(local_hangup=local_hangup):
+                events = mock.Mock()
+                rtc_voip._session_state = "IN_CALL"
+                rtc_voip._active_hconn = 0x1234
+                rtc_voip._stream_stop.clear()
+                rtc_voip._stream_thread = mock.Mock(join=events.audio_join)
+                rtc_voip._stream_thread.is_alive.return_value = False
+                rtc_voip._video_thread = mock.Mock(join=events.video_join)
+                rtc_voip._video_thread.is_alive.return_value = False
+                callbacks = rtc_voip._build_callbacks()
+
+                def disconnect(hconn):
+                    callbacks.on_disconnected(hconn)
+                    return 0
+
+                with mock.patch.object(rtc_voip.sdk, "TiRtcSendCommand", events.hangup), \
+                        mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect", events.disconnect), \
+                        mock.patch.object(rtc_voip, "_close_receive_files", events.close_files), \
+                        mock.patch.object(rtc_voip, "_session_end_callback", events.session_end):
+                    events.disconnect.side_effect = disconnect
+                    if local_hangup:
+                        rtc_voip.stop_session()
+                    else:
+                        callbacks.on_command(ctypes.c_void_p(0x1234), 0x2001, None, 0)
+                    rtc_voip._callback_guard.wait_for_all()
+
+                expected = ["audio_join", "video_join"]
+                if local_hangup:
+                    expected.append("hangup")
+                expected.extend(("disconnect", "close_files"))
+                if not local_hangup:
+                    expected.append("session_end")
+                self.assertEqual([call[0] for call in events.mock_calls], expected)
+                self.assertEqual(rtc_voip.get_state(), "IDLE")
+
     def test_remote_disconnect_joins_media_threads_before_session_end(self):
         order = []
 
@@ -663,6 +780,60 @@ class RtcVoipTests(unittest.TestCase):
         close_files.assert_called_once_with()
         self.assertEqual(rtc_voip._session_state, "IDLE")
         self.assertIsNone(rtc_voip._active_hconn)
+
+    def test_local_and_remote_hangup_release_once_during_active_media(self):
+        sending, release = threading.Event(), threading.Event()
+        operations = []
+        callbacks = rtc_voip._build_callbacks()
+        old_handle, new_handle = 0x1234, 0x5678
+
+        def send_frame():
+            sending.set()
+            release.wait(3)
+            operations.append("send returned")
+
+        def disconnect(handle):
+            operations.append(handle.value)
+            callbacks.on_disconnected(handle)
+            return 0
+
+        media = threading.Thread(target=send_frame)
+        hangup = threading.Thread(target=rtc_voip.stop_session)
+        rtc_voip._active_hconn = old_handle
+        rtc_voip._session_state = "IN_CALL"
+        rtc_voip._stream_thread = media
+        rtc_voip._video_thread = None
+        with mock.patch.object(rtc_voip.sdk, "TiRtcSendCommand", return_value=0), \
+                mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect", side_effect=disconnect), \
+                mock.patch.object(rtc_voip, "_close_receive_files"), \
+                mock.patch.object(rtc_voip, "_session_end_callback") as ended:
+            media.start()
+            hangup.start()
+            try:
+                self.assertTrue(sending.wait(2))
+                self.assertTrue(rtc_voip._stream_stop.wait(2))
+                callbacks.on_command(old_handle, 0x2001, None, 0)
+                rtc_voip._callback_guard.wait_for_all()
+                self.assertEqual(operations, [])
+            finally:
+                release.set()
+                hangup.join(3)
+                media.join(3)
+            self.assertFalse(hangup.is_alive())
+            self.assertFalse(media.is_alive())
+            self.assertEqual(rtc_voip.get_state(), "IDLE")
+
+            rtc_voip._active_hconn = new_handle
+            rtc_voip._session_state = "IN_CALL"
+            rtc_voip._stream_stop.clear()
+            callbacks.on_disconnected(old_handle)
+            rtc_voip._callback_guard.wait_for_all()
+            self.assertEqual(rtc_voip._active_hconn, new_handle)
+            self.assertEqual(rtc_voip.get_state(), "IN_CALL")
+            self.assertFalse(rtc_voip._stream_stop.is_set())
+
+        self.assertEqual(operations, ["send returned", old_handle])
+        ended.assert_not_called()
 
 
 if __name__ == "__main__":

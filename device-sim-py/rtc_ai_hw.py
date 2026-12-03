@@ -198,14 +198,8 @@ def _notify_session_end_once(generation: int) -> None:
 
 
 def _fail_current_session(generation: int, reason: str) -> bool:
-    with _state_lock:
-        current = (
-            generation == _session_generation
-            and _session_state != "IDLE"
-        )
-    if not current:
+    if not _stop_session(expected_generation=generation):
         return False
-    stop_session()
     _warn(reason)
     _notify_session_end_once(generation)
     return True
@@ -271,24 +265,17 @@ def _arm_start_response_timeout(
 
 def _schedule_disconnect_after_callback(hconn_val: int) -> None:
     """SDK 回调返回后再断开，避免在 ctypes 回调栈中重入 SDK。"""
-    _stream_stop.set()
+    with _state_lock:
+        if _active_hconn != hconn_val or _session_state == "DISCONNECTING":
+            return
+        generation = _session_generation
+        _stream_stop.set()
 
     def disconnect():
-        global _session_state
-        with _state_lock:
-            if _active_hconn != hconn_val or _session_state == "DISCONNECTING":
-                return
-            _session_state = "DISCONNECTING"
-        rc = sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
-        if rc != 0:
-            _err(
-                f"TiRtcDisconnect 失败 hconn={hconn_val:#x} "
-                f"rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})"
-            )
-            _handle_disconnect(hconn_val)
+        if _stop_session(expected_generation=generation, send_end=False):
+            _notify_session_end_once(generation)
 
-    _callback_guard.defer(
-        disconnect, name="ai-hw-remote-disconnect")
+    _callback_guard.defer(disconnect, name="ai-hw-remote-disconnect")
 
 
 def _disconnect_stale_after_callback(hconn_val: int) -> None:
@@ -991,29 +978,23 @@ def start_session(peer_id: str, token: str, audio_file: str = "", device_id: str
 
 
 def stop_session() -> None:
+    _stop_session()
+
+
+def _stop_session(*, expected_generation: int | None = None, send_end: bool = True) -> bool:
     global _session_state, _active_hconn, _stream_thread, _play_thread
     global _session_generation
 
     with _state_lock:
-        state     = _session_state
-        hconn_val = _active_hconn
-        if state == "DISCONNECTING":
-            _log("stop_session: 正在断开，等待 SDK 回调完成")
-            return
-        if state != "IDLE":
-            _cancel_session_timers_locked()
-            _session_generation += 1
-            _session_state = "DISCONNECTING"
-            _active_hconn = None
-            t_stream, _stream_thread = _stream_thread, None
-            t_play, _play_thread = _play_thread, None
-        else:
-            t_stream = None
-            t_play = None
-
-    if state == "IDLE":
-        _log("stop_session: 已是 IDLE，忽略")
-        return
+        if (_session_state in ("IDLE", "DISCONNECTING") or
+                (expected_generation is not None and expected_generation != _session_generation)):
+            return False
+        _cancel_session_timers_locked()
+        _session_generation += 1
+        _session_state = "DISCONNECTING"
+        hconn_val, _active_hconn = _active_hconn, None
+        t_stream, _stream_thread = _stream_thread, None
+        t_play, _play_thread = _play_thread, None
 
     global _round_first_frame, _echo_gate
     _stream_stop.set()
@@ -1033,11 +1014,13 @@ def stop_session() -> None:
         _echo_gate = None
 
     if hconn_val is not None:
-        _log(f"发送 end_session hconn={hconn_val:#x}")
         try:
-            msg = json.dumps({"jsonrpc": "2.0", "method": "end_session"}).encode()
-            sdk.TiRtcSendCommand(ctypes.c_void_p(hconn_val), AI_CMD, msg, len(msg))
-            sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
+            conn = ctypes.c_void_p(hconn_val)
+            if send_end:
+                _log(f"发送 end_session hconn={hconn_val:#x}")
+                msg = json.dumps({"jsonrpc": "2.0", "method": "end_session"}).encode()
+                sdk.TiRtcSendCommand(conn, AI_CMD, msg, len(msg))
+            sdk.TiRtcDisconnect(conn)
         except OSError:
             pass  # handle 可能已失效
 
@@ -1046,3 +1029,4 @@ def stop_session() -> None:
             _session_state = "IDLE"
 
     _info("stop_session 完成")
+    return True

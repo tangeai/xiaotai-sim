@@ -121,6 +121,7 @@ _callback_guard = SdkCallbackGuard()
 
 # ── 会话状态 ──────────────────────────────────────────────────────────────────
 _state_lock    = threading.Lock()
+_media_control_lock = threading.Lock()
 _media_ready = threading.Condition(_state_lock)
 _media_start_ms = 0
 _session_state = "IDLE"          # IDLE | CONNECTING | IN_CALL | DISCONNECTING
@@ -169,24 +170,16 @@ def _wait_for_callbacks_idle() -> None:
 
 def _schedule_disconnect_after_callback(hconn_val: int) -> None:
     """在当前 SDK 回调返回后断开，避免从命令回调中重入 Disconnect。"""
-    _stream_stop.set()
+    with _state_lock:
+        if _active_hconn != hconn_val or _session_state == "DISCONNECTING":
+            return
+        generation = _session_generation
+        _stream_stop.set()
 
     def disconnect():
-        global _session_state
-        with _state_lock:
-            if _active_hconn != hconn_val or _session_state == "DISCONNECTING":
-                return
-            # 由本线程取得断开所有权，避免终端 hangup/会话切换同时再调一次
-            # Disconnect。保留 active_hconn，供 on_disconnected 精确匹配。
-            _session_state = "DISCONNECTING"
-            _media_ready.notify_all()
-        rc = sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
-        if rc != 0:
-            _err(
-                f"TiRtcDisconnect 失败 hconn={hconn_val:#x} "
-                f"rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})"
-            )
-            _handle_disconnect(hconn_val)
+        if _stop_session(send_hangup=False, expected_hconn=hconn_val,
+                         expected_generation=generation) and _session_end_callback:
+            _session_end_callback()
 
     _callback_guard.defer(
         disconnect, name="voip-remote-disconnect")
@@ -483,12 +476,16 @@ def _on_connect_ack_timeout(hconn_val: int) -> None:
     with _state_lock:
         if _active_hconn != hconn_val or _session_state != "CONNECTING":
             return
+        generation = _session_generation
         outgoing = _session_role == "device_caller" and not _cancel_on_connect
+    if not _stop_session(send_hangup=False, expected_hconn=hconn_val,
+                         expected_generation=generation, expected_state="CONNECTING"):
+        return
     if outgoing:
         emit(call_error="timeout")
-    _warn(f"等待 0x2000 超时（{CONNECT_ACK_TIMEOUT_SEC}s）hconn={hconn_val:#x}，主动断开")
-    sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
-    _handle_disconnect(hconn_val)
+    _warn(f"等待 0x2000 超时（{CONNECT_ACK_TIMEOUT_SEC}s）hconn={hconn_val:#x}，已断开")
+    if _session_end_callback:
+        _session_end_callback()
 
 
 def _on_whip_connect_timeout(generation: int) -> None:
@@ -617,6 +614,11 @@ def _close_receive_files() -> None:
 
 
 def _start_media_threads(hconn_val: int) -> None:
+    with _media_control_lock:
+        _start_media(hconn_val)
+
+
+def _start_media(hconn_val: int) -> None:
     global _session_state, _stream_thread, _video_thread, _media_start_ms
 
     with _state_lock:
@@ -731,8 +733,8 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
             wait_ms  = audio_pts_ms - elapsed
             if wait_ms > 2:
                 time.sleep(wait_ms / 1000.0)
-                if _stream_stop.is_set():
-                    break
+            if _stream_stop.is_set():
+                break
 
             fi = TIRTCFRAMEINFO()
             fi.stream_id = VOIP_AUDIO_STREAM_ID
@@ -848,8 +850,8 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
             wait_ms = video_pts_ms - elapsed
             if wait_ms > 2:
                 time.sleep(wait_ms / 1000.0)
-                if _stream_stop.is_set():
-                    break
+            if _stream_stop.is_set():
+                break
 
             if _up_video_format == "h264":
                 frame_data = strip_leading_h264_aud(frame_data)
@@ -1110,46 +1112,57 @@ def start_session(peer_id: str, token: str, audio_file: str,
 
 
 def stop_session() -> None:
+    _stop_session(send_hangup=True)
+
+
+def _stop_session(*, send_hangup: bool, expected_hconn: int | None = None,
+                  expected_generation: int | None = None,
+                  expected_state: str | None = None) -> bool:
     global _session_state, _active_hconn
-
     with _state_lock:
-        state     = _session_state
+        if (_session_state in ("IDLE", "DISCONNECTING")
+                or (expected_hconn is not None and _active_hconn != expected_hconn)
+                or (expected_generation is not None and _session_generation != expected_generation)
+                or (expected_state is not None and _session_state != expected_state)):
+            return False
+        # Claim teardown before an SDK callback can repeat it.
         hconn_val = _active_hconn
-        if state == "DISCONNECTING":
-            _log("stop_session: 正在断开，等待 SDK 回调完成")
-            return
-        if state != "IDLE":
-            # 本地主动停止拥有清理权；先让断开回调失效，避免同步触发的
-            # on_disconnected 与当前线程重复清理或丢失媒体线程引用。
-            t = _stream_thread
-            vt = _video_thread
-            _session_state = "DISCONNECTING"
-            _media_ready.notify_all()
-            _active_hconn = None
-        else:
-            t = None
-            vt = None
-
-    if state == "IDLE":
-        _log("stop_session: 已是 IDLE，忽略")
-        return
+        _active_hconn = None
+        _session_state = "DISCONNECTING"
+        audio_thread, video_thread = _stream_thread, _video_thread
+        _stream_stop.set()
+        _media_ready.notify_all()
 
     _cancel_connect_timer()
-    _stream_stop.set()
+    # Disconnect invalidates the handle before the SDK notifies on_disconnected.
+    join_worker_before_uninit(audio_thread, _warn, "VoIP 音频推流")
+    join_worker_before_uninit(video_thread, _warn, "VoIP 视频推流")
 
-    if hconn_val is not None:
-        _log(f"发送挂断信令 0x2001 hconn={hconn_val:#x}")
-        _cmd_hangup = b'{"reason":0}'
-        sdk.TiRtcSendCommand(ctypes.c_void_p(hconn_val), 0x2001, _cmd_hangup, len(_cmd_hangup))
-        sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
+    with _media_control_lock:
+        if hconn_val is not None:
+            conn = ctypes.c_void_p(hconn_val)
+            if send_hangup:
+                _log(f"发送挂断信令 0x2001 hconn={hconn_val:#x}")
+                command = b'{"reason":0}'
+                sdk.TiRtcSendCommand(conn, 0x2001, command, len(command))
+            rc = sdk.TiRtcDisconnect(conn)
+            if rc != 0:
+                _err(f"TiRtcDisconnect 失败 hconn={hconn_val:#x} rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})")
 
-    join_worker_before_uninit(t, _warn, "VoIP 音频推流")
-    join_worker_before_uninit(vt, _warn, "VoIP 视频推流")
     _close_receive_files()
     with _state_lock:
-        if _session_state == "DISCONNECTING":
-            _reset_session_state_locked()
+        _reset_session_state_locked()
     _info("stop_session 完成")
+    return True
+
+
+def _on_reject_response(body, _user_data):
+    # Keep one process-lifetime callback alive for every SDK request.
+    if body:
+        _log("微信拒接请求已返回")
+
+
+_reject_response_cb = ServiceReqCB(_tracked_callback(_on_reject_response))
 
 
 def reject_session(
@@ -1168,34 +1181,17 @@ def reject_session(
         "wx_payload":       wx_payload or "",
         "hangup_reason":    hangup_reason,
     })
-    _info(f"reject_session"
-         f" wx_app_id={wx_app_id}"
-         f" wx_model_id={wx_model_id}"
-         f" wx_room_id={wx_room_id}"
-         f" hangup_reason={hangup_reason}"
-         f" wx_session_token={wx_session_token}"
-         f" wx_payload={wx_payload!r}")
-
-    cb_holder = []   # 局部列表：保持 wrapped 存活直到回调触发
-
-    def cb(resp_body, user_data):
-        if resp_body:
-            _info(f"reject 响应: {resp_body.decode()}")
-        cb_holder.clear()   # 回调触发后释放
-
-    wrapped = ServiceReqCB(cb)
-    cb_holder.append(wrapped)   # 保持存活
+    _info(f"拒接微信来电 reason={hangup_reason}")
 
     rc = sdk.TiRtcServiceRequest(
         b"/v1/wxvoip/reject",
         body.encode(),
         None,
-        wrapped,
+        _reject_response_cb,
         None,
     )
     if rc != 0:
         _err(f"TiRtcServiceRequest(reject) 返回 {rc}")
-        cb_holder.clear()
 
 
 def _video_rotation(name: str, default: int) -> int:
@@ -1210,7 +1206,7 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
                   down_video_format: str | None = None,
                   down_audio_format: str | None = None) -> dict:
     """生成 /v1/device/profile 中的 voip 场景快照。"""
-    camera_rotation = _video_rotation("VOIP_CAMERA_ROTATION", 180)
+    camera_rotation = _video_rotation("VOIP_CAMERA_ROTATION", 270)
     try:
         down_video_rotation = int(os.getenv("VOIP_DOWN_VIDEO_ROTATION", "0"))
     except ValueError:
@@ -1225,6 +1221,10 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
     if not math.isfinite(aspect_ratio) or aspect_ratio <= 0:
         _warn("VOIP_ASPECT_RATIO 必须大于 0，已回退为 4/3")
         aspect_ratio = 4 / 3
+    object_fit = os.getenv("VOIP_OBJECT_FIT", "").strip().lower() or "contain"
+    if object_fit not in ("fill", "contain"):
+        _warn("VOIP_OBJECT_FIT 仅支持 fill/contain，已回退为 contain")
+        object_fit = "contain"
 
     def env_dimension(name: str, default: int) -> int:
         try:
@@ -1253,6 +1253,7 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
         "screen_height": env_dimension("VOIP_SCREEN_HEIGHT", 720) if selected_has_video else 1,
         "camera_rotation": camera_rotation,
         "aspect_ratio": aspect_ratio,
+        "object_fit": object_fit,
         "hor_mirror": env_bool("VOIP_HOR_MIRROR"),
         "vert_mirror": env_bool("VOIP_VERT_MIRROR"),
         "audio_rate": AUDIO_FORMATS[selected_down_audio].sample_rate,
@@ -1261,7 +1262,6 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
         "down_video_mt": VIDEO_FORMATS[selected_down_video].codec if selected_has_video else "none",
         "down_audio_mt": AUDIO_FORMATS[selected_down_audio].codec,
         "video_res_mode": os.getenv("VOIP_VIDEO_RES_MODE", "auto").strip().lower(),
-        "no_video": not selected_has_video,
         "calling_timeout_sec": 30,
     }
     if profile["video_res_mode"] not in ("auto", "fit_screen", "fill_screen"):
@@ -1269,11 +1269,6 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
         profile["video_res_mode"] = "auto"
     if selected_has_video and down_video_rotation != 0:
         profile["down_video_rotation"] = down_video_rotation
-    object_fit = os.getenv("VOIP_OBJECT_FIT", "contain").strip().lower()
-    if object_fit in ("fill", "contain"):
-        profile["object_fit"] = object_fit
-    elif object_fit:
-        _warn("VOIP_OBJECT_FIT 仅支持 fill/contain，已回退为微信默认值")
     return profile
 
 

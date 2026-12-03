@@ -53,6 +53,21 @@ class AiHardwareFailureTests(unittest.TestCase):
         self.ai._callback_guard.wait_for_all()
         self.assertEqual(self.ai.get_state(), 'IDLE')
         self.ended.assert_called_once_with()
+
+    def test_remote_disconnect_stops_media_before_releasing_connection(self):
+        events = mock.Mock()
+        self.ai._stream_thread = mock.Mock()
+        self.ai._play_thread = mock.Mock()
+        self.ai._stream_thread.join.side_effect = events.stop_mic
+        self.ai._play_thread.join.side_effect = events.stop_speaker
+        self.ai._stream_thread.is_alive.return_value = False
+        self.ai._play_thread.is_alive.return_value = False
+        self.disconnect.side_effect = events.disconnect
+        self.ended.side_effect = events.finished
+        self.ai._schedule_disconnect_after_callback(123)
+        self.ai._callback_guard.wait_for_all()
+        self.assertEqual([call[0] for call in events.mock_calls],
+                         ["stop_mic", "stop_speaker", "disconnect", "finished"])
         self.disconnect.assert_called_once()
 
     def test_speaker_failure_releases_session(self):

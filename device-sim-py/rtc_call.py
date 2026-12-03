@@ -119,8 +119,8 @@ def stop_service() -> None:
     _service_active = False
     _service_generation += 1
     hangup()
-    _media.shutdown()
     _callback_guard.wait_for_all()
+    _media.shutdown()
     _info("设备互呼业务已停止")
 
 
@@ -203,22 +203,15 @@ def _handle_disconnect(hconn_val: int):
 
 def _schedule_disconnect_after_callback(hconn_val: int) -> None:
     """SDK 回调返回后再断开，避免在 ctypes 回调栈中重入 SDK。"""
-    def disconnect():
-        global _session_state
-        with _state_lock:
-            if _active_hconn != hconn_val or _session_state == "DISCONNECTING":
-                return
-            _session_state = "DISCONNECTING"
-        rc = sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
-        if rc != 0:
-            _err(
-                f"TiRtcDisconnect 失败 hconn={hconn_val:#x} "
-                f"rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})"
-            )
-            _handle_disconnect(hconn_val)
+    with _state_lock:
+        generation = _service_generation
 
-    _callback_guard.defer(
-        disconnect, name="call-remote-disconnect")
+    def disconnect():
+        if _hangup(expected_hconn=hconn_val, expected_generation=generation):
+            if _session_end_callback:
+                _session_end_callback()
+
+    _callback_guard.defer(disconnect, name="call-remote-disconnect")
 
 
 def _disconnect_stale_handle_after_callback(hconn_val: int) -> None:
@@ -656,6 +649,11 @@ def connect_to(remote_device_id: str, token: str, room_id: str,
 
 
 def hangup() -> None:
+    _hangup()
+
+
+def _hangup(*, expected_hconn: int | None = None,
+            expected_generation: int | None = None) -> bool:
     global _session_state, _active_hconn, _pending_hconn
     global _local_audio_subscribed, _local_video_subscribed
     global _pending_send_audio_subscribed, _pending_send_video_subscribed
@@ -664,9 +662,10 @@ def hangup() -> None:
         state     = _session_state
         hconn_val = _active_hconn
         pending_hconn_val = _pending_hconn
-        if state == "DISCONNECTING":
-            _log("hangup: 正在断开，等待 SDK 回调完成")
-            return
+        if (state == "DISCONNECTING"
+                or (expected_hconn is not None and hconn_val != expected_hconn)
+                or (expected_generation is not None and _service_generation != expected_generation)):
+            return False
         if state != "IDLE":
             # 本地主动停止取得清理权，让同步到达的 on_disconnected 失效。
             _session_state = "DISCONNECTING"
@@ -680,7 +679,7 @@ def hangup() -> None:
     if state == "IDLE" and pending_hconn_val is None:
         clear_call_type()
         _log("hangup: 已是 IDLE，忽略")
-        return
+        return False
 
     _media.stop()
     _media.set_hconn(None)
@@ -695,3 +694,4 @@ def hangup() -> None:
         if _session_state == "DISCONNECTING":
             _session_state = "IDLE"
     _info("hangup 完成")
+    return True

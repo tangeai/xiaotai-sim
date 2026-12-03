@@ -150,18 +150,19 @@ def _notify_session_end_once(generation: int) -> None:
         callback()
 
 
-def _fail_current_session(generation: int, reason: str) -> bool:
+def _fail_current_session(generation: int, reason: str, *, expected_hconn: int | None = None) -> bool:
     """Deterministically retire one AI generation and notify its owner once."""
     global _session_state, _active_hconn, _stream_thread, _recv_recorder
     with _state_lock:
         if (generation != _session_generation
-                or _session_state == "IDLE"):
+                or _session_state in ("IDLE", "DISCONNECTING")
+                or (expected_hconn is not None and expected_hconn != _active_hconn)):
             return False
         _cancel_session_timers_locked()
         hconn_val, _active_hconn = _active_hconn, None
         t, _stream_thread = _stream_thread, None
         recorder, _recv_recorder = _recv_recorder, None
-        _session_state = "IDLE"
+        _session_state = "DISCONNECTING"
     _stream_stop.set()
     join_worker_before_uninit(t, _warn, "AI 音频推流")
     if _receive_work is not None:
@@ -170,6 +171,8 @@ def _fail_current_session(generation: int, reason: str) -> bool:
         recorder.close()
     if hconn_val is not None:
         sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
+    with _state_lock:
+        _session_state = "IDLE"
     _warn(reason)
     _notify_session_end_once(generation)
     return True
@@ -227,24 +230,16 @@ def _arm_start_response_timeout(generation: int, hconn_val: int) -> None:
 
 def _schedule_disconnect_after_callback(hconn_val: int) -> None:
     """SDK 回调返回后再断开，避免回调内重入 Disconnect。"""
-    _stream_stop.set()
+    with _state_lock:
+        if _active_hconn != hconn_val or _session_state == "DISCONNECTING":
+            return
+        generation = _session_generation
+        _stream_stop.set()
 
     def disconnect():
-        global _session_state
-        with _state_lock:
-            if _active_hconn != hconn_val or _session_state == "DISCONNECTING":
-                return
-            _session_state = "DISCONNECTING"
-        rc = sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
-        if rc != 0:
-            _err(
-                f"TiRtcDisconnect 失败 hconn={hconn_val:#x} "
-                f"rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})"
-            )
-            _handle_disconnect(hconn_val)
+        _fail_current_session(generation, "AI 连接已结束", expected_hconn=hconn_val)
 
-    _callback_guard.defer(
-        disconnect, name="ai-remote-disconnect")
+    _callback_guard.defer(disconnect, name="ai-remote-disconnect")
 
 
 def _disconnect_stale_after_callback(hconn_val: int) -> None:
@@ -812,6 +807,7 @@ def stop_session() -> None:
         return
 
     _stream_stop.set()
+    join_worker_before_uninit(t, _warn, "AI 音频推流")
 
     if hconn_val is not None:
         _log(f"发送 end_session hconn={hconn_val:#x}")
@@ -819,7 +815,6 @@ def stop_session() -> None:
         sdk.TiRtcSendCommand(ctypes.c_void_p(hconn_val), AI_CMD, msg, len(msg))
         sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
 
-    join_worker_before_uninit(t, _warn, "AI 音频推流")
     if _receive_work is not None:
         _receive_work.drain()
     if r is not None:

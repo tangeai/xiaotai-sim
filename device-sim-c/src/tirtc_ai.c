@@ -191,7 +191,7 @@ static SdkCallbackGuard s_ai_callback_guard = SDK_CALLBACK_GUARD_INITIALIZER;
 
 /* Forward declarations */
 static void _ai_handle_message(AiState *as, tirtc_conn_t hconn, const char *json_str);
-static void _ai_handle_disconnect(AiState *as, tirtc_conn_t expected_hconn);
+static void _ai_handle_disconnect(AiState *as, tirtc_conn_t expected_hconn, int release);
 static void *_ai_push_thread(void *arg);
 static void _ai_send_deferred_start(AiState *as);
 
@@ -239,14 +239,13 @@ static int _ai_hconn_matches(AiState *as, tirtc_conn_t hconn) {
 static void _ai_disconnect_deferred(void *opaque) {
     tirtc_conn_t hconn = (tirtc_conn_t)opaque;
     AiState *as = _active_ai();
-    _ai_handle_disconnect(as, hconn);
-    TiRtcDisconnect(hconn);
+    _ai_handle_disconnect(as, hconn, 1);
 }
 
 static void _ai_finish_disconnect_deferred(void *opaque) {
     tirtc_conn_t hconn = (tirtc_conn_t)opaque;
     AiState *as = _active_ai();
-    _ai_handle_disconnect(as, hconn);
+    _ai_handle_disconnect(as, hconn, 0);
 }
 
 static void _a_on_conn_error(tirtc_conn_t hconn, int error) {
@@ -547,7 +546,7 @@ static void _ai_handle_message(AiState *as, tirtc_conn_t hconn, const char *json
     cJSON_Delete(msg);
 }
 
-static void _ai_handle_disconnect(AiState *as, tirtc_conn_t expected_hconn) {
+static void _ai_handle_disconnect(AiState *as, tirtc_conn_t expected_hconn, int release) {
     if (!as) return;
     pthread_mutex_lock(&as->lock);
     if (!expected_hconn || as->hconn != expected_hconn ||
@@ -570,6 +569,7 @@ static void _ai_handle_disconnect(AiState *as, tirtc_conn_t expected_hconn) {
     pthread_mutex_unlock(&as->lock);
     if (join_push && !pthread_equal(pthread_self(), push_thread))
         pthread_join(push_thread, NULL);
+    if (release) TiRtcDisconnect(expected_hconn);
     audio_recorder_close(&as->recorder);
     pthread_mutex_lock(&as->lock);
     as->session_state = SESS_IDLE;
@@ -836,13 +836,13 @@ void ai_stop_session(AiState *as) {
     as->connect_deadline_ms = 0;
     as->start_response_deadline_ms = 0;
     pthread_mutex_unlock(&as->lock);
+    if (join_push && !pthread_equal(pthread_self(), push_thread))
+        pthread_join(push_thread, NULL);
     if (h) {
         const char *end_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"end_session\"}";
         TiRtcSendCommand(h, CMD_AI, end_msg, (uint32_t)strlen(end_msg));
         TiRtcDisconnect(h);
     }
-    if (join_push && !pthread_equal(pthread_self(), push_thread))
-        pthread_join(push_thread, NULL);
     audio_recorder_close(&as->recorder);
     pthread_mutex_lock(&as->lock);
     if (as->session_state == SESS_DISCONNECTING)

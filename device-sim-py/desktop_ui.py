@@ -105,6 +105,8 @@ class DeviceController(QObject):
         self._last_volume = 100
         self._talking = False
         self._restart_pending = self._closing = False
+        self._restart_rebinding = False
+        self._disposed = False
         self._pending_serial_identity = None
         self._binding_pcm = b""
         self._speaker = None
@@ -126,13 +128,17 @@ class DeviceController(QObject):
         self._log_timer.timeout.connect(self.logChanged.emit)
         self._stop_timer = QTimer(self, singleShot=True, interval=5000)
         self._stop_timer.timeout.connect(self._process.kill)
+        self._restart_timer = QTimer(self, singleShot=True, interval=0)
+        self._restart_timer.timeout.connect(self._restart_worker)
+        self._state_timer = QTimer(self, singleShot=True, interval=0)
+        self._state_timer.timeout.connect(self.changed.emit)
         self._timer = QTimer(self, interval=50)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
 
     @Property("QVariantMap", notify=changed)
     def state(self):
-        return self._state
+        return self._state.copy()
 
     @Property(str, notify=logChanged)
     def logs(self):
@@ -155,11 +161,16 @@ class DeviceController(QObject):
         return self.tr(message)
 
     def _set(self, **fields):
-        if any(self._state[key] != value for key, value in fields.items()):
+        if not self._disposed and any(self._state[key] != value for key, value in fields.items()):
             self._state.update(fields)
-            self.changed.emit()
+            # QML may reevaluate bindings and invoke slots from a notification.
+            # Let the worker output handler or QML slot return first.
+            if not self._state_timer.isActive():
+                self._state_timer.start()
 
     def _append(self, message):
+        if self._disposed:
+            return
         if not self._log_open_attempted:
             self._log_open_attempted = True
             directory = user_data_dir() / "logs"
@@ -194,6 +205,9 @@ class DeviceController(QObject):
             self._append(self.tr("无法打开日志文件：{path}", path=self._log_path))
 
     def start(self, rebinding=False):
+        if self._closing or self._disposed:
+            return
+        self._restart_timer.stop()
         self._lines = b""
         self._append(f"{time.strftime('%Y-%m-%d %H:%M:%S %z')} [desktop] {self.tr('正在启动')}")
         self._set_ringing("")
@@ -220,6 +234,8 @@ class DeviceController(QObject):
         self._process.start(program, args)
 
     def _read_worker(self, final=False):
+        if self._disposed:
+            return
         output = self._lines + bytes(self._process.readAllStandardOutput())
         lines = output.split(b"\n")
         trailing = lines.pop()
@@ -245,6 +261,8 @@ class DeviceController(QObject):
             self._worker_finished(1)
 
     def _worker_finished(self, exit_code, *_):
+        if self._disposed:
+            return
         self._read_worker(final=True)
         self._append(f"[desktop] {self.tr('模拟设备已退出，退出码 {code}', code=exit_code)}")
         self._stop_timer.stop()
@@ -262,14 +280,20 @@ class DeviceController(QObject):
             self._pending_serial_identity = None
             self._restart_pending = False
             apply_serial_identity(identity, creds_file, self._append)
-            self.start()
+            self._restart_rebinding = False
+            self._restart_timer.start()
         elif self._restart_pending:
             self._restart_pending = False
-            self.start(rebinding=self._state["binding"] == "fetching")
+            self._restart_rebinding = self._state["binding"] == "fetching"
+            self._restart_timer.start()
         else:
             self._set(running=False, stopping=False, online=False, owner="", pending="", page="home",
                       binding="", code="", remaining=-1, preview="",
                       status=self.tr("启动或运行失败" if exit_code else "设备已停止"))
+
+    def _restart_worker(self):
+        # Do not restart a QProcess from inside its previous finished signal.
+        self.start(rebinding=self._restart_rebinding)
 
     def _write(self, command):
         return self._process.write((command + "\n").encode("utf-8")) >= 0
@@ -355,15 +379,20 @@ class DeviceController(QObject):
             self.quitRequested.emit()
 
     def dispose(self):
+        if self._disposed:
+            return
+        self._disposed = True
         self._timer.stop()
         self._stop_timer.stop()
+        self._restart_timer.stop()
+        self._state_timer.stop()
+        self._log_timer.stop()
         self._closing = True
         self._ring_cancel.set()
         self._cancel_playback()
         if self._process.state() != QProcess.ProcessState.NotRunning:
             self._process.kill()
             self._process.waitForFinished(5000)
-        self._log_timer.stop()
         self._close_log()
         self._video_dir.cleanup()
 
@@ -702,6 +731,7 @@ def launch(args):
             controller.start()
             return app.exec()
         finally:
+            controller.dispose()
             del window, engine
     finally:
         controller.dispose()

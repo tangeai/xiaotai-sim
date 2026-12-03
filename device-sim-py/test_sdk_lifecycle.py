@@ -16,6 +16,100 @@ from tirtc_sdk import TIRTCCALLBACKS
 
 
 class SdkLifecycleTests(unittest.TestCase):
+    def test_stream_error_waits_for_active_send_and_only_closes_its_viewer(self):
+        entered, release, survivor_sent, disconnected = (threading.Event() for _ in range(4))
+        stop = threading.Event()
+        source = mock.Mock(live_video=False, live_audio=False)
+        source.has_video.return_value = False
+        source.next_audio_packet.return_value = (b"audio", 40)
+        source.get_audio_format.return_value = mock.Mock(media=1, flags=0)
+        viewers = {n: rtc_stream._StreamConnection(pending=False, send_audio_subscribed=True)
+                   for n in (0x101, 0x202)}
+        operations = []
+        guard = SdkCallbackGuard()
+        guard.start()
+        self.addCleanup(guard.close)
+
+        def send(handle, _frame, _data):
+            if handle.value == 0x101:
+                entered.set()
+                release.wait(3)
+                operations.append("send returned")
+            else:
+                survivor_sent.set()
+                stop.set()
+            return 0
+
+        def disconnect(handle):
+            operations.append(handle.value)
+            disconnected.set()
+            callbacks.on_disconnected(handle)
+            return 0
+
+        with mock.patch.multiple(rtc_stream, _connections=viewers, _stop_event=stop,
+                                 _callback_guard=guard, _active_thread=None), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSendAudioStream", side_effect=send), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcGetErrorStr", return_value=b"test connection error"), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcDisconnect", side_effect=disconnect):
+            callbacks = rtc_stream._build_callbacks()
+            worker = threading.Thread(target=rtc_stream._stream_worker, args=(source,))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                callbacks.on_conn_error(0x101, -1)
+                callbacks.on_conn_error(0x101, -1)
+                self.assertFalse(disconnected.wait(0.05))
+                release.set()
+                self.assertTrue(survivor_sent.wait(2))
+            finally:
+                release.set()
+                stop.set()
+                worker.join(3)
+                guard.wait_for_all()
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(operations, ["send returned", 0x101])
+            self.assertEqual(set(viewers), {0x202})
+
+    def test_stream_stop_joins_sender_before_disconnect(self):
+        events = mock.Mock()
+        thread = mock.Mock(join=events.join)
+        thread.is_alive.return_value = False
+        with mock.patch.multiple(
+                rtc_stream, _service_active=True, _active_thread=thread,
+                _connections={0x1234: rtc_stream._StreamConnection(pending=False)},
+                _stop_event=threading.Event(), _talkback_work=None), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcDisconnect", events.disconnect), \
+                mock.patch.object(rtc_stream, "_close_talkback_file"), \
+                mock.patch.object(rtc_stream, "_close_talkback_playback"):
+            rtc_stream.stop_service()
+        self.assertEqual([call[0] for call in events.mock_calls], ["join", "disconnect"])
+
+    def test_remote_call_teardown_stops_media_before_disconnect(self):
+        for module in (rtc_ai, rtc_call):
+            with self.subTest(module=module.__name__):
+                events = mock.Mock()
+                guard = mock.Mock()
+                guard.defer.side_effect = lambda action, **_kwargs: action()
+                state = dict(_active_hconn=0x1234, _session_state="IN_CALL",
+                             _callback_guard=guard, _session_end_callback=events.finished)
+                if module is rtc_call:
+                    media_stop = mock.patch.object(module._media, "stop", events.stop_media)
+                else:
+                    state.update(_stream_stop=threading.Event(), _session_generation=42,
+                                 _terminal_notified_generation=0, _connect_timer=None,
+                                 _start_response_timer=None, _stream_thread=object())
+                    state.update(_receive_work=None, _recv_recorder=None)
+                    media_stop = mock.patch.object(
+                        module, "join_worker_before_uninit",
+                        side_effect=lambda thread, *_args: events.stop_media() if thread is not None else None)
+                with mock.patch.multiple(module, **state), media_stop, \
+                        mock.patch.object(module.sdk, "TiRtcDisconnect", events.disconnect):
+                    module._schedule_disconnect_after_callback(0x1234)
+                self.assertEqual(
+                    [call[0] for call in events.mock_calls],
+                    ["stop_media", "disconnect", "finished"],
+                )
+
     def _start_blocked_callback(self, guard):
         entered = threading.Event()
         release = threading.Event()
