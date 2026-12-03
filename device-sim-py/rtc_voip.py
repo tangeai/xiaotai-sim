@@ -28,6 +28,7 @@ import time
 
 from callback_work_queue import CallbackWorkQueue
 from camera_video_source import (
+    CAMERA_FPS,
     close_video_source,
     describe_video_source,
     is_camera_source,
@@ -42,7 +43,7 @@ from sdk_callback_guard import SdkCallbackGuard, join_worker_before_uninit
 
 import tirtc_sdk as sdk
 from tirtc_runtime import ServiceKind, process_tirtc_runtime
-from media_file_reader import AudioFileReader, h264_nal_types
+from media_file_reader import AudioFileReader, h264_nal_types, strip_leading_h264_aud
 from media_formats import (
     AUDIO_FORMATS,
     VIDEO_FORMATS,
@@ -81,7 +82,7 @@ _LOG_LEVEL = 10  # debug=10 info=20 warn=30 error=40
 
 def set_log_level(level: str) -> None:
     global _LOG_LEVEL
-    _LOG_LEVEL = {"debug": 10, "info": 20, "warn": 30, "error": 40}.get(level.lower(), 10)
+    _LOG_LEVEL = {"debug": 10, "info": 20, "warn": 30, "error": 40, "off": 100}.get(level.lower(), 10)
 
 import datetime as _dt
 
@@ -149,6 +150,7 @@ _force_key_frame = threading.Event()
 _up_audio_format = "alaw_8khz"
 _down_audio_format = "alaw_8khz"
 _up_video_format = "h264"
+_input_video_format = None
 _down_video_format = "h264"
 _session_role = "unknown"
 _cancel_on_connect = False
@@ -200,11 +202,13 @@ def _disconnect_stale_after_callback(hconn_val: int) -> None:
 
 
 def configure_media_formats(up_audio: str, down_audio: str,
-                            up_video: str, down_video: str) -> None:
+                            up_video: str, down_video: str, *, input_video_format=None) -> None:
     global _up_audio_format, _down_audio_format, _up_video_format, _down_video_format
+    global _input_video_format
     _up_audio_format = normalize_audio_format(up_audio)
     _down_audio_format = normalize_audio_format(down_audio)
     _up_video_format, _down_video_format = up_video, down_video
+    _input_video_format = input_video_format
 
 
 def configure_video(video_file: str = "") -> None:
@@ -773,7 +777,7 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
 def _check_first_h264_frame(data: bytes) -> None:
     """Inspect the exact access unit submitted to the SDK without saving video."""
     types = h264_nal_types(data)
-    headers = f"SPS={7 in types} PPS={8 in types} IDR={5 in types}"
+    headers = f"NAL={types} SPS={7 in types} PPS={8 in types} IDR={5 in types}"
     try:
         import av
         decoder = av.CodecContext.create("h264", "r")
@@ -792,11 +796,19 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
     """发送文件或摄像头视频源，固定按 15fps 节奏。"""
     hconn = ctypes.c_void_p(hconn_val)
     source_label = describe_video_source(video_file, _up_video_format, profile=WECHAT_CAMERA)
-    rotation = _video_rotation("VOIP_UPLINK_PIXEL_ROTATION", 0) if is_camera_source(video_file) else 0
+    camera = is_camera_source(video_file)
+    rotation = _video_rotation("VOIP_UPLINK_PIXEL_ROTATION", 0) if camera else 0
+    input_video_format = _input_video_format or _up_video_format
+    source_options = {}
+    if not camera and (_up_video_format == "h264" or input_video_format != _up_video_format):
+        source_options["input_format"] = input_video_format
+        source_label = (f"{video_file} ({input_video_format} → {_up_video_format}，转码 "
+                        f"{WECHAT_CAMERA.width}x{WECHAT_CAMERA.height} {CAMERA_FPS}fps)")
     _log(f"视频推流线程启动 source={source_label} 上行像素顺时针旋转={rotation}°")
     reader = None
     try:
-        reader = open_video_source(video_file, _up_video_format, profile=WECHAT_CAMERA, rotation=rotation)
+        reader = open_video_source(
+            video_file, _up_video_format, profile=WECHAT_CAMERA, rotation=rotation, **source_options)
     except (ImportError, OSError, RuntimeError, ValueError) as e:
         _err(f"无法打开视频源 {source_label}: {e}")
         return
@@ -820,6 +832,7 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
         wall_start_ms = now_ms if media_start_ms is None else media_start_ms
         video_pts_ms = float(now_ms - wall_start_ms)
         first_video = True
+        reported_predicted_frame = False
         consecutive_errors = 0
         while not _stream_stop.is_set():
             force_key = first_video or _force_key_frame.is_set()
@@ -837,6 +850,12 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
                 time.sleep(wait_ms / 1000.0)
                 if _stream_stop.is_set():
                     break
+
+            if _up_video_format == "h264":
+                frame_data = strip_leading_h264_aud(frame_data)
+                if not frame_data:
+                    video_pts_ms += VIDEO_FRAME_MS
+                    continue
 
             fi = TIRTCFRAMEINFO()
             fi.stream_id = VOIP_VIDEO_STREAM_ID
@@ -867,6 +886,9 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
                         _check_first_h264_frame(frame_data)
                 elif sent_frames % 150 == 0:
                     _log(f"VoIP 视频已发送 {sent_frames} 帧")
+                if _up_video_format == "h264" and not is_key and not reported_predicted_frame:
+                    _info(f"微信上行首个非关键帧 NAL={h264_nal_types(frame_data)} bytes={len(frame_data)}")
+                    reported_predicted_frame = True
             first_video = first_video and rc <= 0
             video_pts_ms += VIDEO_FRAME_MS
     except (OSError, RuntimeError, ValueError) as exc:

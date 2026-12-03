@@ -250,6 +250,17 @@ def h264_nal_types(data: bytes) -> list[int]:
     return [_nal_type(nal, "h264") for nal in _split_annexb_nals(data)]
 
 
+def strip_leading_h264_aud(data: bytes) -> bytes:
+    """Remove leading H.264 access unit delimiters from one Annex-B frame."""
+    offset, length = _find_start_code(data, 0)
+    if not length or offset + length >= len(data) or data[offset + length] & 0x1F != 9:
+        return data
+
+    while length and offset + length < len(data) and data[offset + length] & 0x1F == 9:
+        offset, length = _find_start_code(data, offset + length + 1)
+    return data[offset:]
+
+
 def _split_annexb_nals(data: bytes) -> list[bytes]:
     starts: list[tuple[int, int]] = []
     pos = 0

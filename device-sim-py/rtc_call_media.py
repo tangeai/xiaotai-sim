@@ -64,7 +64,7 @@ _LOG_LEVEL = 10
 
 def set_log_level(level: str) -> None:
     global _LOG_LEVEL
-    _LOG_LEVEL = {"debug": 10, "info": 20, "warn": 30, "error": 40}.get(level.lower(), 10)
+    _LOG_LEVEL = {"debug": 10, "info": 20, "warn": 30, "error": 40, "off": 100}.get(level.lower(), 10)
 
 def _log(msg):
     if _LOG_LEVEL <= 10:

@@ -10,6 +10,8 @@ import threading
 from callback_work_queue import CallbackWorkQueue
 from call_type_policy import CallTypeError, VideoUnavailableError, resolve_call_type
 from desktop_events import emit
+from device_credentials import apply_serial_identity, parse_credentials_command
+from endpoint_settings import handle_endpoint_command
 from session_arbiter import IncomingDecision
 from session_coordinator import SessionKind
 from terminal_ui import print_box
@@ -225,6 +227,20 @@ class SessionMessageRouter:
 class TerminalController:
     """唯一读取 stdin 的组件；命令执行仍委派给各业务状态机。"""
 
+    # https://github.com/tangeai/xiaotai/blob/main/docs/development/SERIAL_COMMANDS.md
+    _FIRMWARE_ONLY_COMMANDS = (
+        ("wifi-change", "wifi-set <SSID> <密码>", "wifi-clear", "wificlear"),
+        ("ntp-show", "ntp-set <域名或IPv4地址>", "ntp-reset"),
+        ("task-diag", "voice-config <50..990>", "voice-diag [5..30]", "voice-test self-test"),
+        ("face-animation [on|off]", "media-diag on|off|show|reset", "video-submit pause|resume|show"),
+        ("audio-trace arm|stop|status|dump|clear", "audio-capture arm|stop|status|dump|clear"),
+        ("camera-snapshot", "video-capture", "downlink-capture"),
+        ("ota-check", "ota-status"),
+    )
+    _FIRMWARE_ONLY_NAMES = frozenset(
+        syntax.split(maxsplit=1)[0] for row in _FIRMWARE_ONLY_COMMANDS for syntax in row
+    )
+
     _COMMAND_ALIASES = {
         "w": "wxcall",
         "a": "accept",
@@ -234,7 +250,14 @@ class TerminalController:
         "ct": "contact",
     }
 
-    def __init__(self, arbiter, voip, ai, call, video_capable: bool = True, room=None, recognition=None):
+    @classmethod
+    def firmware_only_message(cls, name: str) -> str:
+        if name in cls._FIRMWARE_ONLY_NAMES:
+            return f"模拟器不支持此命令：{name}"
+        return ""
+
+    def __init__(self, arbiter, voip, ai, call, video_capable: bool = True, room=None,
+                 recognition=None, creds_file=None, log_control=None):
         self.recognition = recognition
         self.room = room
         self.arbiter = arbiter
@@ -248,6 +271,9 @@ class TerminalController:
         self._stdin_eof = False
         self._command_state_lock = threading.Lock()
         self._commands_outstanding = 0
+        self.restart_requested = False
+        self.creds_file = creds_file
+        self.log_control = log_control
 
     def run_cmd_loop(self, stop_event) -> None:
         self._print_help()
@@ -432,17 +458,62 @@ class TerminalController:
             print(f"[terminal] {exc}", flush=True)
 
     def _execute(self, line: str, stop_event) -> None:
-        if line.strip().split(maxsplit=1)[:1] == ["recognize"] and self.recognition is not None:
-            argument = line.strip()[len("recognize"):].strip()
+        line = line.strip()
+        words = line.split(maxsplit=1)
+        if not words:
+            return
+        if words[0].lower() == "ap_cmd":
+            if len(words) == 1:
+                print("[terminal] 用法：ap_cmd <应用命令>", flush=True)
+                return
+            line = words[1]
+            words = line.split(maxsplit=1)
+        name = words[0].lower()
+        if name in ("ep-show", "ep-set", "ep-reset", "restart", "tirtc-set", "tirtc-clear"):
+            def report(message):
+                print(f"[terminal] {message}", flush=True)
+
+            def restart():
+                self.restart_requested = True
+                emit(restart_requested=True)
+                stop_event.set()
+
+            if name == "restart":
+                if len(words) == 1:
+                    report("正在重启。")
+                    restart()
+                else:
+                    report("用法：restart")
+            elif name in ("tirtc-set", "tirtc-clear"):
+                if self.creds_file is None:
+                    report("此会话没有可用的设备凭证存储。")
+                else:
+                    try:
+                        identity = parse_credentials_command(line)
+                    except ValueError as exc:
+                        report(str(exc))
+                    else:
+                        if apply_serial_identity(identity, self.creds_file, report):
+                            report("正在重启。")
+                            restart()
+            else:
+                handle_endpoint_command(line, report, restart)
+            return
+        if name == "log-level" and self.log_control is not None:
+            print(f"[terminal] {self.log_control(line.split()[1:])}", flush=True)
+            return
+        firmware_only_message = self.firmware_only_message(name)
+        if firmware_only_message:
+            print(f"[terminal] {firmware_only_message}", flush=True)
+            return
+        if words[0] == "recognize" and self.recognition is not None:
+            argument = words[1] if len(words) == 2 else ""
             if argument.split(maxsplit=1)[:1] == ["record"]:
                 self.recognition.command(argument, stop_event=stop_event)
             else:
                 self.recognition.command(argument)
             return
         parts = line.split()
-        if not parts:
-            return
-        name = parts[0].lower()
         if name in ("wechat-call", "device-call"):
             import shlex
             try:
@@ -761,17 +832,28 @@ class TerminalController:
             return
         print("[terminal] 当前没有可取消的外呼", flush=True)
 
-    @staticmethod
-    def _print_help() -> None:
+    @classmethod
+    def _print_help(cls) -> None:
+        print(cls.help_text(), flush=True)
+
+    @classmethod
+    def help_text(cls) -> str:
         y = "\033[1;33m"
         r = "\033[0m"
-        banner = "\n".join((
+        return "\n".join((
             f"{y}[terminal] ╔══════════════════════════════════════════════════╗{r}",
             "[terminal]   version / status / call-status / ai-start / ai-stop",
+            "[terminal]   log-level / log-level app <0..4> / log-level tirtc <0..17>",
             '[terminal]   wechat-call ["联系人名称"] / device-call "联系人名称"',
             "[terminal]   call-answer / wechat-answer / device-answer / call-hangup",
             "[terminal]   room-status / room-sync / room-join 房间号 [密码] / room-leave",
             "[terminal]   room-talk-start / room-talk-stop",
+            "[terminal]   ep-show / ep-set <地址> / ep-reset / restart",
+            "[terminal]   tirtc-set <device_id> <device_secret> [client_id] / tirtc-clear",
+            "[terminal]   BK7258 写法：ap_cmd <应用命令>",
+            "[terminal]   固件命令（模拟器会提示不支持）",
+            *("[terminal]     " + " / ".join(row) for row in cls._FIRMWARE_ONLY_COMMANDS),
+            "[terminal]   模拟器附加命令",
             f"{y}[terminal]   wxcall [N] [video|audio] 微信联系人呼叫       {r}",
             f"{y}[terminal]   recognize record（Windows录音10秒） / 文件.pcm或.wav / pcm 16000 1 文件路径 / config / status 任务号 / audio 任务号{r}",
             f"{y}[terminal]   aicall           发起 AI 对话                {r}",
@@ -781,7 +863,7 @@ class TerminalController:
             f"{y}[terminal]   联系人管理：ct list（列表）/ ct pending（待审批）{r}",
             f"{y}[terminal]               ct add|accept|reject|del <device_id>{r}",
             f"{y}[terminal]               ct remark <peer_id> [备注]          {r}",
+            "[terminal]   mic on/off / volume 0–100",
             f"{y}[terminal]   room / help / exit                             {r}",
             f"{y}[terminal] ╚══════════════════════════════════════════════════╝{r}",
         ))
-        print(banner, flush=True)

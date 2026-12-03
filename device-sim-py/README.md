@@ -28,7 +28,9 @@ Windows 和 macOS 的电脑外设模式可以用 SpeexDSP 做声学回声消除�
 | 摄像头使用场景 | 上行视频 |
 |---|---|
 | H5 实时查看、设备互呼 | H.264 Annex-B，1280×720，15 fps，编码目标 2 Mbit/s |
-| 微信 VoIP | MJPEG，320×240，15 fps |
+| 微信 VoIP | 默认 H.264 Annex-B Baseline，可切换为 MJPEG，320×240、15 fps，H.264 编码目标 200 kbit/s |
+
+微信视频通话默认用 H.264 上行，与通用上行素材的编码无关。在右侧媒体设置的「微信上行编码」选择 MJPEG 或切回 H.264，再点「保存并重启」。桌面客户端会记住选择。来电、通话或对讲期间，先结束当前会话再保存。H.264 上行使用 320×240、单切片 Baseline 编码，文件素材从完整画面重新编码。选择 MJPEG 时，其他编码的素材也会实时转码。终端模式可用 `--voip-up-video-format h264` 或 `--voip-up-video-format mjpeg`。
 
 ### 文件模式
 
@@ -69,7 +71,17 @@ AI 对讲默认上行是 8 kHz、单声道 G.711 A-law，下行是 16 kHz、单�
 
 ## 按验证场景使用
 
-窗口显示「在线」后开始操作。「设备命令」和无图形环境的终端共用同一组命令。输入 `help` 查看完整列表，展开「设备日志」查看结果。
+窗口显示「在线」后开始操作。「设备命令」和无图形环境的终端共用同一组命令。输入 `help` 后，在「设备日志」查看完整命令列表。
+
+命令名称以固件串口命令文档为准。可以直接输入应用命令，也可以使用 BK7258 的 `ap_cmd <应用命令>` 写法。输入 `wifi-change` 等仅固件实现的命令时，模拟器会提示不支持。使用 `restart` 或窗口的「重新启动」按钮重启模拟设备。[固件串口命令](https://github.com/tangeai/xiaotai/blob/main/docs/development/SERIAL_COMMANDS.md)
+
+使用 `ep-set <地址>` 保存服务发现地址并重启模拟设备。关闭并重新打开客户端后，仍使用已保存的地址。用 `ep-show` 查询覆盖项，或用 `ep-reset` 清除覆盖项并重启，恢复启动参数 `--endpoint`、环境变量 `SERVICES_BASE_URL` 或内置默认值。桌面窗口离线时也可输入这三个命令。终端模式若因地址错误无法启动，可删除设备数据目录内的 `service_endpoint.txt` 后重新启动。
+
+联调时用 `tirtc-set <device_id> <device_secret> [client_id]` 保存凭证并重启，用 `tirtc-clear` 清除本机凭证并重新进入绑定。模拟设备的 MAC 默认为 `AA:BB:CC:DD:EE:FF`，可通过 `--mac` 或 `DEVICE_MAC` 设置。省略 `client_id` 时，模拟器使用该 MAC 作为 TiRTC 客户端 ID。
+
+使用 `log-level` 查看当前日志级别，或用 `log-level app <0..4>` 和 `log-level tirtc <0..17>` 分别调整业务模块和 TiRTC SDK 的日志级别。调整在本次运行期间有效。
+
+桌面窗口始终显示「设备日志」。点击「打开完整日志」可查看本次打开客户端以来的日志，包括后台进程多次重启前后的输出。日志保存在设备数据目录的 `logs/` 下。
 
 | 场景 | 操作 |
 |---|---|
@@ -112,7 +124,7 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 
 ## 二次开发
 
-- 自建环境用 `--endpoint` 指定服务发现入口。设备凭证默认保存在 `device-sim-py/device_creds.json`，也可用 `--creds-file` 指定。接收媒体默认写入 `received/<device_id>/`。
+- 设备凭证默认保存在 `device-sim-py/device_creds.json`，也可用 `--creds-file` 指定。接收媒体默认写入 `received/<device_id>/`。
 - `device_sim_main.py` 运行设备后台。`desktop_ui.py` 将后台消息和操作接入 `desktop_qml/` 的 Qt Quick 界面。`device_rtc_runtime.py` 集成设备业务，`tirtc_runtime.py` 管理 SDK 生命周期，`session_arbiter.py` 和 `session_coordinator.py` 管理会话切换。
 - 修改 Python 代码后，在本目录运行 `python -m unittest discover -p 'test_*.py'`。硬件外设与线上通话需另做实机验证。
 - 设备协议、字段含义与错误码以服务端文档为准。[HTTP / MQTT API](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md) · [设备接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-integration.md) · [会话模型](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-model.md) · [会话仲裁](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-arbiter.md)
@@ -142,7 +154,7 @@ python3.12 -m venv .venv-macos-build
 
 脚本通过包内启动检查后，把 ZIP 和 SHA-256 校验文件写入 `dist/`。完整解压 ZIP 后，Windows 打开 `XiaoTai-Sim.exe` 并保留同目录的配套文件，macOS 打开 `XiaoTai-Sim.app`。
 
-也可以在 GitHub Actions 手动运行 **Desktop packages**，一次构建两个平台。发布已有构建时，由 GitHub Actions 校验并转存到 Release。macOS 发布时同时附上 FFmpeg 源码和构建说明。[打包工作流](../.github/workflows/desktop-packages.yaml) · [正式发布包](https://github.com/tangeai/xiaotai-sim/releases)
+也可以在 GitHub Actions 手动运行 **Desktop packages**，一次构建两个平台。发布时选择 `main`，填写与模拟器版本一致的 `release_tag`，并可填写 `release_notes`。GitHub Actions 校验两个平台的包和校验值后发布 Release。macOS 包同时附上 FFmpeg 源码和构建说明。[打包工作流](../.github/workflows/desktop-packages.yaml) · [正式发布包](https://github.com/tangeai/xiaotai-sim/releases)
 
 #### 首次打开 macOS 桌面包
 

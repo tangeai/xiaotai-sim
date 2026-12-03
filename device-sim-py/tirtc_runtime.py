@@ -73,11 +73,16 @@ class TiRtcRuntime:
         self._sdk_callbacks: TIRTCCALLBACKS | None = None
         self._sdk_log_callback = None
         self._log_level = 10
+        self.sdk_log_level = 3
 
     def set_log_level(self, level: str) -> None:
         self._log_level = {
-            "debug": 10, "info": 20, "warn": 30, "error": 40
+            "debug": 10, "info": 20, "warn": 30, "error": 40, "off": 100
         }.get(level.lower(), 10)
+
+    def set_sdk_log_level(self, level: int) -> None:
+        sdk.TiRtcLogSetLevel(level)
+        self.sdk_log_level = level
 
     def register_service(
         self,
@@ -145,11 +150,11 @@ class TiRtcRuntime:
                 self._initialized = True
 
             sdk.disable_file_logging()
-            sdk.TiRtcLogSetLevel(3)
+            self.set_sdk_log_level(3)
             if self._log_level <= 10:
                 self._sdk_log_callback = sdk.LogCB(self._on_sdk_log)
                 sdk.TiRtcLogSetCallback(self._sdk_log_callback)
-                sdk.TiRtcLogSetLevel(8)
+                self.set_sdk_log_level(8)
 
             max_connections = ctypes.c_int(
                 sdk.TIRTC_REFERENCE_MAX_CONNECTIONS)

@@ -72,6 +72,23 @@ def _module_mock():
 
 
 class DeviceRtcRuntimeTests(unittest.TestCase):
+    def test_terminal_log_levels_control_app_and_sdk_independently(self):
+        from types import SimpleNamespace
+
+        runtime = SimpleNamespace(
+            _app_log_level="info", sdk_runtime=mock.Mock(sdk_log_level=3),
+            stream=mock.Mock(), voip_module=mock.Mock(), ai_module=mock.Mock(), call_module=mock.Mock(),
+        )
+        self.assertEqual(DeviceRtcRuntime._terminal_log_level(runtime, []), "app=3 tirtc=3")
+        with mock.patch("device_flow.set_log_level") as flow_level:
+            self.assertEqual(DeviceRtcRuntime._terminal_log_level(runtime, ["app", "0"]), "app=0")
+        flow_level.assert_called_once_with("off")
+        runtime.stream.set_log_level.assert_called_once_with("off")
+        runtime.sdk_runtime.set_sdk_log_level.assert_not_called()
+        self.assertEqual(DeviceRtcRuntime._terminal_log_level(runtime, ["tirtc", "17"]), "tirtc=17")
+        runtime.sdk_runtime.set_sdk_log_level.assert_called_once_with(17)
+        self.assertIn("用法", DeviceRtcRuntime._terminal_log_level(runtime, ["tirtc", "18"]))
+
     def test_recognition_capture_uses_real_audio_selector_and_releases_lease(self):
         from types import SimpleNamespace
         from session_coordinator import SessionKind

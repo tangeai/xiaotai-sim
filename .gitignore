@@ -8,6 +8,8 @@ Thumbs.db
 
 # Credentials and runtime output
 device_creds.json
+/device-sim-py/service_endpoint.txt
+/device-sim-py/.service-endpoint-*
 received/
 *.log
 

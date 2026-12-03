@@ -220,6 +220,7 @@ class RtcVoipTests(unittest.TestCase):
             stop.set()
             self.assertGreaterEqual(info._obj.ts, 2900)
             self.assertEqual(info._obj.stream_id, 1)
+            self.assertEqual(info._obj.media, rtc_voip.VIDEO_FORMATS["h264"].media)
             self.assertEqual(info._obj.flags, rtc_voip.TIRTC_FRAME_FLAG_KEY_FRAME)
             return 4
         with mock.patch.object(rtc_voip, "_stream_stop", stop), \
@@ -230,6 +231,44 @@ class RtcVoipTests(unittest.TestCase):
         opened.assert_called_once_with("camera://0", "h264", profile=(320, 240, 200000), rotation=0)
         self.assertEqual(submit.call_count, 2)
         self.assertEqual(reader.next_frame.call_args_list, [mock.call(force_key=True)] * 2)
+
+    def test_wechat_h264_send_strips_leading_aud_without_changing_slices(self):
+        start = b"\x00\x00\x00\x01"
+        short_start = b"\x00\x00\x01"
+        idr = b"".join(start + bytes((header, 0x80)) for header in (0x67, 0x68, 0x06, 0x65, 0x65, 0x65))
+        predicted = b"".join(short_start + bytes((0x41, 0x80)) for _ in range(3))
+        aud = start + b"\x09\x10"
+        stop = threading.Event()
+        reader = mock.Mock()
+        reader.next_frame.side_effect = [
+            (aud + idr, True),
+            (aud, False),
+            (short_start + b"\x09\x30" + aud + predicted, False),
+            (predicted, False),
+            None,
+        ]
+        sent = []
+
+        def send(_conn, info, data):
+            sent.append((bytes(data), info._obj.length, info._obj.flags))
+            return len(data)
+
+        with mock.patch.object(rtc_voip, "_up_video_format", "h264"), \
+                mock.patch.object(rtc_voip, "_input_video_format", "h264"), \
+                mock.patch.object(rtc_voip, "_stream_stop", stop), \
+                mock.patch.object(rtc_voip.time, "sleep"), \
+                mock.patch.object(rtc_voip, "_check_first_h264_frame"), \
+                mock.patch.object(rtc_voip, "open_video_source", return_value=reader) as opened, \
+                mock.patch.object(rtc_voip.sdk, "TiRtcSendVideoStream", side_effect=send):
+            rtc_voip._video_stream_worker(123, "fixture.h264")
+
+        opened.assert_called_once_with(
+            "fixture.h264", "h264", profile=rtc_voip.WECHAT_CAMERA, rotation=0, input_format="h264")
+        self.assertEqual(sent, [
+            (idr, len(idr), rtc_voip.TIRTC_FRAME_FLAG_KEY_FRAME),
+            (predicted, len(predicted), 0),
+            (predicted, len(predicted), 0),
+        ])
 
     def test_start_session_waits_for_0x2000_before_starting_audio_and_video_threads(self):
         temporary = tempfile.TemporaryDirectory()

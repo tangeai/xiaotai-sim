@@ -10,6 +10,7 @@ from camera_video_source import (
     CAMERA_FPS,
     CAMERA_HEIGHT,
     CAMERA_WIDTH,
+    WECHAT_CAMERA,
     CameraVideoSource,
     _as_annexb,
     camera_index_from_uri,
@@ -195,6 +196,16 @@ class CameraVideoSourceTests(unittest.TestCase):
         source.close()
 
         self.assertFalse(capture_thread.is_alive())
+
+    def test_wechat_camera_uses_one_slice_per_h264_frame(self):
+        source = CameraVideoSource(0, profile=WECHAT_CAMERA, cv2_module=_FakeCv2(), av_module=_fake_av())
+        try:
+            codec = _FakeCodecContext.created
+            self.assertEqual(codec.thread_count, 1)
+            self.assertIn("slices=1", codec.options["x264-params"].split(":"))
+            self.assertIn("sliced-threads=0", codec.options["x264-params"].split(":"))
+        finally:
+            source.close()
 
     def test_length_prefixed_nals_are_converted_to_annexb(self):
         encoded = b"\x00\x00\x00\x02\x67\x01\x00\x00\x00\x02\x65\x02"

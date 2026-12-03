@@ -2,11 +2,15 @@ import unittest
 from unittest import mock
 import io
 import os
+from pathlib import Path
 import sys
+import tempfile
 import threading
 from contextlib import redirect_stdout
 
 from desktop_events import emit_contacts
+from device_credentials import load_saved_identity
+from endpoint_settings import load_endpoint
 from session_coordinator import SessionKind
 from session_arbiter import IncomingDecision
 from session_router import SessionMessageRouter, TerminalController
@@ -210,6 +214,90 @@ class SessionMessageRouterTests(unittest.TestCase):
 
 
 class TerminalControllerTests(unittest.TestCase):
+    def test_firmware_only_commands_are_listed_and_reported_as_unsupported(self):
+        commands = (
+            "wifi-change", 'wifi-set "Home WiFi" "test-password"', "wifi-clear", "wificlear",
+            "ntp-show", "ntp-set time.example.com", "ntp-reset", "task-diag",
+            "voice-config 300", "voice-diag 5", "voice-test self-test", "face-animation off",
+            "media-diag show", "video-submit show", "audio-trace status", "audio-capture status",
+            "camera-snapshot", "video-capture", "downlink-capture", "ota-check", "ota-status",
+        )
+        terminal = TerminalController(mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
+        stop_event = threading.Event()
+        with redirect_stdout(io.StringIO()) as help_output:
+            terminal.execute("help", stop_event)
+
+        help_text = help_output.getvalue()
+        self.assertIn("固件命令（模拟器会提示不支持）", help_text)
+        for command in commands:
+            name = command.split(maxsplit=1)[0]
+            self.assertRegex(help_text, rf"(?<![\w-]){name}(?![\w-])")
+            for prefix in ("", "ap_cmd "):
+                with self.subTest(command=prefix + command):
+                    with redirect_stdout(io.StringIO()) as output:
+                        terminal.execute(prefix + command, stop_event)
+                    self.assertEqual(output.getvalue(), f"[terminal] 模拟器不支持此命令：{name}\n")
+        self.assertFalse(stop_event.is_set())
+
+    def test_serial_provisioning_preserves_client_id_and_can_clear_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "creds.json")
+            terminal = TerminalController(mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock(), creds_file=path)
+            stop_event = threading.Event()
+            with redirect_stdout(io.StringIO()) as output:
+                terminal.execute('tirtc-set new-device "test secret" sdk-client', stop_event)
+            self.assertNotIn("test secret", output.getvalue())
+            self.assertEqual(load_saved_identity(path), ("new-device", "test secret", "sdk-client", True))
+            self.assertTrue(stop_event.is_set())
+            self.assertTrue(terminal.restart_requested)
+
+            stop_event = threading.Event()
+            with redirect_stdout(io.StringIO()):
+                terminal.execute("tirtc-clear", stop_event)
+            self.assertEqual(load_saved_identity(path), ("", "", "", True))
+            self.assertTrue(stop_event.is_set())
+
+    def test_endpoint_commands_persist_and_reset_override_before_requesting_restart(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+                "endpoint_settings.user_data_dir", return_value=Path(directory)):
+            terminal = TerminalController(mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
+            stop_event = threading.Event()
+            with redirect_stdout(io.StringIO()) as output:
+                terminal.execute("ap_cmd ep-set https://example.com:8443/pre", stop_event)
+            self.assertIn("已保存", output.getvalue())
+            self.assertEqual(load_endpoint(), "https://example.com:8443/pre")
+            self.assertTrue(terminal.restart_requested)
+            self.assertTrue(stop_event.is_set())
+
+            reopened = TerminalController(mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
+            stop_event = threading.Event()
+            with redirect_stdout(io.StringIO()) as output:
+                reopened.execute("ep-show", stop_event)
+                reopened.execute("ep-set https://example.com/pre?x=1", stop_event)
+            self.assertIn("https://example.com:8443/pre", output.getvalue())
+            self.assertIn("地址无效", output.getvalue())
+            self.assertEqual(load_endpoint(), "https://example.com:8443/pre")
+            self.assertFalse(stop_event.is_set())
+
+            with redirect_stdout(io.StringIO()):
+                reopened.execute("ep-reset", stop_event)
+            self.assertEqual(load_endpoint(), "")
+            self.assertTrue(stop_event.is_set())
+
+    def test_bk_prefix_preserves_quoted_arguments_and_unknown_command_feedback(self):
+        voip, ai, call = mock.Mock(), mock.Mock(), mock.Mock()
+        call.do_list_contacts.return_value = [
+            {"remark": "家 人", "device_id": "peer", "type": "device"},
+        ]
+        terminal = TerminalController(mock.Mock(), voip, ai, call)
+        stop_event = threading.Event()
+
+        terminal.execute('ap_cmd device-call "家 人"', stop_event)
+        call.do_call.assert_called_once_with("peer", "video")
+        with redirect_stdout(io.StringIO()) as output:
+            terminal.execute("ap_cmd wifi-typo", stop_event)
+        self.assertIn("未知命令", output.getvalue())
+
     def test_desktop_device_contacts_exclude_wechat_contacts(self):
         with mock.patch("desktop_events.emit") as emit:
             emit_contacts("call", [

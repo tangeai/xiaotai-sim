@@ -103,12 +103,14 @@ def describe_video_source(source: str, video_format: str = "h264", *, profile=DE
     return f"{source or '未启用'} ({video_format})"
 
 
-def open_video_source(source: str, video_format: str, *, profile=DEFAULT_CAMERA, rotation=0):
-    """打开文件或摄像头编码视频源，两者均提供 next_frame()."""
+def open_video_source(source: str, video_format: str, *, profile=DEFAULT_CAMERA, rotation=0, input_format=None):
+    """打开视频源；为文件指定 input_format 时按目标配置转码。"""
     if is_camera_source(source):
         if video_format not in ("h264", "mjpeg"):
             raise ValueError("摄像头视频源支持 h264 或 mjpeg")
         return CameraVideoSource(camera_index_from_uri(source), profile=profile, video_format=video_format, rotation=rotation)
+    if input_format:
+        return _TranscodedVideoFile(source, input_format, video_format, profile)
     return VideoFileReader(source, video_format)
 
 
@@ -127,6 +129,97 @@ def validate_camera_source(camera_index: int) -> None:
             raise RuntimeError("摄像头首帧不是有效的 H.264 关键帧")
     finally:
         source.close()
+
+
+def _open_video_encoder(av, video_format, profile, rotation=0):
+    try:
+        mjpeg = video_format == "mjpeg"
+        codec = av.CodecContext.create("mjpeg" if mjpeg else "libx264", "w")
+        width, height = profile.width, profile.height
+        if rotation in (90, 270):
+            width, height = height, width
+        codec.width = width
+        codec.height = height
+        codec.pix_fmt = "yuvj420p" if mjpeg else "yuv420p"
+        codec.time_base = Fraction(1, CAMERA_FPS)
+        codec.framerate = Fraction(CAMERA_FPS, 1)
+        if mjpeg:
+            codec.qmin = codec.qmax = 6
+            codec.open()
+            return codec
+        codec.bit_rate = profile.bitrate
+        codec.gop_size = CAMERA_FPS * 2
+        codec.max_b_frames = 0
+        x264_params = "keyint=30:min-keyint=15:scenecut=0:repeat-headers=1:annexb=1"
+        if profile == WECHAT_CAMERA:
+            # Use one slice per picture and avoid AUD for the WeChat media bridge.
+            codec.thread_count = 1
+            x264_params += ":aud=0:sliced-threads=0:slices=1"
+        else:
+            x264_params += ":aud=1"
+        codec.options = {
+            "preset": "veryfast",
+            "tune": "zerolatency",
+            "x264-params": x264_params,
+        }
+        if profile == WECHAT_CAMERA:
+            codec.options = {**codec.options, "profile": "baseline", "forced-idr": "1",
+                             "maxrate": str(profile.bitrate), "bufsize": str(profile.bitrate)}
+        codec.open()
+        return codec
+    except Exception as exc:
+        raise RuntimeError(
+            f"无法创建 {video_format} 编码器；请安装 requirements-camera.txt 中的 PyAV"
+        ) from exc
+
+
+class _TranscodedVideoFile:
+    """Decode and re-encode one frame at a time, looping the source on EOF."""
+
+    def __init__(self, path, input_format, video_format, profile):
+        import av
+
+        self._av = av
+        self._path = path
+        self._input_format = "hevc" if input_format == "h265" else input_format
+        self._video_format = video_format
+        self._profile = profile
+        self._codec = _open_video_encoder(av, video_format, profile)
+        self._pending = deque()
+        self._frame_index = 0
+        self._open_file()
+
+    def _open_file(self):
+        self._container = self._av.open(self._path, format=self._input_format)
+        self._frames = self._container.decode(video=0)
+
+    def next_frame(self, force_key=False):
+        if force_key:
+            self._pending.clear()
+        while not self._pending:
+            frame = next(self._frames, None)
+            if frame is None:
+                self._container.close()
+                self._open_file()
+                frame = next(self._frames, None)
+                if frame is None:
+                    raise ValueError(f"视频文件没有可转码的帧: {self._path}")
+            frame = frame.reformat(self._profile.width, self._profile.height, format=self._codec.pix_fmt)
+            frame.pts = self._frame_index
+            frame.time_base = self._codec.time_base
+            frame.pict_type = (self._av.video.frame.PictureType.I if force_key
+                               else self._av.video.frame.PictureType.NONE)
+            self._frame_index += 1
+            for packet in self._codec.encode(frame):
+                if self._video_format == "mjpeg":
+                    self._pending.append((bytes(packet), True))
+                else:
+                    self._pending.append((_as_annexb(bytes(packet)), bool(packet.is_keyframe)))
+            force_key = False
+        return self._pending.popleft()
+
+    def close(self):
+        self._container.close()
 
 
 class CameraVideoSource:
@@ -158,7 +251,7 @@ class CameraVideoSource:
         self._frame_index = 0
         try:
             self._capture = self._open_capture()
-            self._codec = self._open_encoder()
+            self._codec = _open_video_encoder(self._av, video_format, profile, rotation)
             self._capture_thread = threading.Thread(
                 target=self._capture_loop,
                 daemon=True,
@@ -200,43 +293,6 @@ class CameraVideoSource:
         if buffer_size is not None:
             capture.set(buffer_size, 1)
         return capture
-
-    def _open_encoder(self):
-        try:
-            mjpeg = self.video_format == "mjpeg"
-            codec = self._av.CodecContext.create("mjpeg" if mjpeg else "libx264", "w")
-            width, height = self.profile.width, self.profile.height
-            if self.rotation in (90, 270):
-                width, height = height, width
-            codec.width = width
-            codec.height = height
-            codec.pix_fmt = "yuvj420p" if mjpeg else "yuv420p"
-            codec.time_base = Fraction(1, CAMERA_FPS)
-            codec.framerate = Fraction(CAMERA_FPS, 1)
-            if mjpeg:
-                codec.qmin = codec.qmax = 6
-                codec.open()
-                return codec
-            codec.bit_rate = self.profile.bitrate
-            codec.gop_size = CAMERA_FPS * 2
-            codec.max_b_frames = 0
-            codec.options = {
-                "preset": "veryfast",
-                "tune": "zerolatency",
-                "x264-params": (
-                    "keyint=30:min-keyint=15:scenecut=0:"
-                    "repeat-headers=1:annexb=1:aud=1"
-                ),
-            }
-            if self.profile == WECHAT_CAMERA:
-                codec.options = {**codec.options, "profile": "baseline", "forced-idr": "1",
-                                 "maxrate": str(self.profile.bitrate), "bufsize": str(self.profile.bitrate)}
-            codec.open()
-            return codec
-        except Exception as exc:
-            raise RuntimeError(
-                f"无法创建 {self.video_format} 编码器；请安装 requirements-camera.txt 中的 PyAV"
-            ) from exc
 
     def _capture_loop(self) -> None:
         failures = 0

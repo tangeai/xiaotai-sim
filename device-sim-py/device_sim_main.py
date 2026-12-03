@@ -25,6 +25,7 @@ from pathlib import Path
 from app_paths import user_data_dir
 from sdk_version import DEFAULT_SDK_VERSION
 from desktop_events import WORKER_ENV, emit
+from endpoint_settings import load_endpoint
 
 DEFAULT_AUDIO_FILENAME = "audio.g711a"
 EXPERIENCE_PLATFORM_URL = "https://xiaotai.chat"
@@ -152,7 +153,7 @@ from media_formats import (
     ai_audio_descriptor,
     validate_with_mic_audio_formats,
 )
-from device_credentials import load_saved_creds as _load_saved_creds
+from device_credentials import load_saved_identity
 from device_credentials import save_creds as _save_creds
 from device_credentials import credentials_are_paired
 from device_flow import (
@@ -311,7 +312,9 @@ def _wait_for_binding(args, server, broker_host, broker_port, broker_tls,
         timeout_sec=timeout,
         use_tls=broker_tls,
         existing_credentials=(report_device_id, report_device_key),
-        persist_credentials=lambda did, key: _save_creds(did, key, args.creds_file),
+        persist_credentials=lambda did, key: _save_creds(
+            did, key, args.creds_file, client_id=getattr(args, "tirtc_client_id", ""),
+            serial_override=getattr(args, "serial_identity_override", False)),
     )
     print("\033[0;32m[device]\033[0m 绑定完成，凭证已保存", flush=True)
     return result
@@ -356,7 +359,7 @@ def main():
                         help="--with-mic 使用的扬声器编号，系统默认输出设备")
     parser.add_argument("--with-camera", action="store_true", dest="with_camera",
                         help="使用 PC 摄像头替代上行视频文件，输出 "
-                             "15fps，实时查看和设备互呼 1280x720 H.264，微信通话 320x240 MJPEG")
+                             "15fps，实时查看和设备互呼 1280x720 H.264，微信视频上行 320x240")
     parser.add_argument("--camera-index", default=0, type=int,
                         help="--with-camera 使用的摄像头编号（默认 0）")
     _base = getattr(sys, "_MEIPASS", None) or os.path.join(os.path.dirname(__file__), "..")
@@ -377,6 +380,8 @@ def main():
     media.add_argument("--up-video-format", default=os.getenv("UP_VIDEO_FORMAT", "h264"),
                        choices=VIDEO_FORMAT_CHOICES,
                        help="上行视频格式（默认 h264）")
+    media.add_argument("--voip-up-video-format", default="h264", choices=("h264", "mjpeg"),
+                       help="微信视频上行编码（默认 h264）")
     media.add_argument("--down-video-format", default=os.getenv("DOWN_VIDEO_FORMAT", "h264"),
                        choices=VIDEO_FORMAT_CHOICES,
                        help="下行视频格式（默认 h264）")
@@ -542,7 +547,8 @@ def main():
         parser.error("--down-audio-format 必须使用 VoIP 支持的 alaw/amr/opus 编码")
 
     emit(media={"audio": None if args.with_mic else args.up_audio_file,
-                "video": args.up_video_file, "speaker": args.with_mic})
+                "video": args.up_video_file, "speaker": args.with_mic,
+                "voip_up_video_format": args.voip_up_video_format})
     if os.environ.get(WORKER_ENV) == "1" and args.with_mic:
         from audio_device import select_speaker
         emit(ringtone_speaker=select_speaker())
@@ -561,7 +567,12 @@ def main():
 
     set_log_level(args.log_level)
 
-    svc = fetch_services(base_url=args.endpoint)
+    try:
+        saved_endpoint = load_endpoint()
+    except (OSError, ValueError):
+        saved_endpoint = ""
+        print("[device] 无法读取服务发现地址覆盖项，使用启动配置。", flush=True)
+    svc = fetch_services(base_url=saved_endpoint or args.endpoint)
     _server         = svc["device_server"]
     _homepage_url   = EXPERIENCE_PLATFORM_URL
     _broker_host    = svc["mqtt_host"]
@@ -587,12 +598,12 @@ def main():
         sys.exit(1)
     print(f"\n\033[1m{'─'*50}\033[0m\n 模拟 RTC 设备上线流程\n\033[1m{'─'*50}\033[0m")
 
-    device_id  = args.device_id
-    device_key = args.device_key
+    device_id, device_key = args.device_id, args.device_key
+    saved_id, saved_key, args.tirtc_client_id, args.serial_identity_override = load_saved_identity(args.creds_file)
 
     # ── 阶段一（验证码流程，仅在没有预存 ID+KEY 时执行）──────────────────────
-    if not (device_id and device_key):
-        device_id, device_key = _load_saved_creds(args.creds_file)
+    if args.serial_identity_override or not (device_id and device_key):
+        device_id, device_key = saved_id, saved_key
     if not (device_id and device_key):
         device_id, device_key = _bind_via_scan(
             args, _server, _broker_host, _broker_port, _broker_tls,
@@ -600,7 +611,8 @@ def main():
         )
     else:
         print(f"\033[0;32m[device]\033[0m 使用预存凭证 device_id={device_id}，直接进入阶段二")
-        if not _save_creds(device_id, device_key, args.creds_file):
+        if not _save_creds(device_id, device_key, args.creds_file,
+                           client_id=args.tirtc_client_id, serial_override=args.serial_identity_override):
             raise RuntimeError("无法保存设备凭证")
 
     # ── 阶段二：换取 mqtt_token ────────────────────────────────────────────
@@ -626,7 +638,7 @@ def main():
     _rtc_ai_session_mod.rtc_ai = _ai_mod
     runtime = DeviceRtcRuntime(
         RuntimeConfig(
-            device_id=device_id, device_key=device_key, client_id=args.mac,
+            device_id=device_id, device_key=device_key, client_id=args.tirtc_client_id or args.mac,
             mqtt_token=mqtt_token, tirtc_endpoint=_tirtc_endpoint, device_server=_server,
             voip_server=_voip_server, ai_server=_ai_server, call_server=_call_server,
             recognition_server=args.recognition_server or svc.get("recognition_server", ""),
@@ -637,10 +649,11 @@ def main():
             up_audio_format=args.up_audio_format,
             down_audio_format=args.down_audio_format,
             up_video_format=args.up_video_format,
+            voip_up_video_format=args.voip_up_video_format,
             down_video_format=args.down_video_format,
             hardware_audio=args.with_mic, file_media=args.file_media, log_level=args.log_level,
         ),
-        _rtc_stream, _rtc_voip, _ai_mod, _rtc_call,
+        _rtc_stream, _rtc_voip, _ai_mod, _rtc_call, creds_file=args.creds_file,
     )
 
     stop_event = threading.Event()
@@ -696,6 +709,10 @@ def main():
                     flush=True,
                 )
         runtime.shutdown()
+
+    if runtime.terminal.restart_requested and os.environ.get(WORKER_ENV) != "1":
+        argv = sys.argv if getattr(sys, "frozen", False) else sys.orig_argv
+        os.execv(sys.executable, [sys.executable, *argv[1:]])
 
 
 if __name__ == "__main__":

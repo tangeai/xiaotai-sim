@@ -13,6 +13,7 @@ app_icon = str(root / "assets" / "app-icon.png")
 platform_dir = "windows-x86_64" if is_windows else "macos-arm64"
 sys.path.insert(0, str(source))
 from sdk_version import DEFAULT_SDK_VERSION
+from sim_version import DEVICE_SIM_VERSION
 
 sdk_lib = Path(platform_dir) / DEFAULT_SDK_VERSION / "lib"
 libraries = ("libTiRTC.dll", "webrtc.dll") if is_windows else ("libTiRTC.dylib", "libtgrtc.dylib")
@@ -58,7 +59,7 @@ else:
     app = BUNDLE(
         collect, name=name + ".app", icon=app_icon,
         bundle_identifier="ai.tange.xiaotai-sim",
-        version="1.0.0",
+        version=DEVICE_SIM_VERSION,
         info_plist={
             "NSCameraUsageDescription": "小钛设备模拟器使用相机发送实时视频。",
             "NSMicrophoneUsageDescription": "小钛设备模拟器使用麦克风采集设备音频。",

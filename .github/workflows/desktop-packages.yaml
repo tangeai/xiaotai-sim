@@ -5,6 +5,15 @@ on:
     branches:
       - 'build/desktop-test-packages'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag matching the simulator version (main only)'
+        type: string
+        default: ''
+      release_notes:
+        description: 'Optional release notes'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -45,3 +54,56 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 14
+
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' }}
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency: desktop-release-${{ inputs.release_tag }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      RELEASE_NOTES: ${{ inputs.release_notes }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate the release target
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          version="$(cd device-sim-py && python3 -B -c 'from sim_version import DEVICE_SIM_VERSION; print(DEVICE_SIM_VERSION)')"
+          test "$RELEASE_TAG" = "v$version"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: XiaoTai-Sim-*
+          merge-multiple: true
+          path: artifacts
+      - name: Verify packages and publish the release
+        working-directory: artifacts
+        shell: bash
+        run: |
+          sed -i 's/\r$//' XiaoTai-Sim-Windows-x64.zip.sha256
+          sha256sum --check XiaoTai-Sim-Windows-x64.zip.sha256 XiaoTai-Sim-macOS-arm64.zip.sha256
+          unzip -tq XiaoTai-Sim-Windows-x64.zip
+          unzip -tq XiaoTai-Sim-macOS-arm64.zip
+          tar -tzf FFmpeg-8.0.2-source.tar.gz >/dev/null
+          test -s FFmpeg-build.txt
+          notes=(--generate-notes)
+          if [[ -n "$RELEASE_NOTES" ]]; then
+            printf '%s\n' "$RELEASE_NOTES" > release-notes.md
+            notes=(--notes-file release-notes.md)
+          fi
+          ref="refs/tags/$RELEASE_TAG"
+          tag_sha="$(git ls-remote origin "$ref" "$ref^{}" | sort -k2 | tail -n 1 | cut -f1)"
+          if [[ -z "$tag_sha" ]]; then
+            gh api "repos/$GH_REPO/git/refs" --method POST -f ref="$ref" -f sha="$GITHUB_SHA" --jq .object.sha
+          else
+            test "$tag_sha" = "$GITHUB_SHA"
+          fi
+          gh release create "$RELEASE_TAG" --verify-tag \
+            --title "小钛设备模拟器 $RELEASE_TAG" --latest "${notes[@]}" \
+            XiaoTai-Sim-Windows-x64.zip XiaoTai-Sim-Windows-x64.zip.sha256 \
+            XiaoTai-Sim-macOS-arm64.zip XiaoTai-Sim-macOS-arm64.zip.sha256 \
+            FFmpeg-8.0.2-source.tar.gz FFmpeg-build.txt
