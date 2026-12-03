@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 from app_paths import user_data_dir
-from sdk_version import DEFAULT_SDK_VERSION, SDK_DISPLAY_NAME
+from sdk_version import DEFAULT_SDK_VERSION
 from desktop_events import WORKER_ENV, emit
 from endpoint_settings import load_endpoint
 
@@ -407,7 +407,7 @@ def main():
                         help="日志级别（默认 debug）")
     parser.add_argument("--sdk-version", default=os.getenv("TIRTC_SDK_VERSION", DEFAULT_SDK_VERSION),
                         dest="sdk_version",
-                        help=f"{SDK_DISPLAY_NAME} SDK 版本（对应 sdk/<platform>/<version>/ 目录；默认 {DEFAULT_SDK_VERSION}，"
+                        help=f"TiRTC SDK 版本（对应 sdk/<platform>/<version>/ 目录；默认 {DEFAULT_SDK_VERSION}，"
                              "也可用 TIRTC_SDK_VERSION 环境变量覆盖）")
     parser.add_argument("--package-smoke-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -450,7 +450,7 @@ def main():
             if "avfoundation" not in devices:
                 parser.error("随附的 FFmpeg 缺少 AVFoundation")
         smoke_test()
-        print(f"Desktop package ready: Qt {qVersion()}, {SDK_DISPLAY_NAME} {TiRtcGetVersion().decode()}")
+        print(f"Desktop package ready: Qt {qVersion()}, TiRTC {TiRtcGetVersion().decode()}")
         return
 
     if args.list_audio_devices:
@@ -582,7 +582,7 @@ def main():
     _ai_server      = svc["ai_server"]
     _call_server    = svc["call_server"]
     _tirtc_endpoint = os.getenv("TIRTC_ENDPOINT") or svc["tirtc_endpoint"]
-    print(f"[device] {SDK_DISPLAY_NAME} endpoint: {_tirtc_endpoint}")
+    print(f"[device] TiRTC endpoint: {_tirtc_endpoint}")
 
     if _rtc_voip_available:
         _rtc_voip.set_log_level(args.log_level)
@@ -593,7 +593,7 @@ def main():
 
     if not all((_rtc_stream_available, _rtc_voip_available,
                 _rtc_ai_available, _rtc_call_available)):
-        print(f"\033[0;31m[device]\033[0m {SDK_DISPLAY_NAME} Stream/VoIP/AI/Call 模块加载不完整，退出",
+        print("\033[0;31m[device]\033[0m TiRTC Stream/VoIP/AI/Call 模块加载不完整，退出",
               file=sys.stderr, flush=True)
         sys.exit(1)
     print(f"\n\033[1m{'─'*50}\033[0m\n 模拟 RTC 设备上线流程\n\033[1m{'─'*50}\033[0m")

@@ -12,7 +12,6 @@ from call_type_policy import CallTypeError, VideoUnavailableError, resolve_call_
 from desktop_events import emit
 from device_credentials import apply_serial_identity, parse_credentials_command
 from endpoint_settings import handle_endpoint_command
-from sdk_version import SDK_DISPLAY_NAME
 from session_arbiter import IncomingDecision
 from session_coordinator import SessionKind
 from terminal_ui import print_box
@@ -550,7 +549,7 @@ class TerminalController:
         if name == "version":
             from device_rtc_runtime import DEVICE_SIM_VERSION
             from tirtc_sdk import TiRtcGetVersion
-            print(f"[terminal] 模拟器 {DEVICE_SIM_VERSION} {SDK_DISPLAY_NAME} {TiRtcGetVersion().decode()}", flush=True)
+            print(f"[terminal] 模拟器 {DEVICE_SIM_VERSION} TiRTC {TiRtcGetVersion().decode()}", flush=True)
             return
         if name in ("wechat-answer", "device-answer"):
             kind = SessionKind.VOIP if name == "wechat-answer" else SessionKind.CALL
