@@ -51,10 +51,14 @@ CAPTION_WORKER = """
 import importlib
 import json
 import sys
+from types import ModuleType
 
 from desktop_events import emit
 import rtc_ai_session
 
+# The test drives captions in both backends without opening any audio devices.
+if sys.argv[1] == "rtc_ai_hw":
+    sys.modules["sounddevice"] = ModuleType("sounddevice")
 backend = importlib.import_module(sys.argv[1])
 rtc_ai_session.rtc_ai = backend
 rtc_ai_session.AiCallState("https://ai.example.test", "test-device", "test-token", "")
@@ -118,7 +122,8 @@ class QtDesktopTests(unittest.TestCase):
                     with patch("desktop_ui._worker_command",
                                return_value=[sys.executable, "-u", "-c", CAPTION_WORKER, backend]):
                         device.start()
-                    self.wait_until(lambda: device.state["online"])
+                    self.wait_until(lambda: device.state["online"] or not device.state["running"])
+                    self.assertTrue(device.state["online"], device.logs)
                     first = {"caption_type": 0, "utterance_id": 11, "seq_num": 0,
                              "mode": 0, "text": "Hello"}
                     self.assertTrue(device.send(json.dumps(first)))
