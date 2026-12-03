@@ -11,6 +11,7 @@ from device_rtc_runtime import (
     _device_report_metadata,
     _stream_presentation_env,
 )
+from sim_version import DEVICE_SIM_VERSION
 
 
 class DeviceMediaTests(unittest.TestCase):
@@ -114,7 +115,7 @@ class DeviceMediaTests(unittest.TestCase):
             metadata["hardware"]["board_model"],
             "thingconnect-device-sim-py",
         )
-        self.assertEqual(metadata["firmware_version"], "1.0.0")
+        self.assertEqual(metadata["firmware_version"], DEVICE_SIM_VERSION)
 
     @patch("device_flow.time.sleep")
     @patch("device_flow.http_trace.request")

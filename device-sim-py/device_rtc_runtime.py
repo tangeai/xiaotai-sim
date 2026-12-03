@@ -24,13 +24,13 @@ from rtc_voip_session import VoipCallState
 from session_arbiter import SessionArbiter
 from session_coordinator import SessionAdapter, SessionCoordinator, SessionKind
 from session_router import SessionMessageRouter, TerminalController
+from sim_version import DEVICE_SIM_VERSION
 from tirtc_runtime import (
     ServiceKind,
     process_tirtc_runtime,
 )
 
 _LOGGER = logging.getLogger(__name__)
-DEVICE_SIM_VERSION = "1.0.0"
 
 
 @dataclass(frozen=True)

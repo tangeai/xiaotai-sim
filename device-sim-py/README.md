@@ -154,7 +154,7 @@ python3.12 -m venv .venv-macos-build
 
 脚本通过包内启动检查后，把 ZIP 和 SHA-256 校验文件写入 `dist/`。完整解压 ZIP 后，Windows 打开 `XiaoTai-Sim.exe` 并保留同目录的配套文件，macOS 打开 `XiaoTai-Sim.app`。
 
-也可以在 GitHub Actions 手动运行 **Desktop packages**，一次构建两个平台。发布已有构建时，由 GitHub Actions 校验并转存到 Release。macOS 发布时同时附上 FFmpeg 源码和构建说明。[打包工作流](../.github/workflows/desktop-packages.yaml) · [正式发布包](https://github.com/tangeai/xiaotai-sim/releases)
+也可以在 GitHub Actions 手动运行 **Desktop packages**，一次构建两个平台。发布时选择 `main`，填写与模拟器版本一致的 `release_tag`，并可填写 `release_notes`。GitHub Actions 校验两个平台的包和校验值后发布 Release。macOS 包同时附上 FFmpeg 源码和构建说明。[打包工作流](../.github/workflows/desktop-packages.yaml) · [正式发布包](https://github.com/tangeai/xiaotai-sim/releases)
 
 #### 首次打开 macOS 桌面包
 
