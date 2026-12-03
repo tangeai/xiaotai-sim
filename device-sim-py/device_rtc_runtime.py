@@ -13,7 +13,7 @@ import re
 import threading
 import time
 
-from camera_video_source import describe_video_source, is_camera_source
+from camera_video_source import describe_video_source
 from desktop_events import emit
 from media_formats import DEFAULT_AI_DOWN_AUDIO_FORMAT
 from media_source import FileMediaSource
@@ -58,10 +58,7 @@ class RuntimeConfig:
     ai_down_audio_format: str = ""
     ai_up_audio_file: str = ""
     file_media: bool = False
-
-
-def _voip_up_video_format(config: RuntimeConfig) -> str:
-    return "mjpeg" if is_camera_source(config.up_video_file) else config.up_video_format
+    voip_up_video_format: str = "h264"
 
 
 def _device_report_metadata() -> dict:
@@ -132,6 +129,8 @@ class DeviceRtcRuntime:
         ai,
         call,
         sdk_runtime=process_tirtc_runtime,
+        *,
+        creds_file=None,
     ):
         self.config = config
         self.stream = stream
@@ -144,13 +143,15 @@ class DeviceRtcRuntime:
         self._lease_lock = threading.Lock()
         self._leases = {}
         self._rtc_generations = {}
+        self._app_log_level = config.log_level
         for module in (stream, voip, ai, call):
             module.set_log_level(config.log_level)
         voip.configure_video(config.up_video_file)
         voip.configure_receive_dir(config.down_media_dir)
         voip.configure_media_formats(
             config.up_audio_format, config.down_audio_format,
-            _voip_up_video_format(config), config.down_video_format)
+            config.voip_up_video_format, config.down_video_format,
+            input_video_format=config.up_video_format)
         configure_ai_receive_dir = getattr(ai, "configure_receive_dir", None)
         if callable(configure_ai_receive_dir):
             configure_ai_receive_dir(config.down_media_dir)
@@ -253,7 +254,26 @@ class DeviceRtcRuntime:
             self.arbiter, self.voip, self.call, room=self.room, recognition=self.recognition)
         self.terminal = TerminalController(
             self.arbiter, self.voip, self.ai, self.call,
-            video_capable=bool(config.up_video_file), room=self.room, recognition=self.recognition)
+            video_capable=bool(config.up_video_file), room=self.room, recognition=self.recognition,
+            creds_file=creds_file, log_control=self._terminal_log_level)
+
+    def _terminal_log_level(self, args):
+        from device_flow import set_log_level
+
+        app_levels = ("off", "error", "warn", "info", "debug")
+        if not args:
+            return f"app={app_levels.index(self._app_log_level)} tirtc={self.sdk_runtime.sdk_log_level}"
+        if len(args) == 2 and args[0] == "app" and args[1] in "0 1 2 3 4".split():
+            level = app_levels[int(args[1])]
+            for module in (self.stream, self.voip_module, self.ai_module, self.call_module, self.sdk_runtime):
+                module.set_log_level(level)
+            set_log_level(level)
+            self._app_log_level = level
+            return f"app={args[1]}"
+        if len(args) == 2 and args[0] == "tirtc" and args[1] in map(str, range(18)):
+            self.sdk_runtime.set_sdk_log_level(int(args[1]))
+            return f"tirtc={args[1]}"
+        return "用法：log-level / log-level app <0..4> / log-level tirtc <0..17>"
 
     def _play_recognition(self, filename, stop_event):
         from recognition_capture import play_wav
@@ -529,7 +549,7 @@ class DeviceRtcRuntime:
         }
         import rtc_voip
         profiles["voip"] = rtc_voip.build_profile(
-            bool(video), up_video_format=_voip_up_video_format(c),
+            bool(video), up_video_format=c.voip_up_video_format,
             down_video_format=c.down_video_format,
             down_audio_format=c.down_audio_format)
         return profiles

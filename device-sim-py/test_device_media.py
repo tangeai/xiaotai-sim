@@ -1,12 +1,13 @@
 import os
 import unittest
-from types import SimpleNamespace
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import requests
 import device_flow
 from device_rtc_runtime import (
     DeviceRtcRuntime,
+    RuntimeConfig,
     _device_report_metadata,
     _stream_presentation_env,
 )
@@ -19,9 +20,13 @@ class DeviceMediaTests(unittest.TestCase):
     })
     def test_scene_profiles_follow_config_not_voip_defaults(self):
         runtime = object.__new__(DeviceRtcRuntime)
-        runtime.config = SimpleNamespace(
+        config = RuntimeConfig(
+            device_id="dev", device_key="key", client_id="sim", mqtt_token="token",
+            tirtc_endpoint="", voip_server="", ai_server="", call_server="",
+            up_audio_file="audio.pcm", down_media_dir="received",
             up_audio_format="pcm_s16le_16khz", down_audio_format="opus_16khz",
             up_video_file="camera.h265", up_video_format="h265", down_video_format="mjpeg")
+        runtime.config = config
         profiles = runtime.profiles()
         for scene, expected in {
             "stream": (10, 11, 14, 15),
@@ -32,20 +37,24 @@ class DeviceMediaTests(unittest.TestCase):
         self.assertNotIn("ai", profiles)
         self.assertNotIn("up_audio_streamid", profiles["voip"])
         self.assertNotIn("up_video_streamid", profiles["voip"])
-        self.assertEqual(profiles["voip"]["up_video_mt"], "h265")
+        self.assertEqual(profiles["voip"]["up_video_mt"], "h264")
         self.assertEqual(profiles["voip"]["down_video_mt"], "mjpeg")
         self.assertEqual(profiles["stream"]["down_audio_mt"], ["alaw"])
         self.assertEqual(profiles["call"]["down_audio_mt"], ["opus"])
         self.assertEqual(profiles["call"]["up_video_mt"], ["h265"])
         self.assertEqual(profiles["call"]["down_video_mt"], ["mjpeg"])
         self.assertNotIn("camera_rotation", profiles["stream"])
-        runtime.config.up_video_file = "camera://0"
-        runtime.config.up_video_format = runtime.config.down_video_format = "h264"
+        runtime.config = replace(config, up_video_file="camera://0", up_video_format="h264", down_video_format="h264")
+        profiles = runtime.profiles()
+        self.assertEqual(profiles["voip"]["up_video_mt"], "h264")
+        self.assertEqual(profiles["voip"]["down_video_mt"], "h264")
+        self.assertEqual(profiles["stream"]["up_video_mt"], ["h264"])
+        runtime.config = replace(runtime.config, voip_up_video_format="mjpeg")
         profiles = runtime.profiles()
         self.assertEqual(profiles["voip"]["up_video_mt"], "mjpeg")
         self.assertEqual(profiles["voip"]["down_video_mt"], "h264")
-        self.assertEqual(profiles["stream"]["up_video_mt"], ["h264"])
-        runtime.config.up_video_file = ""
+        self.assertEqual(profiles["call"]["up_video_mt"], ["h264"])
+        runtime.config = replace(runtime.config, up_video_file="")
         profiles = runtime.profiles()
         self.assertEqual(profiles["call"]["down_video_mt"], [])
         self.assertTrue(profiles["call"]["no_video"])

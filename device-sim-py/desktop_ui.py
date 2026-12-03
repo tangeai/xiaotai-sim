@@ -1,7 +1,9 @@
 """Qt Quick desktop shell for the Python device worker."""
 
 import base64
+import argparse
 from collections import deque
+from contextlib import suppress
 import json
 import math
 import os
@@ -12,14 +14,18 @@ import tempfile
 import threading
 import time
 
-from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QSettings, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QImage
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickImageProvider
 
+from app_paths import user_data_dir
 from desktop_events import PREFIX, WORKER_ENV
 from desktop_i18n import desktop_language, translator
 from desktop_video import FRAME_ENV
+from device_credentials import apply_serial_identity, parse_credentials_command
+from endpoint_settings import handle_endpoint_command
+from session_router import TerminalController
 
 
 CALL_ERRORS = {
@@ -45,6 +51,7 @@ APP_ICON = ASSETS / "app-icon.png"
 ANSI = re.compile(r"\x1b\]8;;.*?\x1b\\|\x1b\[[0-9;]*[A-Za-z]")
 SESSIONS = {"ai": "AI 对话", "voip": "微信通话", "call": "设备通话",
             "room": "多人对讲", "recognition": "声音识别"}
+VOIP_UPLINK_CODECS = ("h264", "mjpeg")
 INCOMING_CALLS = {"voip": "微信来电", "call": "设备来电"}
 ROOM_ERRORS = {
     40300: "设备未绑定或没有权限，请检查绑定状态。",
@@ -68,7 +75,6 @@ def _worker_command(args):
 class DeviceController(QObject):
     changed = Signal()
     logChanged = Signal()
-    showLog = Signal()
     playbackFinished = Signal(object, str)
     ringtoneError = Signal(str)
     quitRequested = Signal()
@@ -78,20 +84,28 @@ class DeviceController(QObject):
         self.args = list(args)
         self.tr = translator(language)
         self.file_media = sys.platform.startswith("linux") or "--file-media" in args
+        self._settings = QSettings("TangeAI", "XiaoTai-Sim")
+        saved_codec = self._settings.value("voip/upVideoFormat", "", type=str)
+        self._voip_video_override = saved_codec if saved_codec in VOIP_UPLINK_CODECS else ""
         self._state = dict(online=False, status=self.tr("正在启动"), page="home",
                            pending="", owner="", binding="", code="", remaining=-1,
                            fileMedia=self.file_media, audio="", video="", muted=False,
+                           hasVideo=False, voipUpVideoFormat=self._voip_video_override or "h264",
                            volume=100, contacts=[], contactKind="", contactsReady=False,
                            roomFeedback="", voiceNote="", canReplay=False, preview="",
                            running=False, stopping=False, aiCaption="", ringing="", callerName="",
                            callFeedback="", callFeedbackDetail="")
-        self._logs = deque(maxlen=400)
+        self._logs = deque(maxlen=4000)
+        self._full_log = None
+        self._log_open_attempted = False
+        self._log_path = None
         self._lines = b""
         self._expiry = None
         self._caption = None
         self._last_volume = 100
         self._talking = False
         self._restart_pending = self._closing = False
+        self._pending_serial_identity = None
         self._binding_pcm = b""
         self._speaker = None
         self._ring_speaker = None
@@ -108,6 +122,8 @@ class DeviceController(QObject):
         self._process.readyReadStandardOutput.connect(self._read_worker)
         self._process.finished.connect(self._worker_finished)
         self._process.errorOccurred.connect(self._worker_error)
+        self._log_timer = QTimer(self, singleShot=True, interval=50)
+        self._log_timer.timeout.connect(self.logChanged.emit)
         self._stop_timer = QTimer(self, singleShot=True, interval=5000)
         self._stop_timer.timeout.connect(self._process.kill)
         self._timer = QTimer(self, interval=50)
@@ -121,6 +137,10 @@ class DeviceController(QObject):
     @Property(str, notify=logChanged)
     def logs(self):
         return "\n".join(self._logs)
+
+    @Property(bool, notify=logChanged)
+    def hasFullLog(self):
+        return self._log_path is not None
 
     @Property(QUrl, constant=True)
     def appIcon(self):
@@ -140,11 +160,42 @@ class DeviceController(QObject):
             self.changed.emit()
 
     def _append(self, message):
+        if not self._log_open_attempted:
+            self._log_open_attempted = True
+            directory = user_data_dir() / "logs"
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                self._full_log = tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", buffering=1, dir=directory,
+                    prefix="xiaotai-sim-", suffix=".log", delete=False,
+                )
+                self._log_path = Path(self._full_log.name)
+            except OSError as exc:
+                self._logs.append(self.tr("无法创建日志文件：{error}", error=exc))
+        if self._full_log is not None:
+            try:
+                self._full_log.write(message + "\n")
+            except OSError as exc:
+                self._logs.append(self.tr("无法继续写入日志文件：{error}", error=exc))
+                self._close_log()
         self._logs.append(message)
-        self.logChanged.emit()
+        if not self._log_timer.isActive():
+            self._log_timer.start()
+
+    def _close_log(self):
+        if self._full_log is not None:
+            with suppress(OSError):
+                self._full_log.close()
+            self._full_log = None
+
+    @Slot()
+    def openFullLog(self):
+        if self._log_path and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._log_path))):
+            self._append(self.tr("无法打开日志文件：{path}", path=self._log_path))
 
     def start(self, rebinding=False):
         self._lines = b""
+        self._append(f"{time.strftime('%Y-%m-%d %H:%M:%S %z')} [desktop] {self.tr('正在启动')}")
         self._set_ringing("")
         self._ring_speaker = None
         self._cancel_playback()
@@ -154,6 +205,7 @@ class DeviceController(QObject):
         self._set(online=False, pending="", owner="", page="home", binding="fetching" if rebinding else "",
                   code="", remaining=-1, muted=False, volume=100, contacts=[], contactsReady=False,
                   roomFeedback="", preview="", audio="", video="", running=True, stopping=False,
+                  hasVideo=False,
                   callFeedback="", callFeedbackDetail="",
                   status=self.tr("等待绑定" if rebinding else "正在启动"))
         environment = QProcessEnvironment.systemEnvironment()
@@ -161,17 +213,21 @@ class DeviceController(QObject):
         environment.insert(FRAME_ENV, str(self.video_path))
         environment.insert("PYTHONIOENCODING", "utf-8")
         self._process.setProcessEnvironment(environment)
-        program, *args = _worker_command(self.args)
+        args = list(self.args)
+        if self._voip_video_override:
+            args.extend(("--voip-up-video-format", self._voip_video_override))
+        program, *args = _worker_command(args)
         self._process.start(program, args)
 
     def _read_worker(self, final=False):
         output = self._lines + bytes(self._process.readAllStandardOutput())
-        lines = re.split(rb"[\r\n]+", output)
-        self._lines = b"" if final else lines.pop()
+        lines = output.split(b"\n")
+        trailing = lines.pop()
+        self._lines = b"" if final else trailing
+        if final and trailing:
+            lines.append(trailing)
         for raw in lines:
-            if not raw:
-                continue
-            line = raw.decode("utf-8", errors="replace")
+            line = raw.rstrip(b"\r").decode("utf-8", errors="replace")
             if line.startswith(PREFIX):
                 try:
                     message = json.loads(line[len(PREFIX):])
@@ -190,6 +246,7 @@ class DeviceController(QObject):
 
     def _worker_finished(self, exit_code, *_):
         self._read_worker(final=True)
+        self._append(f"[desktop] {self.tr('模拟设备已退出，退出码 {code}', code=exit_code)}")
         self._stop_timer.stop()
         self._set_ringing("")
         self._cancel_playback()
@@ -198,7 +255,14 @@ class DeviceController(QObject):
         self.video_path.unlink(missing_ok=True)
         self._expiry = None
         if self._closing:
+            self._pending_serial_identity = None
             self.quitRequested.emit()
+        elif self._pending_serial_identity is not None:
+            identity, creds_file = self._pending_serial_identity
+            self._pending_serial_identity = None
+            self._restart_pending = False
+            apply_serial_identity(identity, creds_file, self._append)
+            self.start()
         elif self._restart_pending:
             self._restart_pending = False
             self.start(rebinding=self._state["binding"] == "fetching")
@@ -206,8 +270,6 @@ class DeviceController(QObject):
             self._set(running=False, stopping=False, online=False, owner="", pending="", page="home",
                       binding="", code="", remaining=-1, preview="",
                       status=self.tr("启动或运行失败" if exit_code else "设备已停止"))
-            if exit_code:
-                self.showLog.emit()
 
     def _write(self, command):
         return self._process.write((command + "\n").encode("utf-8")) >= 0
@@ -217,6 +279,51 @@ class DeviceController(QObject):
         command = command.strip()
         return bool(self._state["online"] and command and "\n" not in command and "\r" not in command
                     and self._write(command))
+
+    @Slot(str, result=bool)
+    def submitCommand(self, command):
+        command = command.strip()
+        if not command or "\n" in command or "\r" in command or self._state["stopping"]:
+            return False
+        if handle_endpoint_command(command, self._append, self.restart):
+            return True
+        words = command.split(maxsplit=1)
+        if len(words) == 2 and words[0].lower() == "ap_cmd":
+            command = words[1]
+        if command.lower() == "restart":
+            self.restart()
+            return True
+        if not self._state["online"]:
+            name = command.split(maxsplit=1)[0].lower()
+            if name in ("tirtc-set", "tirtc-clear"):
+                self._submit_offline_identity(command)
+                return True
+            if name == "help":
+                self._append(ANSI.sub("", TerminalController.help_text()))
+                return True
+            firmware_only_message = TerminalController.firmware_only_message(name)
+            if firmware_only_message:
+                self._append(firmware_only_message)
+                return True
+            self._append(self.tr("设备尚未上线。上线前可使用 ep-show、ep-set 和 ep-reset。"))
+            return True
+        return self.send(command)
+
+    def _submit_offline_identity(self, command):
+        parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+        parser.add_argument("--creds-file", default=os.getenv("CREDS_FILE", ""))
+        try:
+            identity = parse_credentials_command(command)
+            args, _ = parser.parse_known_args(self.args)
+        except (ValueError, argparse.ArgumentError) as exc:
+            self._append(str(exc))
+            return
+        if self._state["running"]:
+            # Stop binding first so a late auth_grant cannot replace the new identity.
+            self._pending_serial_identity = identity, args.creds_file
+            self._stop()
+        elif apply_serial_identity(identity, args.creds_file, self._append):
+            self.start()
 
     def _stop(self):
         self._set_ringing("")
@@ -256,6 +363,8 @@ class DeviceController(QObject):
         if self._process.state() != QProcess.ProcessState.NotRunning:
             self._process.kill()
             self._process.waitForFinished(5000)
+        self._log_timer.stop()
+        self._close_log()
         self._video_dir.cleanup()
 
     @Slot()
@@ -270,6 +379,18 @@ class DeviceController(QObject):
         option = "--up-audio-file" if kind == "audio" else "--up-video-file"
         self.args.extend([option, path])
         self.restart()
+
+    @Slot(str, result=bool)
+    def applyVoipUpVideoFormat(self, codec):
+        if (codec not in VOIP_UPLINK_CODECS or codec == self._state["voipUpVideoFormat"]
+                or self._state["stopping"] or not self._state["hasVideo"]
+                or self._state["pending"] or self._state["owner"] not in ("", "stream")):
+            return False
+        self._settings.setValue("voip/upVideoFormat", codec)
+        self._voip_video_override = codec
+        self._set(voipUpVideoFormat=codec)
+        self.restart()
+        return True
 
     @Slot()
     def home(self):
@@ -330,7 +451,6 @@ class DeviceController(QObject):
             self.send("ai-start")
         elif self._state["online"]:
             self._append(self.tr("麦克风已关闭，请先开启麦克风。"))
-            self.showLog.emit()
 
     @Slot()
     def end(self):
@@ -431,6 +551,10 @@ class DeviceController(QObject):
 
     def _event(self, data):
         state = self._state
+        if data.get("restart_requested") and not self._closing:
+            self._restart_pending = True
+            self._set(stopping=True, online=False)
+            self._stop_timer.start()
         if "room_result" in data:
             result = data["room_result"]
             if "error" in result:
@@ -473,12 +597,15 @@ class DeviceController(QObject):
                 self._set(canReplay=True)
                 self.playCode(repetitions=3)
         if "media" in data:
-            audio, video = data["media"]["audio"], data["media"]["video"]
+            media = data["media"]
+            audio, video = media["audio"], media["video"]
             if video.startswith("camera://"):
                 video_label = self.tr("摄像头 {index}", index=video.removeprefix("camera://"))
             else:
                 video_label = Path(video).name or self.tr("纯音频")
-            self._set(audio=self.tr("麦克风") if audio is None else Path(audio).name, video=video_label)
+            self._set(audio=self.tr("麦克风") if audio is None else Path(audio).name, video=video_label,
+                      hasVideo=bool(video),
+                      voipUpVideoFormat=media.get("voip_up_video_format", self._state["voipUpVideoFormat"]))
         if "online" in data and not state["stopping"]:
             self._set(online=bool(data["online"]))
             if state["online"]:

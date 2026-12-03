@@ -1,10 +1,12 @@
 """Exercise Qt Quick controls and worker events without a device or display server."""
 
 import importlib.util
+from pathlib import Path
 import sys
+import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 WORKER = """
@@ -19,6 +21,8 @@ if sys.argv[1] == 'rebinding':
     emit(binding='001234', binding_expires_at=time.time() + 60)
 else:
     emit(online=True)
+if sys.argv[1] == 'codec':
+    emit(media={'audio':'audio.g711a','video':'video.h264','voip_up_video_format':sys.argv[2]})
 
 for line in sys.stdin:
     command = line.strip()
@@ -88,6 +92,14 @@ class QtDesktopTests(unittest.TestCase):
         cls.app = QGuiApplication.instance() or QGuiApplication([])
         cls.app.setQuitOnLastWindowClosed(False)
 
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.data_dir = Path(directory.name)
+        data_dir = patch("desktop_ui.user_data_dir", return_value=self.data_dir)
+        data_dir.start()
+        self.addCleanup(data_dir.stop)
+
     def test_linux_without_a_display_does_not_start_qt(self):
         from desktop_ui import DesktopUnavailable, launch
 
@@ -104,6 +116,206 @@ class QtDesktopTests(unittest.TestCase):
             if time.monotonic() >= deadline:
                 self.fail("Qt desktop did not reach the expected state")
             QTest.qWait(10)
+
+    def test_log_panel_is_visible_and_full_log_keeps_early_worker_output(self):
+        from PySide6.QtCore import QObject
+
+        from desktop_ui import DeviceController, _open_window
+
+        worker = (
+            "import sys\n"
+            "print('early-output\\n')\n"
+            "for i in range(4100):\n"
+            "    print(f'debug-{i}')\n"
+            "print('stderr-tail', file=sys.stderr)\n"
+            "sys.stdout.write('final-no-newline')\n"
+        )
+        device = DeviceController(["--file-media"], "en")
+        engine = _open_window(device)
+        window = engine.rootObjects()[0]
+        try:
+            self.assertTrue(window.findChild(QObject, "logView").property("visible"))
+            with patch("desktop_ui._worker_command", return_value=[sys.executable, "-u", "-c", worker]):
+                for _ in range(2):
+                    device.start()
+                    self.wait_until(lambda: not device.state["running"])
+            self.assertIn("stderr-tail", device.logs)
+            self.assertNotIn("early-output", device.logs)
+            logs = list((self.data_dir / "logs").glob("*.log"))
+            self.assertEqual(len(logs), 1)
+            full_log = logs[0].read_text(encoding="utf-8")
+            self.assertEqual(full_log.count("early-output\n\n"), 2)
+            self.assertEqual(full_log.count("final-no-newline\n"), 2)
+            self.assertEqual(full_log.count("stderr-tail\n"), 2)
+            with patch("desktop_ui.QDesktopServices.openUrl", return_value=True) as opened:
+                device.openFullLog()
+            self.assertEqual(Path(opened.call_args.args[0].toLocalFile()), logs[0])
+        finally:
+            del window, engine
+            device.dispose()
+
+    def test_right_panel_fits_minimum_window_with_pending_codec_change(self):
+        from PySide6.QtCore import QObject, QPointF, QMetaObject
+        from PySide6.QtTest import QTest
+
+        from desktop_ui import DeviceController, _open_window
+
+        device = DeviceController(["--file-media"], "en")
+        engine = _open_window(device)
+        window = engine.rootObjects()[0]
+
+        def find_item(item, name):
+            if item.objectName() == name:
+                return item
+            return next((match for child in item.childItems() if (match := find_item(child, name))), None)
+
+        def top(item):
+            return item.mapToScene(QPointF()).y()
+
+        def bottom(item):
+            return item.mapToScene(QPointF(0, item.height())).y()
+
+        try:
+            window.resize(window.minimumWidth(), window.minimumHeight())
+            device._set(fileMedia=False)
+            device._event({"media": {"audio": None, "video": "camera://0", "voip_up_video_format": "h264"},
+                           "online": True, "session": ["voip", ""]})
+            QTest.qWait(50)
+            mjpeg = find_item(window.contentItem(), "voipCodec_mjpeg")
+            self.assertTrue(QMetaObject.invokeMethod(mjpeg, "clicked"))
+            QTest.qWait(50)
+
+            controls = window.findChild(QObject, "controlPanel")
+            logs = window.findChild(QObject, "logSection")
+            log_view = window.findChild(QObject, "logView")
+            for name in ("openDevicesButton", "primaryButton", "endButton", "roomButton", "wechatButton",
+                         "callButton", "menuButton", "audioControl", "videoControl", "applyVoipCodec",
+                         "commandField", "sendCommandButton"):
+                with self.subTest(name=name):
+                    control = window.findChild(QObject, name)
+                    self.assertTrue(control.property("visible"))
+                    self.assertGreaterEqual(top(control), top(controls))
+                    self.assertLessEqual(bottom(control), bottom(controls) + 1)
+            self.assertLessEqual(bottom(controls), top(logs))
+            self.assertTrue(log_view.property("visible"))
+            self.assertLessEqual(bottom(log_view), window.height())
+        finally:
+            del window, engine
+            device.dispose()
+
+    def test_offline_command_field_persists_endpoint_and_restarts_worker(self):
+        from PySide6.QtCore import QObject, QMetaObject
+
+        from desktop_ui import DeviceController, _open_window
+        from device_credentials import load_saved_identity
+        from endpoint_settings import load_endpoint
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+                "endpoint_settings.user_data_dir", return_value=Path(directory)):
+            creds_file = str(Path(directory) / "creds.json")
+            device = DeviceController(["--file-media", "--creds-file", creds_file], "en")
+            engine = _open_window(device)
+            window = engine.rootObjects()[0]
+            field = window.findChild(QObject, "commandField")
+            settings_at_start = []
+
+            def worker(_args):
+                settings_at_start.append((load_endpoint(), load_saved_identity(creds_file)[:3]))
+                return [sys.executable, "-u", "-c", WORKER, "rebinding"]
+
+            def submit(command):
+                self.assertTrue(field.property("enabled"))
+                self.assertTrue(field.property("visible"))
+                field.setProperty("text", command)
+                QMetaObject.invokeMethod(field, "accepted")
+                self.assertEqual(field.property("text"), "")
+
+            try:
+                with patch("desktop_ui._worker_command", side_effect=worker):
+                    device.start()
+                    self.wait_until(lambda: device.state["code"] == "001234")
+                    submit("wifi-change")
+                    self.assertIn("模拟器不支持此命令：wifi-change", device.logs)
+                    submit("ap_cmd ep-set https://custom.example/pre")
+                    self.wait_until(lambda: len(settings_at_start) == 2 and device.state["code"] == "001234")
+                    self.assertEqual(settings_at_start[-1][0], "https://custom.example/pre")
+
+                    submit("tirtc-set test-device test-secret test-client")
+                    self.wait_until(lambda: len(settings_at_start) == 3 and device.state["code"] == "001234")
+                    self.assertEqual(settings_at_start[-1][1], ("test-device", "test-secret", "test-client"))
+                    self.assertNotIn("test-secret", device.logs)
+
+                    submit("ep-reset")
+                    self.wait_until(lambda: len(settings_at_start) == 4)
+                    self.assertEqual(settings_at_start[-1][0], "")
+            finally:
+                del field, window, engine
+                device.dispose()
+
+    def test_wechat_codec_picker_applies_to_next_worker_start(self):
+        from PySide6.QtCore import QObject, QMetaObject
+        from PySide6.QtQuick import QQuickItem
+
+        from desktop_ui import DeviceController, _open_window
+
+        def find(item, name):
+            if item.objectName() == name:
+                return item
+            return next((match for child in item.childItems() if (match := find(child, name))), None)
+
+        def worker(args):
+            codec = args[-1] if "--voip-up-video-format" in args else "h264"
+            return [sys.executable, "-u", "-c", WORKER, "codec", codec]
+
+        settings = Mock()
+        settings.value.return_value = ""
+        with patch("desktop_ui.QSettings", return_value=settings), \
+                patch("desktop_ui._worker_command", side_effect=worker) as started:
+            device = DeviceController(["--file-media"], "en")
+            engine = _open_window(device)
+            window = engine.rootObjects()[0]
+            try:
+                device.start()
+                self.wait_until(lambda: device.state["online"] and device.state["hasVideo"])
+                mjpeg = find(window.contentItem(), "voipCodec_mjpeg")
+                self.assertIsInstance(mjpeg, QQuickItem)
+                apply = window.findChild(QObject, "applyVoipCodec")
+                save_status = window.findChild(QObject, "voipCodecSaveStatus")
+                self.assertFalse(apply.property("visible"))
+                self.assertTrue(QMetaObject.invokeMethod(mjpeg, "clicked"))
+                self.assertTrue(apply.property("visible"))
+                self.assertEqual(apply.property("text"), "Save and restart")
+                self.assertEqual(save_status.property("text"), "Unsaved. Using H.264")
+                self.assertEqual(started.call_count, 1)
+
+                device._event({"session": ["voip", ""]})
+                self.assertFalse(apply.property("enabled"))
+                device._event({"session": ["", "stream"]})
+                self.assertTrue(apply.property("enabled"))
+                self.assertTrue(QMetaObject.invokeMethod(apply, "clicked"))
+                self.wait_until(lambda: started.call_count == 2 and device.state["online"])
+                self.assertEqual(started.call_args.args[0][-2:], ["--voip-up-video-format", "mjpeg"])
+                self.assertEqual(device.state["voipUpVideoFormat"], "mjpeg")
+                self.assertFalse(save_status.property("visible"))
+                settings.setValue.assert_called_once_with("voip/upVideoFormat", "mjpeg")
+
+                settings.value.return_value = "mjpeg"
+                reopened = DeviceController(["--file-media"], "en")
+                try:
+                    self.assertEqual(reopened.state["voipUpVideoFormat"], "mjpeg")
+                finally:
+                    reopened.dispose()
+
+                h264 = find(window.contentItem(), "voipCodec_h264")
+                self.assertTrue(QMetaObject.invokeMethod(h264, "clicked"))
+                self.assertEqual(save_status.property("text"), "Unsaved. Using MJPEG")
+                self.assertTrue(QMetaObject.invokeMethod(apply, "clicked"))
+                self.wait_until(lambda: started.call_count == 3 and device.state["online"])
+                self.assertEqual(started.call_args.args[0][-2:], ["--voip-up-video-format", "h264"])
+                self.assertEqual(device.state["voipUpVideoFormat"], "h264")
+            finally:
+                del window, engine
+                device.dispose()
 
     def test_ai_captions_reach_the_device_screen(self):
         import json

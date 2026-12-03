@@ -7,11 +7,13 @@ import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 import device_credentials
 import device_flow
 import device_sim_main
+from endpoint_settings import handle_endpoint_command
 
 
 class FakeResponse:
@@ -34,6 +36,39 @@ class JsonResponse:
 
 
 class DeviceSimulatorTests(unittest.TestCase):
+    def test_wechat_uplink_defaults_to_h264_and_accepts_mjpeg_independently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for codec, flags in (("h264", []), ("mjpeg", ["--voip-up-video-format", "mjpeg"])):
+                with self.subTest(codec=codec), \
+                        mock.patch.object(device_sim_main.sys, "argv", [
+                            "device_sim_main.py", "--file-media", "--up-video-format", "h265",
+                            "--down-media-dir", directory, *flags,
+                        ]), \
+                        mock.patch.object(device_sim_main, "emit") as event, \
+                        mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                        self.assertRaisesRegex(RuntimeError, "discovery"):
+                    device_sim_main.main()
+                media = next(call.kwargs["media"] for call in event.call_args_list if "media" in call.kwargs)
+                self.assertEqual(media["voip_up_video_format"], codec)
+
+    def test_startup_discovery_uses_saved_endpoint_until_reset(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("endpoint_settings.user_data_dir", return_value=Path(directory)), \
+                mock.patch.object(device_sim_main.sys, "argv", [
+                    "device_sim_main.py", "--file-media", "--down-media-dir", directory,
+                    "--endpoint", "https://default.example",
+                ]), \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")) as fetch:
+            handle_endpoint_command("ep-set https://custom.example/pre", mock.Mock(), mock.Mock())
+            with self.assertRaisesRegex(RuntimeError, "discovery"):
+                device_sim_main.main()
+            fetch.assert_called_once_with(base_url="https://custom.example/pre")
+            fetch.reset_mock()
+            handle_endpoint_command("ep-reset", mock.Mock(), mock.Mock())
+            with self.assertRaisesRegex(RuntimeError, "discovery"):
+                device_sim_main.main()
+            fetch.assert_called_once_with(base_url="https://default.example")
+
     def test_ai_rejects_opus_8k_from_cli_environment_and_shared_defaults(self):
         cases = [
             (["--ai-up-audio-format", "opus_8khz"], {}),
