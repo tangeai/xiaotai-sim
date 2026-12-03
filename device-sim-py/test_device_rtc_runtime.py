@@ -107,7 +107,7 @@ class DeviceRtcRuntimeTests(unittest.TestCase):
         self.assertEqual(play.call_args.kwargs["device"], 4)
         arbiter.finish.assert_called_once_with(SessionKind.RECOGNITION, 8)
 
-    def test_hardware_audio_keeps_ai_wire_format_on_alaw(self):
+    def test_hardware_audio_defaults_to_alaw_uplink_and_opus_downlink(self):
         config = RuntimeConfig(
             device_id="dev-1",
             device_key="key-1",
@@ -125,7 +125,7 @@ class DeviceRtcRuntimeTests(unittest.TestCase):
 
         self.assertEqual(
             DeviceRtcRuntime._resolve_ai_defaults(config),
-            ("audio.g711a", "alaw_8khz", "alaw_8khz"),
+            ("audio.g711a", "alaw_8khz", "opus_16khz"),
         )
 
     def test_ai_overrides_leave_other_business_formats_unchanged(self):

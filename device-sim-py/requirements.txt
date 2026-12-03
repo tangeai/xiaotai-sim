@@ -9,7 +9,11 @@ soxr>=0.3
 # Default desktop peripherals on Windows and Apple Silicon.
 sounddevice>=0.5.5; sys_platform == "win32" or sys_platform == "darwin"
 opencv-python>=4.10; sys_platform == "win32"
+opuslib-next-bundled==0.1.1; sys_platform == "win32"
 
 # Decode incoming WeChat video in both desktop media modes.
 av>=12
 Pillow>=9
+
+# PySide6 bindings and Qt Quick Controls for the desktop window.
+PySide6-Essentials>=6.10,<7

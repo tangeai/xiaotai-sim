@@ -262,35 +262,39 @@ def _subscribe_peer_media(hconn_val: int) -> bool:
 
 
 def _accept_inbound_connection_after_callback(hconn_val: int) -> None:
-    global _session_state, _active_hconn, _pending_hconn
+    global _session_state
     global _local_audio_subscribed, _local_video_subscribed
-    global _pending_send_audio_subscribed, _pending_send_video_subscribed
     with _state_lock:
         if not _service_active or _pending_hconn != hconn_val:
             accept = False
         else:
             accept = True
             _session_state = "CONNECTING"
-            _active_hconn = hconn_val
             _local_audio_subscribed = False
             _local_video_subscribed = False
-            pending_audio = _pending_send_audio_subscribed
-            pending_video = _pending_send_video_subscribed
-            _pending_hconn = None
-            _pending_send_audio_subscribed = False
-            _pending_send_video_subscribed = False
+            _promote_pending_connection(hconn_val)
     if not accept:
         sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
         return
-    _media.set_hconn(hconn_val)
-    if pending_audio:
-        _media.subscribe_audio(sdk.AUDIO_STREAM_ID)
-    if pending_video:
-        _media.subscribe_video(sdk.VIDEO_STREAM_ID)
     _info(
         f"收到入站 P2P 连接 hconn={hconn_val:#x}"
         "（等待 0x2000 接通确认）"
     )
+
+
+def _promote_pending_connection(handle: int) -> None:
+    """Preserve early subscriptions in the same lock as connection promotion."""
+    global _active_hconn, _pending_hconn
+    global _pending_send_audio_subscribed, _pending_send_video_subscribed
+    _active_hconn = handle
+    _media.set_hconn(handle)
+    if _pending_send_audio_subscribed:
+        _media.subscribe_audio(sdk.AUDIO_STREAM_ID)
+    if _pending_send_video_subscribed:
+        _media.subscribe_video(sdk.VIDEO_STREAM_ID)
+    _pending_hconn = None
+    _pending_send_audio_subscribed = False
+    _pending_send_video_subscribed = False
 
 
 def _complete_inbound_connection_after_callback(
@@ -472,25 +476,24 @@ def _build_callbacks() -> TIRTCCALLBACKS:
         global _pending_send_audio_subscribed
         hval = ctypes.cast(hconn, ctypes.c_void_p).value
         with _state_lock:
-            active = _active_hconn == hval
-            pending = _pending_hconn == hval
-            if pending and stream_id == sdk.AUDIO_STREAM_ID:
+            if _active_hconn == hval:
+                accepted = _media.subscribe_audio(stream_id)
+            elif _pending_hconn == hval and stream_id == sdk.AUDIO_STREAM_ID:
                 _pending_send_audio_subscribed = True
-        accepted = (
-            _media.subscribe_audio(stream_id) if active
-            else pending and stream_id == sdk.AUDIO_STREAM_ID
-        )
+                accepted = True
+            else:
+                accepted = False
+        _log(f"对端音频订阅 stream={stream_id} {'已接受' if accepted else '已拒绝'}")
         return 0 if accepted else -1
 
     def on_unsubscribe_audio(hconn, stream_id):
         global _pending_send_audio_subscribed
         hval = ctypes.cast(hconn, ctypes.c_void_p).value
         with _state_lock:
-            active = _active_hconn == hval
             if _pending_hconn == hval and stream_id == sdk.AUDIO_STREAM_ID:
                 _pending_send_audio_subscribed = False
-        if active:
-            _media.unsubscribe_audio(stream_id)
+            if _active_hconn == hval:
+                _media.unsubscribe_audio(stream_id)
 
     cbs = TIRTCCALLBACKS()
     cbs.on_conn_accepted     = OnConnAcceptCB(_callback_guard.wrap(on_conn_accepted))
@@ -545,30 +548,27 @@ def connect_to(remote_device_id: str, token: str, room_id: str,
         result: dict = {"error": None, "hconn": None, "expired": False}
 
         def connect_cb(error, hconn, user_data):
+            global _pending_hconn, _pending_send_audio_subscribed, _pending_send_video_subscribed
             hconn_val = ctypes.cast(hconn, ctypes.c_void_p).value if hconn else None
             with result_lock:
                 expired = result["expired"]
-            with _state_lock:
-                service_current = (
-                    _service_active
-                    and _service_generation == service_generation
-                    and _session_state == "CONNECTING"
-                )
-            if not service_current:
-                expired = True
-            if (
-                not expired
-                and error == 0
-                and hconn_val is not None
-                and not process_tirtc_runtime.bind_active_connection(
-                    ServiceKind.CALL, hconn_val)
-            ):
-                error = sdk.TIRTC_E_INVALID_HANDLE
-                _disconnect_stale_handle_after_callback(hconn_val)
-                hconn = None
-                hconn_val = None
-            with result_lock:
-                expired = result["expired"] or not service_current
+                with _state_lock:
+                    expired = expired or not (
+                        _service_active and _service_generation == service_generation
+                        and _session_state == "CONNECTING")
+                    if not expired and error == 0 and hconn_val is not None:
+                        _pending_hconn = hconn_val
+                        _pending_send_audio_subscribed = False
+                        _pending_send_video_subscribed = False
+                if not expired and error == 0 and (
+                        hconn_val is None or not process_tirtc_runtime.bind_active_connection(
+                            ServiceKind.CALL, hconn_val)):
+                    if hconn_val is not None:
+                        with _state_lock:
+                            if _pending_hconn == hconn_val:
+                                _pending_hconn = None
+                        _disconnect_stale_handle_after_callback(hconn_val)
+                    error = sdk.TIRTC_E_INVALID_HANDLE
                 if not expired:
                     result["error"] = error
                     result["hconn"] = hconn
@@ -617,11 +617,15 @@ def connect_to(remote_device_id: str, token: str, room_id: str,
         hconn = result["hconn"]
         hconn_val = ctypes.cast(hconn, ctypes.c_void_p).value
         with _state_lock:
+            if (not _service_active or _service_generation != service_generation
+                    or _session_state != "CONNECTING"):
+                return
+            if _pending_hconn != hconn_val:
+                continue
             _session_state = "IN_CALL"
-            _active_hconn  = hconn_val
             _local_audio_subscribed = False
             _local_video_subscribed = False
-        _media.set_hconn(hconn_val)
+            _promote_pending_connection(hconn_val)
         if not _subscribe_peer_media(hconn_val):
             _err("订阅对端设备通话媒体失败")
             _handle_disconnect(hconn_val)

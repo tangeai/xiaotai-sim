@@ -107,6 +107,30 @@ class TiRtcRuntimeTests(unittest.TestCase):
                 if worker is not None:
                     worker.join(2)
 
+    def test_early_device_call_audio_subscription_waits_for_connection_owner(self):
+        from tirtc_sdk import AUDIO_STREAM_ID, OnSubAudioCB
+
+        runtime = TiRtcRuntime()
+        received = []
+
+        def subscribe(handle, stream):
+            received.append((handle, stream))
+            return 0
+
+        handler = TIRTCCALLBACKS()
+        handler.on_subscribe_audio = OnSubAudioCB(subscribe)
+        runtime.register_service(ServiceKind.CALL, handler, accepts_inbound=True)
+        runtime._started = True
+        runtime.activate(ServiceKind.CALL)
+
+        for handle in (0x1111, 0x2222):
+            self.assertEqual(runtime._on_subscribe_audio(handle, AUDIO_STREAM_ID), 0)
+        runtime._on_unsubscribe_audio(0x2222, AUDIO_STREAM_ID)
+        self.assertEqual(received, [])
+        self.assertTrue(runtime.bind_active_connection(ServiceKind.CALL, 0x1111))
+        runtime._on_conn_accepted(0x2222)
+        self.assertEqual(received, [(0x1111, AUDIO_STREAM_ID)])
+
     def test_h5_subscription_before_accept_delivers_first_keyframe(self):
         import rtc_stream
         from pathlib import Path

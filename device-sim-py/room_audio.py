@@ -5,7 +5,7 @@ from media_formats import AUDIO_FORMATS
 
 
 class RoomAudio:
-    def __init__(self, up_format, down_format, diagnostic=False):
+    def __init__(self, up_format, down_format, diagnostic=False, echo=None):
         self.diagnostic = diagnostic
         self.up = AUDIO_FORMATS[up_format]
         self.down = AUDIO_FORMATS[down_format]
@@ -13,6 +13,8 @@ class RoomAudio:
             raise ValueError('本机音频对讲支持 PCM 或 G.711 A-law')
         self.mic = None
         self.speaker = None
+        self.echo = echo
+        self._owned_echo = None
         self._stats = {}
 
     def _level(self, direction, pcm):
@@ -40,12 +42,18 @@ class RoomAudio:
         from audio_device import SpeakerPlayback, select_speaker
         if self.speaker is None:
             self.speaker = SpeakerPlayback(select_speaker(), diagnostic=self.diagnostic)
+            if self.echo is None:
+                from rtc_aec import create_desktop_aec
+                self.echo = self._owned_echo = create_desktop_aec(print, print)
+            self.speaker.echo = self.echo
 
     def capture(self):
         from audio_device import MicCapture, select_mic
         if self.mic is None:
             self.mic = MicCapture(select_mic(), pkt_ms=20)
         pcm = self.mic.read()
+        if self.echo is not None:
+            pcm = self.echo.process(pcm)
         self._level("麦克风采集16k", pcm)
         if self.up.sample_rate == 8000:
             import numpy as np
@@ -76,3 +84,6 @@ class RoomAudio:
         if self.speaker is not None:
             self.speaker.close()
             self.speaker = None
+        if self._owned_echo is not None:
+            self._owned_echo.close()
+            self.echo = self._owned_echo = None

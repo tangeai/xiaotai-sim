@@ -35,7 +35,7 @@ if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe device_sim_main.py }
 
 ```bash
 brew install python@3.14
-brew install python-tk@3.14 git ffmpeg
+brew install git ffmpeg opus
 git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
 cd xiaotai-sim/device-sim-py
 "$(brew --prefix python@3.14)/bin/python3.14" -m venv .venv-macos
@@ -47,7 +47,8 @@ cd xiaotai-sim/device-sim-py
 
 ```bash
 sudo apt update
-sudo apt install -y git python3 python3-venv python3-tk
+sudo apt install -y git python3 python3-venv libgl1 libegl1 libxkbcommon-x11-0 \
+  libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
 git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
 cd xiaotai-sim/device-sim-py
 python3 -m venv .venv
@@ -57,7 +58,7 @@ python3 -m venv .venv
 
 Windows 和 macOS 默认使用本机外设。首次启动请允许访问相机和麦克风。想用测试素材时，在启动命令末尾加 `--file-media`。
 
-Ubuntu 和 WSL 默认使用模拟音视频。图形显示可用时会打开窗口，否则在终端运行。
+Ubuntu 和 WSL 默认使用模拟音视频。图形显示可用时会打开 Qt 窗口，否则在终端运行。也可以加 `--headless` 直接从终端启动。
 
 ## 绑定设备并查看实时画面
 
@@ -65,7 +66,7 @@ Ubuntu 和 WSL 默认使用模拟音视频。图形显示可用时会打开窗�
 2. 用邮箱登录小钛设备页，点击「添加设备」并输入绑定码。[打开小钛设备页](https://xiaotai.chat/devices)
 3. 模拟器显示「在线」后，在浏览器的设备列表中打开该设备。最多支持 4 个观看连接。
 
-绑定凭证会保存在本地，重启后可直接上线。绑定码过期时，重启模拟器获取新码。
+绑定凭证会保存在本地，重启后可直接上线。桌面窗口会在绑定码过期后自动获取新码。终端模式超时后可重新启动。
 
 ## 更多用法
 

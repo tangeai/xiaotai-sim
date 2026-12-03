@@ -395,6 +395,7 @@ class SpeakerPlayback:
         if not HAS_SD:
             raise RuntimeError("sounddevice 未安装，无法使用扬声器")
         self._diagnostic = diagnostic
+        self.echo = None
         self._written_frames = 0
         self._written_samples = 0
         self._playback_dropped = 0
@@ -490,7 +491,11 @@ class SpeakerPlayback:
                     self._resampler = None
                     self._current_source_rate = None
                 try:
-                    self._stream.write(desktop_sound.speaker_pcm(data))
+                    pcm = desktop_sound.speaker_pcm(data)
+                    echo = self.echo
+                    if echo is not None:
+                        echo.feed_far_end(pcm, source_rate=self._native_rate)
+                    self._stream.write(pcm)
                     self._written_samples += len(data) // 2
                     self._written_frames += 1
                     if self._diagnostic and time.monotonic() >= self._next_diagnostic:

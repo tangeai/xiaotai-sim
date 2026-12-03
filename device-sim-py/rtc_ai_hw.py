@@ -150,9 +150,7 @@ def _select_audio_devices() -> None:
 
     _info(f"麦克风: [{_mic_device}]" if _mic_device is not None else "麦克风: 系统默认")
     _info(f"扬声器: [{_spk_device}]" if _spk_device is not None else "扬声器: 系统默认")
-    gate_status = "回声门控已启用" if (_ECHO_GATE_AVAILABLE and _ECHO_GATE_ACTIVE) else "回声门控已禁用"
-    _info(f"音频模式: 全双工 + {gate_status}")
-    _warn("建议将电脑音量调至 15% 左右，防止扬声器回声")
+    _info("音频模式: 全双工")
 
 
 # ── 模块状态 ──────────────────────────────────────────────────────────────
@@ -452,7 +450,9 @@ def _start_media_after_callback(generation: int, hconn_val: int) -> None:
         _stream_thread = stream_thread
         _play_thread = play_thread
 
-    if _ECHO_GATE_AVAILABLE and _ECHO_GATE_ACTIVE:
+    from rtc_aec import create_desktop_aec
+    _echo_gate = create_desktop_aec(_info, _warn)
+    if _echo_gate is None and _ECHO_GATE_AVAILABLE and _ECHO_GATE_ACTIVE:
         _echo_gate = EchoGate.create(
             sample_rate=16000,
             frame_ms=20,
@@ -666,8 +666,9 @@ def _mic_stream_worker(hconn_val: int, generation: int) -> None:
                     continue
                 raw = bytes(pending_pcm[:AUDIO_PKT_SIZE])
                 del pending_pcm[:AUDIO_PKT_SIZE]
-                if _echo_gate is not None:
-                    raw = _echo_gate.process(raw)
+                echo = _echo_gate
+                if echo is not None:
+                    raw = echo.process(raw)
 
                 wire_data = raw
                 if wire.sample_rate != SAMPLE_RATE:
@@ -781,9 +782,6 @@ def _speaker_play_worker(generation: int) -> None:
                         _warn("AI 下行录音失败，请检查磁盘空间和目录权限；继续播放")
                 data = decoder.decode(data)
 
-                if _echo_gate is not None:
-                    _echo_gate.feed_far_end(data, source_rate=source_rate)
-
                 if source_rate != actual:
                     rates = (source_rate, actual)
                     if playback_resample_rates != rates:
@@ -797,7 +795,11 @@ def _speaker_play_worker(generation: int) -> None:
                     playback_resample_state = None
                     playback_resample_rates = None
                 if data:
-                    spk.write(desktop_sound.speaker_pcm(data))
+                    pcm = desktop_sound.speaker_pcm(data)
+                    echo = _echo_gate
+                    if echo is not None:
+                        echo.feed_far_end(pcm, source_rate=actual)
+                    spk.write(pcm)
     except Exception:
         _media_failed(generation, "AI 扬声器播放失败，请检查设备后重新发起对话")
     finally:

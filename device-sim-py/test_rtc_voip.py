@@ -35,6 +35,7 @@ _STATE_FIELDS = {
     "service_active": "_service_active",
     "speaker": "_speaker",
     "mic_capture": "_mic_capture",
+    "received_audio": "_received_audio",
 }
 
 
@@ -276,10 +277,12 @@ class RtcVoipTests(unittest.TestCase):
             self.assertIsNotNone(rtc_voip._connect_timer)
             self.assertEqual(thread_ctor.call_count, 0)
 
-            with mock.patch.object(rtc_voip.sdk, "TiRtcSubscribeVideo", return_value=0) as subscribe, \
+            with mock.patch.object(rtc_voip.sdk, "TiRtcSubscribeAudio", return_value=0) as audio, \
+                    mock.patch.object(rtc_voip.sdk, "TiRtcSubscribeVideo", return_value=0) as subscribe, \
                     mock.patch.object(rtc_voip.sdk, "TiRtcSendCommand", return_value=0) as command:
                 rtc_voip._start_media_threads(0x1234)
 
+            self.assertEqual(audio.call_args.args[1], 0)
             self.assertEqual(subscribe.call_args.args[1], 1)
             self.assertEqual(command.call_args.args[1] & 0xffff, 0x1105)
             self.assertEqual(command.call_args.args[2]._obj.value, 1)
@@ -292,6 +295,53 @@ class RtcVoipTests(unittest.TestCase):
 
             rtc_voip._start_media_threads(0x1234)
             self.assertEqual(thread_ctor.call_count, 2)
+
+    def test_voice_call_subscribes_to_mobile_audio_when_connected(self):
+        rtc_voip._active_hconn = 0x1234
+        rtc_voip._session_state = "CONNECTING"
+        rtc_voip._session_video_file = ""
+        rtc_voip._stream_thread = None
+        rtc_voip._connect_timer = None
+        frame = rtc_voip.TIRTCFRAMEINFO()
+        frame.stream_id = 0
+        fixture = b"\xd5" * 320
+        frame.length = len(fixture)
+        payload = ctypes.create_string_buffer(fixture)
+        callbacks = rtc_voip._build_callbacks()
+        received = mock.Mock()
+        queue = mock.Mock(submit=received)
+
+        def subscribe(conn, stream):
+            if stream == frame.stream_id:
+                callbacks.on_audio(conn, ctypes.byref(frame), payload)
+            return 5
+
+        with mock.patch.object(rtc_voip.threading, "Thread", side_effect=_FakeThread), \
+                mock.patch.object(rtc_voip, "_receive_work", queue), \
+                mock.patch.object(rtc_voip.sdk, "TiRtcSubscribeAudio", side_effect=subscribe) as audio, \
+                mock.patch.object(rtc_voip.sdk, "TiRtcSubscribeVideo") as video, \
+                mock.patch.object(rtc_voip.sdk, "TiRtcSendCommand") as command:
+            rtc_voip._start_media_threads(0x1234)
+            rtc_voip._start_media_threads(0x1234)
+
+        self.assertEqual(audio.call_count, 1)
+        conn, stream = audio.call_args.args
+        self.assertEqual((conn.value, stream), (0x1234, 0))
+        received.assert_called_once_with(("audio", fixture))
+        video.assert_not_called()
+        command.assert_not_called()
+        self.assertTrue(rtc_voip._stream_thread.started)
+
+    def test_failed_audio_subscription_does_not_start_a_one_way_call(self):
+        rtc_voip._active_hconn = 0x1234
+        rtc_voip._session_state = "CONNECTING"
+        rtc_voip._stream_thread = None
+        with mock.patch.object(rtc_voip.sdk, "TiRtcSubscribeAudio", return_value=-40006), \
+                mock.patch.object(rtc_voip, "_schedule_disconnect_after_callback") as disconnect:
+            rtc_voip._start_media_threads(0x1234)
+
+        disconnect.assert_called_once_with(0x1234)
+        self.assertIsNone(rtc_voip._stream_thread)
 
     def test_connect_ack_timeout_disconnects_and_recovers(self):
         with tempfile.TemporaryDirectory() as root:
@@ -317,6 +367,7 @@ class RtcVoipTests(unittest.TestCase):
             with mock.patch.object(rtc_voip, "_log_whip_connect_params"), \
                     mock.patch.object(rtc_voip, "convert_audio_to_wav"), \
                     mock.patch.object(rtc_voip, "convert_video_to_mp4"), \
+                    mock.patch.object(rtc_voip, "emit") as feedback, \
                     mock.patch.object(rtc_voip.sdk, "TiRtcWhipConnect", side_effect=whip_connect), \
                     mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect") as disconnect, \
                     mock.patch.object(rtc_voip.threading, "Timer", side_effect=_FakeTimer):
@@ -325,13 +376,14 @@ class RtcVoipTests(unittest.TestCase):
                     "token",
                     audio_path,
                     with_video=False,
-                    session_role="wx_caller",
+                    session_role="device_caller",
                 )
                 self.assertEqual(rtc_voip._session_state, "CONNECTING")
                 self.assertIsNotNone(rtc_voip._connect_timer)
                 rtc_voip._connect_timer.fire()
                 self.assertEqual(rtc_voip._session_state, "IDLE")
                 disconnect.assert_called_once()
+                feedback.assert_called_once_with(call_error="timeout")
 
     def test_missing_whip_callback_times_out_and_recovers(self):
         with tempfile.TemporaryDirectory() as root:

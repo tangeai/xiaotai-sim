@@ -12,6 +12,7 @@ import uuid
 
 import requests
 import tirtc_sdk as sdk
+from desktop_events import emit
 from media_file_reader import AudioFileReader
 from media_formats import AUDIO_FORMATS
 from session_coordinator import SessionKind
@@ -247,7 +248,8 @@ class RoomSession:
                 self._print_status()
                 self._request_members()
         elif len(parts) >= 2 and parts[1] in ('create', 'join', 'leave'):
-            self._enqueue(('operation', tuple(parts[1:])))
+            if not self._enqueue(('operation', tuple(parts[1:]))):
+                emit(room_result={'operation': parts[1], 'error': 50200})
         else:
             print('room create [四位密码] | room join 六位房间号 [密码] | room leave | room status | room ptt down/up | room debug on/off')
         return True
@@ -399,18 +401,24 @@ class RoomSession:
         kind = event[0]
         if kind == 'operation':
             parts = event[1]
+            operation = parts[0]
+            result = {'operation': operation}
             body = {}
-            if parts[0] == 'create':
-                body['password'] = parts[1] if len(parts) == 2 else ''
-            elif parts[0] == 'join':
+            if operation == 'create' and len(parts) == 2:
+                body['password'] = parts[1]
+            elif operation == 'join':
                 if len(parts) not in (2, 3):
                     print('room join 六位房间号 [四位密码]', flush=True)
                     return
                 body = {'room_code': parts[1], 'password': parts[2] if len(parts) == 3 else ''}
             try:
-                self._api('POST', parts[0], body)
+                assignment = self._api('POST', operation, body)
+                if operation != 'leave':
+                    result['room_code'] = assignment['room_code']
             except Exception as exc:
-                print('[room] 操作失败 code=' + str(getattr(exc, 'code', 50200)), flush=True)
+                result['error'] = getattr(exc, 'code', 50200)
+                print('[room] 操作失败 code=' + str(result['error']), flush=True)
+            emit(room_result=result)
             self.sync()
             return
         if kind == 'report':

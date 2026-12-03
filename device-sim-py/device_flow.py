@@ -20,10 +20,6 @@ handler 接口（传入 connect_mqtt_blocking）：
 
 import base64
 import hashlib
-
-
-class DeviceResetError(Exception):
-    """服务端返回 6006：设备已被解绑，需重新走扫码绑定流程。"""
 import hmac
 import json
 import os
@@ -36,7 +32,16 @@ import time
 
 import requests
 import paho.mqtt.client as mqtt
+
 import http_trace
+
+
+class DeviceResetError(Exception):
+    """服务端返回 6006：设备已被解绑，需重新走扫码绑定流程。"""
+
+
+class BindingTimeout(SystemExit):
+    """临时 MQTT 连接已超过绑定等待时间。"""
 
 SERVICES_URL = "http://ep-open.tangeopen.com/services"
 
@@ -413,7 +418,7 @@ def connect_temp_mqtt(broker_host: str, broker_port: int,
                 last_remaining = remaining
             time.sleep(0.2)
         if not received.is_set():
-            sys.exit("等待绑定凭证超时")
+            raise BindingTimeout("等待绑定凭证超时")
         if connect_error:
             sys.exit(1)
         credentials = (result["device_id"], result["device_key"]) if result else existing_credentials
@@ -529,7 +534,9 @@ def connect_mqtt_blocking(broker_host: str, broker_port: int,
                 callback(data)
         elif msg_type == "unbind":
             _warn("收到服务端解绑通知，断开 MQTT 连接（凭证保留，重新绑定时复用）")
-            stop_event.set()   # 主循环退出 → 下次上电视同已绑定设备，6006 后走重新绑定
+            if not stop_event.is_set():
+                emit(rebind=True)
+                stop_event.set()
         elif msg_type == "call_incoming" and channel == "wx":
             handler.on_call_incoming(payload)
         elif msg_type == "callers_update" and channel == "wx":

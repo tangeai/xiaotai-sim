@@ -6,6 +6,7 @@ import sys
 import threading
 from contextlib import redirect_stdout
 
+from desktop_events import emit_contacts
 from session_coordinator import SessionKind
 from session_arbiter import IncomingDecision
 from session_router import SessionMessageRouter, TerminalController
@@ -209,6 +210,18 @@ class SessionMessageRouterTests(unittest.TestCase):
 
 
 class TerminalControllerTests(unittest.TestCase):
+    def test_desktop_device_contacts_exclude_wechat_contacts(self):
+        with mock.patch("desktop_events.emit") as emit:
+            emit_contacts("call", [
+                {"type": "device", "device_id": "device-1", "online": False},
+                {"type": "voip", "device_id": "openid-1", "wx_open_id": "openid-1"},
+            ])
+
+        emit.assert_called_once_with(
+            contacts_kind="call",
+            contacts=[{"name": "device-1", "target": "device-1", "offline": True}],
+        )
+
     def test_product_call_commands_keep_contact_types_separate(self):
         voip, call = mock.Mock(), mock.Mock()
         terminal = TerminalController(mock.Mock(), voip, mock.Mock(), call)
@@ -483,10 +496,11 @@ class TerminalControllerTests(unittest.TestCase):
         terminal = TerminalController(
             coordinator, voip, ai, call, video_capable=False)
 
-        with redirect_stdout(io.StringIO()) as output:
+        with redirect_stdout(io.StringIO()) as output, mock.patch("session_router.emit") as feedback:
             terminal.execute("call peer-device video", mock.Mock())
 
         self.assertIn("未配置上行视频文件", output.getvalue())
+        feedback.assert_called_once_with(call_error="video_unavailable")
         voip.do_call.assert_not_called()
         call.do_call.assert_not_called()
 

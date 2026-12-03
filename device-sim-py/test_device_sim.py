@@ -41,7 +41,6 @@ class DeviceSimulatorTests(unittest.TestCase):
             ([], {"AI_UP_AUDIO_FORMAT": "opus_8k"}),
             ([], {"AI_DOWN_AUDIO_FORMAT": "opus_8khz"}),
             (["--up-audio-format", "opus_8khz"], {}),
-            (["--down-audio-format", "opus_8khz"], {}),
         ]
         for args, env in cases:
             with self.subTest(args=args, env=env), \
@@ -149,15 +148,18 @@ class DeviceSimulatorTests(unittest.TestCase):
 
     def test_default_desktop_validates_microphone_and_camera_on_both_platforms(self):
         for platform in ("darwin", "win32"):
-            with self.subTest(platform=platform), mock.patch.object(device_sim_main.sys, "platform", platform), \
+            with self.subTest(platform=platform), \
+                    mock.patch("ai_audio_codec.validate_live_codecs") as codecs, \
+                    mock.patch("audio_device.configure_audio_devices") as audio, \
+                    mock.patch.object(device_sim_main.sys, "platform", platform), \
                     mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py"]), \
                     mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
                     mock.patch.dict("sys.modules", {"rtc_ai_hw": mock.Mock()}), \
-                    mock.patch("audio_device.configure_audio_devices") as audio, \
                     mock.patch.object(device_sim_main, "validate_camera_source") as camera, \
                     mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
                     self.assertRaisesRegex(RuntimeError, "discovery"):
                 device_sim_main.main()
+            codecs.assert_called_once()
             audio.assert_called_once_with(None, None)
             camera.assert_called_once_with(0)
 
@@ -176,23 +178,14 @@ class DeviceSimulatorTests(unittest.TestCase):
     def test_unsupported_python_is_rejected_before_opening_window(self):
         import runpy
 
+        desktop = mock.Mock()
         with mock.patch.object(device_sim_main.sys, "version_info", (3, 9, 6)), \
                 mock.patch.object(device_sim_main.sys, "argv", [device_sim_main.__file__]), \
                 mock.patch.dict(os.environ, {}, clear=True), \
-                mock.patch("desktop_ui.launch") as launch, \
+                mock.patch.dict("sys.modules", {"desktop_ui": desktop}), \
                 self.assertRaisesRegex(SystemExit, "请使用 Python 3.10"):
             runpy.run_path(device_sim_main.__file__, run_name="__main__")
-        launch.assert_not_called()
-
-    def test_macos_rejects_legacy_tk_before_creating_window(self):
-        from desktop_ui import DesktopUnavailable, launch
-
-        tkinter = mock.Mock(TkVersion=8.5)
-        with mock.patch.object(device_sim_main.sys, "platform", "darwin"), \
-                mock.patch.dict("sys.modules", {"tkinter": tkinter}), \
-                self.assertRaisesRegex(DesktopUnavailable, "Tk 8.6"):
-            launch([])
-        tkinter.Tk.assert_not_called()
+        desktop.launch.assert_not_called()
 
     def test_supported_python_versions_are_3_10_through_3_14(self):
         for minor in range(10, 15):

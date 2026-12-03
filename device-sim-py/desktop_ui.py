@@ -1,565 +1,58 @@
-"""Desktop shell for the Python device runtime. Tk owns the main thread."""
+"""Qt Quick desktop shell for the Python device worker."""
 
 import base64
+from collections import deque
 import json
+import math
 import os
 from pathlib import Path
-import queue
 import re
-import subprocess
 import sys
 import tempfile
 import threading
 import time
-import webbrowser
 
-from desktop_video import FRAME_ENV
+from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QImage
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickImageProvider
+
 from desktop_events import PREFIX, WORKER_ENV
+from desktop_i18n import desktop_language, translator
+from desktop_video import FRAME_ENV
+
+
+CALL_ERRORS = {
+    "offline": ("对方设备离线", "对方上线后可重新呼叫。"),
+    "video_unavailable": ("视频呼叫不可用", "当前设备仅支持语音呼叫。"),
+    "existing_call": ("已有通话", "结束当前通话后再试。"),
+    "contact_unavailable": ("无法呼叫此联系人", "请检查联系人或授权状态。"),
+    "unanswered": ("对方未接听", ""),
+    "declined": ("对方已拒接", ""),
+    "busy": ("对方正忙", ""),
+    "timeout": ("呼叫超时", ""),
+    "failed": ("呼叫失败", "请稍后重试。"),
+}
+
+
+class DesktopUnavailable(Exception):
+    """The desktop dependencies or display are unavailable."""
+
+
+ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "assets"
+APP_ICON = ASSETS / "app-icon.png"
 
 ANSI = re.compile(r"\x1b\]8;;.*?\x1b\\|\x1b\[[0-9;]*[A-Za-z]")
 SESSIONS = {"ai": "AI 对话", "voip": "微信通话", "call": "设备通话",
             "room": "多人对讲", "recognition": "声音识别"}
-
-
-class DeviceWindow:
-    def __init__(self, root, args):
-        import tkinter as tk
-        from tkinter import ttk
-
-        self.root = root
-        self.args = list(args)
-        self.file_media = sys.platform.startswith("linux") or "--file-media" in args
-        self.messages = queue.Queue(maxsize=512)
-        self.video_dir = tempfile.TemporaryDirectory(prefix="xiaotai-video-")
-        self.video_path = Path(self.video_dir.name) / "frame.png"
-        self.video_stamp = None
-        self.video_image = None
-        self.process = None
-        self.worker_finished = True
-        self.online = False
-        self.pending = self.owner = self.code = ""
-        self.status = "正在启动"
-        self.closing = False
-        self.page = None
-        self.contacts_requested = False
-        self.restart_pending = False
-        self.stop_timer = None
-        self.muted = False
-        self.volume = 100
-        self.last_volume = 100
-        self.binding_pcm = b""
-        self.binding_speaker = None
-        self.play_cancel = threading.Event()
-        self.playing = False
-        self.details_open = False
-        root.title("小钛设备模拟器")
-        style = ttk.Style(root)
-        style.theme_use("clam")
-        style.configure(".", background="#ffffff", foreground="#1c3635", font=("", 10))
-        style.configure("TButton", background="#eef3f1", borderwidth=0, relief="flat",
-                        padding=(10, 8), font=("", 10))
-        style.map("TButton", background=[("pressed", "#d2e3dd"), ("active", "#e1ebe7")],
-                  foreground=[("disabled", "#8b9994")])
-        style.configure("Accent.TButton", background="#176557", foreground="white",
-                        font=("", 11, "bold"), padding=(12, 10))
-        style.map("Accent.TButton", background=[("disabled", "#d4e1dc"), ("active", "#217b69")])
-        root.minsize(820, 570)
-        root.configure(bg="#e7ede9")
-        root.columnconfigure(0, weight=1)
-        root.rowconfigure(1, weight=1)
-        header = tk.Frame(root, bg="#f9fbf8", padx=24, pady=12)
-        header.grid(row=0, column=0, columnspan=2, sticky="ew")
-        tk.Label(header, text="◉", bg="#176557", fg="white", padx=7,
-                 font=("", 16, "bold")).pack(side="left")
-        tk.Label(header, text="小钛设备模拟器", bg="#f9fbf8", fg="#183832",
-                 font=("", 15, "bold")).pack(side="left", padx=12)
-        self.connection = tk.StringVar()
-        tk.Label(header, textvariable=self.connection, bg="#f9fbf8", fg="#486a61").pack(side="right")
-        self.screen = tk.Canvas(root, width=462, height=450, bg="#e7ede9", highlightthickness=0)
-        self.screen.grid(row=1, column=0, sticky="nsew", padx=16, pady=12)
-        self.screen.bind("<Configure>", lambda _: self.draw())
-        self.screen.bind("<Button-1>", lambda _: self.primary())
-        panel = ttk.Frame(root, width=340, padding=(23, 20))
-        panel.grid(row=1, column=1, sticky="nsew", padx=(0, 20), pady=15)
-        self.heading = tk.StringVar()
-        ttk.Label(panel, textvariable=self.heading, font=("", 19, "bold")).pack(anchor="w")
-        self.media = tk.StringVar(value="模拟音视频文件" if self.file_media else "电脑外设")
-        self.pair_panel = ttk.Frame(panel)
-        ttk.Label(self.pair_panel, text="登录小钛设备页", font=("", 12, "bold")).pack(anchor="w", pady=(18, 4))
-        ttk.Label(self.pair_panel, text="首次使用请先注册账号。").pack(anchor="w")
-        ttk.Label(self.pair_panel, text="添加设备", font=("", 12, "bold")).pack(anchor="w", pady=(18, 4))
-        ttk.Label(self.pair_panel, text="输入左侧屏幕上的六位验证码。").pack(anchor="w")
-        ttk.Button(self.pair_panel, text="打开设备页　↗", style="Accent.TButton",
-                   command=self.open_devices).pack(fill="x", pady=(20, 6))
-        self.replay = ttk.Button(self.pair_panel, text="重播验证码", command=self.play_code)
-        self.voice_note = tk.StringVar()
-        ttk.Label(self.pair_panel, textvariable=self.voice_note, wraplength=260,
-                  foreground="#557068").pack(anchor="w", side="bottom", pady=8)
-        self.controls = ttk.Frame(panel)
-        ttk.Label(self.controls, textvariable=self.media, wraplength=255,
-                  foreground="#567169").pack(anchor="w", pady=(5, 10))
-        self.buttons = []
-        keys = ttk.Frame(self.controls)
-        keys.pack(fill="x")
-
-        def key(label, action, row, col):
-            button = ttk.Button(keys, text=label, command=action)
-            button.grid(row=row, column=col, padx=2, pady=3, sticky="ew")
-            self.buttons.append(button)
-            return button
-
-        for col in range(2):
-            keys.columnconfigure(col, weight=1)
-        self.primary_key = key("AI 对话", self.primary, 0, 0)
-        self.primary_key.configure(style="Accent.TButton")
-        self.end_key = key("挂断", self.end, 0, 1)
-        key("设备通讯录", lambda: self.contacts("call"), 1, 0)
-        key("微信联系人", lambda: self.contacts("wxcall"), 1, 1)
-        key("多人对讲", self.room_menu, 2, 0)
-        key("设备菜单", self.menu, 2, 1)
-        if not self.file_media:
-            self.mic_button = key("关闭麦克风", self.toggle_mic, 3, 0)
-            self.speaker_button = key("扬声器静音", self.toggle_speaker, 3, 1)
-            key("音量 −", lambda: self.set_volume(max(0, self.volume - 10)), 4, 0)
-            key("音量 ＋", lambda: self.set_volume(min(100, self.volume + 10)), 4, 1)
-        else:
-            for col, (label, option) in enumerate((("选择音频", "--up-audio-file"),
-                                                   ("选择视频", "--up-video-file"))):
-                ttk.Button(keys, text=label, command=lambda key=option: self.choose_file(key)).grid(
-                    row=3, column=col, padx=2, pady=3, sticky="ew")
-        self.sound = tk.StringVar()
-        ttk.Label(self.controls, textvariable=self.sound).pack(anchor="w", pady=4)
-
-        ttk.Label(self.controls, text="设备命令").pack(anchor="w")
-        command_line = ttk.Frame(self.controls)
-        command_line.pack(fill="x", pady=4)
-        self.entry = ttk.Entry(command_line, width=21)
-        self.entry.pack(side="left", expand=True, fill="x")
-        self.entry.bind("<Return>", lambda _: self.submit())
-        self.buttons.append(ttk.Button(command_line, text="发送", command=self.submit))
-        self.buttons[-1].pack(side="left")
-        self.restart = ttk.Button(panel, text="重新启动", command=self.start)
-        self.restart.pack(side="bottom", fill="x", pady=4)
-        ttk.Button(self.controls, text="打开设备页　↗", command=self.open_devices).pack(fill="x", pady=(8, 0))
-        footer = tk.Frame(root, bg="#f9fbf8", padx=20, pady=5)
-        footer.grid(row=2, column=0, columnspan=2, sticky="ew")
-        self.log_toggle = ttk.Button(footer, text="设备消息　▸", command=self.toggle_log)
-        self.log_toggle.pack(side="left")
-        self.log = tk.Text(root, height=7, bg="#f7faf7", fg="#29463c", relief="flat",
-                           padx=12, pady=6, wrap="word", state="disabled")
-        self.log.grid(row=3, column=0, columnspan=2, sticky="ew", padx=20, pady=(0, 10))
-        self.log.grid_remove()
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        self.start()
-        self.poll_timer = root.after(50, self.poll)
-
-    @staticmethod
-    def open_devices():
-        webbrowser.open("https://xiaotai.chat/devices")
-
-    def toggle_log(self):
-        self.details_open = not self.details_open
-        if self.details_open:
-            self.log.grid()
-        else:
-            self.log.grid_remove()
-        self.log_toggle.configure(text="设备消息　▾" if self.details_open else "设备消息　▸")
-
-    def clear_audio(self):
-        self.play_cancel.set()
-        self.playing = False
-        self.binding_pcm = b""
-        self.voice_note.set("")
-
-    def play_code(self):
-        if self.file_media or not self.code or not self.binding_pcm or self.playing:
-            return
-        self.play_cancel = cancel = threading.Event()
-        self.playing = True
-        pcm, speaker = self.binding_pcm, self.binding_speaker
-        self.voice_note.set("正在播报验证码…")
-        self.refresh()
-        def play():
-            try:
-                from desktop_sound import play_binding
-                play_binding(pcm, speaker, cancel)
-                message = "已播报，可再次收听。"
-            except Exception:
-                message = "播放失败，请检查扬声器后重播。"
-            if not cancel.is_set():
-                self.messages.put((cancel, message))
-        threading.Thread(target=play, daemon=True, name="binding-speaker").start()
-
-    def home(self):
-        self.contacts_requested = False
-        if self.page is not None:
-            self.page.destroy()
-            self.page = None
-
-    def show_page(self, title):
-        from tkinter import ttk
-        self.home()
-        self.page = ttk.Frame(self.screen, padding=18)
-        self.page.place(relx=.07, rely=.13, relwidth=.86, relheight=.72)
-        header = ttk.Frame(self.page)
-        header.pack(fill="x", pady=(0, 12))
-        ttk.Label(header, text=title, font=("", 16, "bold")).pack(side="left")
-        ttk.Button(header, text="返回", command=self.home).pack(side="right")
-        return self.page
-
-    def menu(self):
-        from tkinter import ttk
-        page = self.show_page("设备菜单")
-        for name, action in (("AI 对话", self.primary), ("通讯录", lambda: self.contacts("call")),
-                             ("多人对讲", self.room_menu), ("命令帮助", lambda: self.send("help"))):
-            ttk.Button(page, text=name, command=action).pack(fill="x", pady=3)
-
-    def contacts(self, command):
-        from tkinter import ttk
-        page = self.show_page("通讯录")
-        ttk.Label(page, text="正在读取联系人…").pack()
-        self.contacts_requested = self.send(command)
-
-    def show_contacts(self, contacts):
-        import tkinter as tk
-        from tkinter import ttk
-        page = self.show_page("通讯录")
-        if not contacts:
-            ttk.Label(page, text="暂无联系人，请在设备页添加。").pack()
-            return
-        names = tk.Listbox(page, height=5, exportselection=False)
-        for item in contacts:
-            names.insert("end", item["name"])
-        names.pack(fill="both", expand=True)
-        names.selection_set(0)
-        def dial(mode):
-            selected = names.curselection()
-            if selected:
-                target = contacts[selected[0]]["target"]
-                if target and not any(c.isspace() for c in target):
-                    self.send(f"call {target} {mode}")
-                    self.home()
-        row = ttk.Frame(page)
-        row.pack(fill="x")
-        for mode, label in (("audio", "语音呼叫"), ("video", "视频呼叫")):
-            ttk.Button(row, text=label, command=lambda value=mode: dial(value)).pack(side="left")
-
-    def room_menu(self):
-        from tkinter import ttk
-        from tkinter.simpledialog import askstring
-        page = self.show_page("多人对讲")
-        def join():
-            code = askstring("加入房间", "六位房间号", parent=self.root)
-            if code and re.fullmatch(r"[0-9]{6}", code):
-                self.send("room-join " + code)
-        for label, action in (("创建房间", lambda: self.send("room create")),
-                              ("加入房间", join), ("退出房间", lambda: self.send("room-leave"))):
-            ttk.Button(page, text=label, command=action).pack(fill="x", pady=2)
-        talk = ttk.Button(page, text="按住说话")
-        talk.pack(fill="x", pady=3)
-        talk.bind("<ButtonPress-1>", lambda _: self.send("room-talk-start"))
-        talk.bind("<ButtonRelease-1>", lambda _: self.send("room-talk-stop"))
-        self.send("room-status")
-
-    def choose_file(self, option):
-        from tkinter import filedialog, messagebox
-        path = filedialog.askopenfilename(parent=self.root, title="选择与启动编码格式匹配的素材")
-        if not path or self.restart_pending:
-            return
-        if self.process.poll() is None:
-            if not messagebox.askokcancel("应用素材", "重新启动设备以使用所选文件？", parent=self.root):
-                return
-            self.restart_pending = True
-        # argparse uses the last occurrence, including when the first came from the shell.
-        self.args.extend([option, path])
-        if not self.worker_finished:
-            self.restart_pending = True
-        if self.restart_pending:
-            self.stop_worker()
-        else:
-            self.start()
-
-    def draw(self):
-        c = self.screen
-        c.delete("all")
-        w, h = c.winfo_width(), c.winfo_height()
-        def shell(left, top, right, bottom, radius, color):
-            c.create_polygon(left+radius, top, right-radius, top, right, top, right, top+radius,
-                             right, bottom-radius, right, bottom, right-radius, bottom,
-                             left+radius, bottom, left, bottom, left, bottom-radius,
-                             left, top+radius, left, top, smooth=True, splinesteps=18,
-                             fill=color, outline="")
-        # Keep the enclosure proportions on large displays.
-        for x in range(8, w, 20):
-            for y in range(8, h, 20):
-                c.create_line(x,y,x+1,y,fill="#bacbc2")
-        width = min(w-30, (h-20)*.94, 460)
-        height = width / .94
-        left, top = (w-width)/2, (h-height)/2
-        def x(f): return left + f*width
-        def y(f): return top + f*height
-        shell(x(.015),y(.016),x(1.008),y(1.013),42,"#c3d1ca")
-        shell(left,top,x(1),y(1),42,"#34494b")
-        shell(x(.012),y(.009),x(.988),y(.987),40,"#223638")
-        shell(x(.047),y(.075),x(.953),y(.857),30,"#091f24")
-        c.create_oval(x(.49)-3,y(.039)-3,x(.49)+3,y(.039)+3,fill="#738e90",outline="#172b30")
-        c.create_text(x(.5),y(.928),text="X I A O T A I",font=("",10,"bold"),fill="#a3b6b1")
-        c.create_text(x(.095),y(.13),anchor="w",text="◉ 小钛",fill="#99dec9",font=("",12,"bold"))
-        c.create_text(x(.905),y(.13),anchor="e",text="设备绑定" if self.code else self.status,
-                      fill="#aac6bd",font=("",10))
-        if self.code:
-            c.create_text(x(.5),y(.32),text="设备验证码",fill="#e5f3ee",font=("",19,"bold"))
-            for index, digit in enumerate(self.code[:6]):
-                pos = .105 + index*.135
-                shell(x(pos),y(.425),x(pos+.115),y(.60),8,"#254448")
-                c.create_text(x(pos+.0575),y(.51),text=digit,fill="#d1f8df",font=("Courier",26,"bold"))
-            hint = "在设备页选择「添加设备」"
-        else:
-            for pos in (.34, .66):
-                shell(x(pos-.092),y(.37),x(pos+.092),y(.52),26,"#c2f2df")
-                shell(x(pos-.008),y(.405),x(pos+.033),y(.492),9,"#16373b")
-            c.create_arc(x(.445),y(.536),x(.555),y(.608),start=205,extent=130,
-                         style="arc",width=3,outline="#a8d6c8")
-            hint = "点屏幕接听" if self.pending else "点屏幕结束会话" if self.owner else "点屏幕开始 AI 对话"
-            if not self.online:
-                hint = "请查看设备消息"
-        c.create_text(x(.5),y(.736),text=hint,fill="#b4ccc2")
-        self.video_center = (x(.5), y(.45))
-        self.video_bounds = (x(.055), y(.19), x(.945), y(.71))
-        self.draw_video()
-
-    def draw_video(self):
-        self.screen.delete("remote_video")
-        if self.video_image is not None and self.owner == "voip":
-            self.screen.create_rectangle(*self.video_bounds, fill="#091f24", outline="", tags="remote_video")
-            self.screen.create_image(*self.video_center, image=self.video_image, tags="remote_video")
-
-    def poll_video(self):
-        import tkinter as tk
-        try:
-            stamp = self.video_path.stat().st_mtime_ns if self.owner == "voip" else None
-        except FileNotFoundError:
-            stamp = None
-        if stamp == self.video_stamp:
-            return
-        try:
-            self.video_image = tk.PhotoImage(file=str(self.video_path)) if stamp else None
-        except tk.TclError:
-            return
-        self.video_stamp = stamp
-        self.draw_video()
-
-    def start(self):
-        if not self.worker_finished:
-            return
-        self.worker_finished = False
-        self.clear_audio()
-        self.home()
-        self.online = self.muted = False
-        self.volume = self.last_volume = 100
-        self.owner = self.pending = self.code = ""
-        self.status = "正在启动"
-        self.refresh()
-        self.restart.state(["disabled"])
-        self.process = subprocess.Popen(
-            _worker_command(self.args),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace", bufsize=1,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            env={**os.environ, WORKER_ENV: "1", FRAME_ENV: str(self.video_path), "PYTHONIOENCODING": "utf-8"})
-        def read(process):
-            with process.stdout:
-                for line in process.stdout:
-                    self.messages.put(line.rstrip())
-            self.messages.put(process.wait())
-        threading.Thread(target=read, args=(self.process,), daemon=True).start()
-
-    def refresh(self):
-        self.connection.set("●  在线" if self.online else "◌  " + self.status)
-        if self.code:
-            self.controls.pack_forget()
-            self.pair_panel.pack(fill="x")
-            self.heading.set("绑定到你的账号")
-            if not self.file_media:
-                self.replay.pack(fill="x")
-                self.replay.state(["!disabled" if self.binding_pcm and not self.playing else "disabled"])
-        else:
-            self.pair_panel.pack_forget()
-            self.controls.pack(fill="x")
-            self.heading.set("设备控制")
-        for button in self.buttons:
-            button.state(["!disabled" if self.online else "disabled"])
-        self.entry.state(["!disabled" if self.online else "disabled"])
-        self.primary_key.configure(text="接听" if self.pending else "结束会话" if self.owner else "AI 对话")
-        self.end_key.configure(text="拒接" if self.pending else "挂断")
-        if not self.file_media:
-            self.mic_button.configure(text="开启麦克风" if self.muted else "关闭麦克风")
-            self.speaker_button.configure(text="恢复声音" if not self.volume else "扬声器静音")
-            self.sound.set(f"扬声器音量　{self.volume}%")
-        self.draw()
-
-    def send(self, command):
-        if not self.online or not command.strip():
-            return False
-        try:
-            self.process.stdin.write(command.strip() + "\n")
-            self.process.stdin.flush()
-            return True
-        except (BrokenPipeError, OSError, ValueError):
-            return False
-
-    def submit(self):
-        if not self.details_open:
-            self.toggle_log()
-        if self.send(self.entry.get()):
-            self.entry.delete(0, "end")
-
-    def primary(self):
-        self.home()
-        if self.pending:
-            self.send("call-answer")
-        elif self.owner:
-            self.end()
-        elif not self.muted:
-            self.send("ai-start")
-        elif self.online:
-            self.append("麦克风已关闭，请先开启麦克风。")
-
-    def end(self):
-        self.send("reject" if self.pending else "room-leave" if self.owner == "room" else
-                  "ai-stop" if self.owner == "ai" else "call-hangup")
-
-    def toggle_mic(self):
-        self.send("mic on" if self.muted else "mic off")
-
-    def set_volume(self, volume):
-        self.send(f"volume {volume}")
-
-    def toggle_speaker(self):
-        if self.volume:
-            self.last_volume = self.volume
-        self.set_volume(0 if self.volume else self.last_volume)
-
-    def append(self, line):
-        self.log.configure(state="normal")
-        self.log.insert("end", line + "\n")
-        if int(self.log.index("end-1c").split(".")[0]) > 400:
-            self.log.delete("1.0", "51.0")
-        self.log.see("end")
-        self.log.configure(state="disabled")
-
-    def poll(self):
-        for _ in range(96):
-            try:
-                line = self.messages.get_nowait()
-            except queue.Empty:
-                break
-            if isinstance(line, tuple):
-                cancel, message = line
-                if cancel is self.play_cancel and not cancel.is_set():
-                    self.playing = False
-                    self.voice_note.set(message)
-                    self.refresh()
-            elif isinstance(line, int):
-                self.clear_audio()
-                if line and not self.details_open:
-                    self.toggle_log()
-                self.video_path.unlink(missing_ok=True)
-                self.owner = ""
-                self.worker_finished = True
-                self.home()
-                self.process.stdin.close()
-                self.status = "设备已停止" if line == 0 else "启动或运行失败"
-                self.online = False
-                self.code = ""
-                self.refresh()
-                self.restart.state(["!disabled"])
-                if self.restart_pending and not self.closing:
-                    self.restart_pending = False
-                    self.start()
-            elif line.startswith(PREFIX):
-                try:
-                    self.event(json.loads(line[len(PREFIX):]))
-                except (ValueError, TypeError):
-                    self.append(ANSI.sub("", line))
-            else:
-                self.append(ANSI.sub("", line))
-        if not self.closing:
-            self.poll_video()
-            self.poll_timer = self.root.after(50, self.poll)
-
-    def event(self, data):
-        if "contacts" in data and self.online and self.contacts_requested:
-            self.show_contacts(data["contacts"])
-        if "binding" in data:
-            self.clear_audio()
-            self.code = data["binding"]
-            self.status = "等待绑定" if self.code else "正在连接"
-            if self.code and not self.file_media:
-                self.voice_note.set("正在获取验证码语音…")
-        if self.code and data.get("code") == self.code and not self.file_media:
-            if "binding_error" in data:
-                self.voice_note.set(data["binding_error"])
-            elif "binding_audio" in data:
-                self.binding_pcm = base64.b64decode(data["binding_audio"], validate=True)
-                self.binding_speaker = data["speaker"]
-                self.play_code()
-        if "media" in data:
-            m = data["media"]
-            title = "模拟音视频文件" if self.file_media else "电脑外设"
-            video = m["video"]
-            if video.startswith("camera://"):
-                video = "摄像头 " + video.removeprefix("camera://")
-            self.media.set(f"{title}\n音频　{Path(m['audio']).name}\n视频　{Path(video).name or '纯音频'}")
-        if "online" in data:
-            self.clear_audio()
-            self.online = data["online"]
-            self.code = ""
-        if "session" in data:
-            self.pending, self.owner = data["session"]
-            if self.pending:
-                self.home()
-        if "online" in data or (self.online and "session" in data):
-            self.status = ("等待重新连接" if not self.online else
-                           SESSIONS.get(self.pending, "") + "来电" if self.pending else
-                           SESSIONS.get(self.owner, "安静待机"))
-        if "muted" in data:
-            self.muted = data["muted"]
-        if "volume" in data:
-            self.volume = data["volume"]
-        self.refresh()
-
-    def close(self):
-        if self.closing:
-            return
-        self.closing = True
-        self.clear_audio()
-        self.root.after_cancel(self.poll_timer)
-        self.root.withdraw()
-        self.stop_worker()
-        def finish():
-            if self.process.poll() is not None:
-                if self.stop_timer is not None:
-                    self.root.after_cancel(self.stop_timer)
-                self.video_dir.cleanup()
-                self.root.destroy()
-            else:
-                self.root.after(100, finish)
-        finish()
-
-    def stop_worker(self):
-        worker = self.process
-        if worker.poll() is not None:
-            return
-        try:
-            worker.stdin.write("exit\n")
-            worker.stdin.flush()
-        except (OSError, ValueError):
-            pass
-        def force_if_stuck():
-            if worker.poll() is None:
-                worker.kill()
-        self.stop_timer = self.root.after(5000, force_if_stuck)
+INCOMING_CALLS = {"voip": "微信来电", "call": "设备来电"}
+ROOM_ERRORS = {
+    40300: "设备未绑定或没有权限，请检查绑定状态。",
+    40320: "房间密码错误。",
+    40400: "房间不存在或已关闭。",
+    40920: "房间已满。",
+    40923: "设备已在房间中，请先退出当前房间。",
+}
 
 
 def _worker_command(args):
@@ -572,28 +65,534 @@ def _worker_command(args):
             str(Path(__file__).with_name("device_sim_main.py")), *args]
 
 
-class DesktopUnavailable(Exception):
-    """Tk is missing or cannot connect to the display."""
+class DeviceController(QObject):
+    changed = Signal()
+    logChanged = Signal()
+    showLog = Signal()
+    playbackFinished = Signal(object, str)
+    ringtoneError = Signal(str)
+    quitRequested = Signal()
+
+    def __init__(self, args, language):
+        super().__init__()
+        self.args = list(args)
+        self.tr = translator(language)
+        self.file_media = sys.platform.startswith("linux") or "--file-media" in args
+        self._state = dict(online=False, status=self.tr("正在启动"), page="home",
+                           pending="", owner="", binding="", code="", remaining=-1,
+                           fileMedia=self.file_media, audio="", video="", muted=False,
+                           volume=100, contacts=[], contactKind="", contactsReady=False,
+                           roomFeedback="", voiceNote="", canReplay=False, preview="",
+                           running=False, stopping=False, aiCaption="", ringing="", callerName="",
+                           callFeedback="", callFeedbackDetail="")
+        self._logs = deque(maxlen=400)
+        self._lines = b""
+        self._expiry = None
+        self._caption = None
+        self._last_volume = 100
+        self._talking = False
+        self._restart_pending = self._closing = False
+        self._binding_pcm = b""
+        self._speaker = None
+        self._ring_speaker = None
+        self._ring_cancel = threading.Event()
+        self._ring_output = threading.Lock()
+        self.ringtoneError.connect(self._append)
+        self._play_cancel = threading.Event()
+        self.playbackFinished.connect(self._on_playback_finished)
+
+        self._video_dir = tempfile.TemporaryDirectory(prefix="xiaotai-video-")
+        self.video_path = Path(self._video_dir.name) / "frame.png"
+        self._process = QProcess(self)
+        self._process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self._process.readyReadStandardOutput.connect(self._read_worker)
+        self._process.finished.connect(self._worker_finished)
+        self._process.errorOccurred.connect(self._worker_error)
+        self._stop_timer = QTimer(self, singleShot=True, interval=5000)
+        self._stop_timer.timeout.connect(self._process.kill)
+        self._timer = QTimer(self, interval=50)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    @Property("QVariantMap", notify=changed)
+    def state(self):
+        return self._state
+
+    @Property(str, notify=logChanged)
+    def logs(self):
+        return "\n".join(self._logs)
+
+    @Property(QUrl, constant=True)
+    def appIcon(self):
+        return QUrl.fromLocalFile(str(APP_ICON))
+
+    @Property(QUrl, constant=True)
+    def wechatQr(self):
+        return QUrl.fromLocalFile(str(ASSETS / "wx_xiaotai.png"))
+
+    @Slot(str, result=str)
+    def text(self, message):
+        return self.tr(message)
+
+    def _set(self, **fields):
+        if any(self._state[key] != value for key, value in fields.items()):
+            self._state.update(fields)
+            self.changed.emit()
+
+    def _append(self, message):
+        self._logs.append(message)
+        self.logChanged.emit()
+
+    def start(self, rebinding=False):
+        self._lines = b""
+        self._set_ringing("")
+        self._ring_speaker = None
+        self._cancel_playback()
+        self._update_ai_caption(None)
+        self._expiry = None
+        self._last_volume = 100
+        self._set(online=False, pending="", owner="", page="home", binding="fetching" if rebinding else "",
+                  code="", remaining=-1, muted=False, volume=100, contacts=[], contactsReady=False,
+                  roomFeedback="", preview="", audio="", video="", running=True, stopping=False,
+                  callFeedback="", callFeedbackDetail="",
+                  status=self.tr("等待绑定" if rebinding else "正在启动"))
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert(WORKER_ENV, "1")
+        environment.insert(FRAME_ENV, str(self.video_path))
+        environment.insert("PYTHONIOENCODING", "utf-8")
+        self._process.setProcessEnvironment(environment)
+        program, *args = _worker_command(self.args)
+        self._process.start(program, args)
+
+    def _read_worker(self, final=False):
+        output = self._lines + bytes(self._process.readAllStandardOutput())
+        lines = re.split(rb"[\r\n]+", output)
+        self._lines = b"" if final else lines.pop()
+        for raw in lines:
+            if not raw:
+                continue
+            line = raw.decode("utf-8", errors="replace")
+            if line.startswith(PREFIX):
+                try:
+                    message = json.loads(line[len(PREFIX):])
+                    if not isinstance(message, dict):
+                        raise ValueError("Expected an object")
+                    self._event(message)
+                except (ValueError, TypeError, KeyError):
+                    self._append(self.tr("收到无法读取的设备状态。"))
+            else:
+                self._append(ANSI.sub("", line))
+
+    def _worker_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._append(self._process.errorString())
+            self._worker_finished(1)
+
+    def _worker_finished(self, exit_code, *_):
+        self._read_worker(final=True)
+        self._stop_timer.stop()
+        self._set_ringing("")
+        self._cancel_playback()
+        self._update_ai_caption(None)
+        self._talking = False
+        self.video_path.unlink(missing_ok=True)
+        self._expiry = None
+        if self._closing:
+            self.quitRequested.emit()
+        elif self._restart_pending:
+            self._restart_pending = False
+            self.start(rebinding=self._state["binding"] == "fetching")
+        else:
+            self._set(running=False, stopping=False, online=False, owner="", pending="", page="home",
+                      binding="", code="", remaining=-1, preview="",
+                      status=self.tr("启动或运行失败" if exit_code else "设备已停止"))
+            if exit_code:
+                self.showLog.emit()
+
+    def _write(self, command):
+        return self._process.write((command + "\n").encode("utf-8")) >= 0
+
+    @Slot(str, result=bool)
+    def send(self, command):
+        command = command.strip()
+        return bool(self._state["online"] and command and "\n" not in command and "\r" not in command
+                    and self._write(command))
+
+    def _stop(self):
+        self._set_ringing("")
+        self._set(stopping=True, online=False)
+        self._write("exit")
+        self._stop_timer.start()
+
+    @Slot()
+    def restart(self):
+        if self._state["stopping"]:
+            return
+        if self._state["running"]:
+            self.setTalk(False)
+            self._restart_pending = True
+            self._stop()
+        else:
+            self.start()
+
+    @Slot()
+    def close(self):
+        if self._closing:
+            return
+        self._closing = True
+        self._cancel_playback()
+        if self._state["running"]:
+            self.setTalk(False)
+            self._stop()
+        else:
+            self.quitRequested.emit()
+
+    def dispose(self):
+        self._timer.stop()
+        self._stop_timer.stop()
+        self._closing = True
+        self._ring_cancel.set()
+        self._cancel_playback()
+        if self._process.state() != QProcess.ProcessState.NotRunning:
+            self._process.kill()
+            self._process.waitForFinished(5000)
+        self._video_dir.cleanup()
+
+    @Slot()
+    def openDevices(self):
+        QDesktopServices.openUrl(QUrl("https://xiaotai.chat/devices"))
+
+    @Slot(str, QUrl)
+    def useMedia(self, kind, url):
+        path = url.toLocalFile()
+        if not path or self._state["stopping"]:
+            return
+        option = "--up-audio-file" if kind == "audio" else "--up-video-file"
+        self.args.extend([option, path])
+        self.restart()
+
+    @Slot()
+    def home(self):
+        self.setTalk(False)
+        self._set(page="home")
+
+    @Slot()
+    def showMenu(self):
+        if self._state["online"]:
+            self.home()
+            self._set(page="menu")
+
+    @Slot(str)
+    def showContacts(self, kind):
+        if kind in ("call", "wxcall") and self.send(kind):
+            self.home()
+            self._set(page="contacts", contactKind=kind, contactsReady=False, contacts=[])
+
+    @Slot(int, str)
+    def dial(self, index, mode):
+        contacts = self._state["contacts"]
+        if 0 <= index < len(contacts) and mode in ("audio", "video"):
+            target = contacts[index]["target"]
+            if target and not any(c.isspace() for c in target) and self.send(f"call {target} {mode}"):
+                self.dismissCallFeedback()
+                self.home()
+
+    @Slot()
+    def dismissCallFeedback(self):
+        self._set(callFeedback="", callFeedbackDetail="")
+
+    @Slot()
+    def showRoom(self):
+        if self.send("room-status"):
+            self.home()
+            self._set(page="room")
+
+    @Slot(str)
+    def roomOperation(self, command):
+        self._set(roomFeedback=self.tr("正在处理…" if self.send(command) else "设备尚未连接。"))
+
+    @Slot(bool)
+    def setTalk(self, pressed):
+        if pressed != self._talking and (not pressed or self._state["page"] == "room"):
+            self._talking = pressed and self.send("room-talk-start")
+            if not pressed:
+                self.send("room-talk-stop")
+
+    @Slot()
+    def primary(self):
+        self.home()
+        if self._state["pending"]:
+            self._ring_cancel.set()
+            self.send("call-answer")
+        elif self._state["owner"]:
+            self.end()
+        elif not self._state["muted"]:
+            self.send("ai-start")
+        elif self._state["online"]:
+            self._append(self.tr("麦克风已关闭，请先开启麦克风。"))
+            self.showLog.emit()
+
+    @Slot()
+    def end(self):
+        owner = self._state["owner"]
+        self._ring_cancel.set()
+        self.send("reject" if self._state["pending"] else "room-leave" if owner == "room" else
+                  "ai-stop" if owner == "ai" else "call-hangup")
+
+    @Slot()
+    def toggleMic(self):
+        self.send("mic on" if self._state["muted"] else "mic off")
+
+    @Slot(int)
+    def setVolume(self, volume):
+        self.send(f"volume {max(0, min(100, volume))}")
+
+    @Slot()
+    def toggleSpeaker(self):
+        volume = self._state["volume"]
+        if volume:
+            self._last_volume = volume
+        self.setVolume(0 if volume else self._last_volume)
+
+    def _cancel_playback(self):
+        self._play_cancel.set()
+        self._binding_pcm = b""
+        self._set(canReplay=False, voiceNote="")
+
+    @Slot()
+    def playCode(self, repetitions=1):
+        if not self._state["canReplay"]:
+            return
+        pcm, speaker = self._binding_pcm, self._speaker
+        self._play_cancel = cancel = threading.Event()
+        self._set(canReplay=False, voiceNote=self.tr("正在播报验证码…"))
+
+        def play():
+            try:
+                from desktop_sound import play_binding
+                for attempt in range(repetitions):
+                    if attempt and cancel.wait(0.5):
+                        break
+                    play_binding(pcm, speaker, cancel)
+                message = self.tr("已播报，可再次收听。")
+            except Exception:
+                message = self.tr("播放失败，请检查扬声器后重播。")
+            if not cancel.is_set():
+                self.playbackFinished.emit(cancel, message)
+
+        threading.Thread(target=play, daemon=True, name="binding-speaker").start()
+
+    @Slot(object, str)
+    def _on_playback_finished(self, cancel, message):
+        if cancel is self._play_cancel and not cancel.is_set():
+            self._set(canReplay=True, voiceNote=message)
+
+    def _update_ai_caption(self, caption):
+        if caption is None:
+            self._caption = None
+            self._set(aiCaption="")
+            return
+        group = (caption["caption_type"], caption["utterance_id"])
+        text = caption["text"][:2048]
+        if self._caption is not None and caption["mode"] == 1:
+            previous_group, previous_text, final = self._caption
+            if group == previous_group and not final:
+                text = (previous_text + text)[:2048]
+        self._caption = (group, text, caption["is_final"])
+        template = "你：{text}" if group[0] == 0 else "AI：{text}"
+        self._set(aiCaption=self.tr(template, text=text))
+
+    def _set_ringing(self, phase, caller_name=""):
+        prior = self._state["ringing"]
+        self._set(ringing=phase, callerName=caller_name)
+        if prior == phase:
+            return
+        self._ring_cancel.set()
+        if not phase:
+            return
+        self.dismissCallFeedback()
+        self.home()
+        self._ring_cancel = cancel = threading.Event()
+        speaker = self._ring_speaker
+        path = ASSETS / f"kids_watch_{phase}_tiny.wav"
+
+        def play():
+            with self._ring_output:
+                if cancel.is_set():
+                    return
+                try:
+                    from desktop_sound import play_ringtone
+                    play_ringtone(path, speaker, cancel, lambda: self._state["volume"])
+                except Exception:
+                    if not cancel.is_set():
+                        self.ringtoneError.emit(self.tr("无法播放铃声，请检查扬声器。"))
+
+        threading.Thread(target=play, daemon=True, name="call-ringtone").start()
+
+    def _event(self, data):
+        state = self._state
+        if "room_result" in data:
+            result = data["room_result"]
+            if "error" in result:
+                code = result["error"]
+                text = self.tr(ROOM_ERRORS.get(code, "房间操作失败（错误码 {code}）。"), code=code)
+            elif result["operation"] == "leave":
+                text = self.tr("已退出房间。")
+            else:
+                action = ("房间已创建，房间号 {room_code}" if result["operation"] == "create"
+                          else "正在加入房间 {room_code}")
+                text = self.tr(action, room_code=result["room_code"])
+            self._set(roomFeedback=text)
+            self._append(text)
+        if ("contacts" in data and state["online"] and state["page"] == "contacts"
+                and data.get("contacts_kind") == state["contactKind"]):
+            self._set(contacts=data["contacts"], contactsReady=True)
+        if data.get("rebind") or "binding_state" in data or "binding" in data:
+            self.home()
+            self._set_ringing("")
+            self.dismissCallFeedback()
+            self._cancel_playback()
+            self._update_ai_caption(None)
+            code = data.get("binding", "")
+            stage = "waiting" if code else data.get("binding_state", "fetching")
+            self._expiry = data.get("binding_expires_at")
+            self._set(online=False, owner="", pending="", code=code, binding=stage,
+                      remaining=-1, status=self.tr("正在连接" if stage == "complete" else "等待绑定"))
+            if data.get("rebind"):
+                self._restart_pending = True
+            if code and not self.file_media:
+                self._set(voiceNote=self.tr("正在获取验证码语音…"))
+            self._update_countdown()
+        if state["code"] and data.get("code") == state["code"] and not self.file_media:
+            if "binding_error" in data:
+                self._set(voiceNote=self.tr("无法播报验证码，请使用屏幕上的数字。"))
+                self._append(data["binding_error"])
+            elif "binding_audio" in data:
+                self._binding_pcm = base64.b64decode(data["binding_audio"], validate=True)
+                self._speaker = data["speaker"]
+                self._set(canReplay=True)
+                self.playCode(repetitions=3)
+        if "media" in data:
+            audio, video = data["media"]["audio"], data["media"]["video"]
+            if video.startswith("camera://"):
+                video_label = self.tr("摄像头 {index}", index=video.removeprefix("camera://"))
+            else:
+                video_label = Path(video).name or self.tr("纯音频")
+            self._set(audio=self.tr("麦克风") if audio is None else Path(audio).name, video=video_label)
+        if "online" in data and not state["stopping"]:
+            self._set(online=bool(data["online"]))
+            if state["online"]:
+                self._cancel_playback()
+                self._expiry = None
+                self._set(code="", binding="", remaining=-1)
+            else:
+                self._talking = False
+                self._set_ringing("")
+                self._update_ai_caption(None)
+        if "session" in data and not state["binding"]:
+            pending, owner = data["session"]
+            if pending:
+                self.home()
+            if state["owner"] == "ai" and owner != "ai":
+                self._update_ai_caption(None)
+            self._set(pending=pending, owner=owner)
+        if "ringtone_speaker" in data:
+            self._ring_speaker = data["ringtone_speaker"]
+        if "ringing" in data and state["online"]:
+            self._set_ringing(data["ringing"], data.get("caller_name", ""))
+        if "call_error" in data and state["online"] and not state["binding"]:
+            error = data["call_error"]
+            if isinstance(error, str) and error in CALL_ERRORS:
+                title, detail = CALL_ERRORS[error]
+                self._set(callFeedback=self.tr(title), callFeedbackDetail=self.tr(detail) if detail else "")
+        if "ai_caption" in data and state["online"]:
+            self._update_ai_caption(data["ai_caption"])
+        if not state["binding"] and ("online" in data or (state["online"] and "session" in data)):
+            message = ("等待重新连接" if not state["online"] else
+                       INCOMING_CALLS.get(state["pending"], "来电") if state["pending"] else
+                       SESSIONS.get(state["owner"], "安静待机"))
+            self._set(status=self.tr(message))
+        self._set(**{key: data[key] for key in ("muted", "volume") if key in data})
+
+    def _update_countdown(self):
+        if self._expiry is None:
+            return
+        remaining = max(0, math.ceil(self._expiry - time.time()))
+        if remaining:
+            self._set(remaining=remaining)
+        else:
+            self._expiry = None
+            self._cancel_playback()
+            self._set(binding="refreshing", code="", remaining=0)
+
+    def _tick(self):
+        self._update_countdown()
+        preview = ""
+        if self._state["owner"] == "voip":
+            try:
+                preview = f"image://preview/{self.video_path.stat().st_mtime_ns}"
+            except FileNotFoundError:
+                pass
+        self._set(preview=preview)
+
+
+class PreviewProvider(QQuickImageProvider):
+    def __init__(self, path):
+        super().__init__(QQuickImageProvider.ImageType.Image)
+        self.path = str(path)
+
+    def requestImage(self, _id, size, requested_size):
+        frame = QImage(self.path)
+        if size is not None:
+            size.setWidth(frame.width())
+            size.setHeight(frame.height())
+        return frame
+
+
+def _open_window(controller):
+    QGuiApplication.setWindowIcon(QIcon(str(APP_ICON)))
+    engine = QQmlApplicationEngine()
+    engine.addImageProvider("preview", PreviewProvider(controller.video_path))
+    engine.setInitialProperties({"device": controller})
+    engine.load(QUrl.fromLocalFile(str(Path(__file__).with_name("desktop_qml") / "Main.qml")))
+    if not engine.rootObjects():
+        raise DesktopUnavailable(controller.tr("无法加载 Qt 界面。"))
+    return engine
 
 
 def launch(args):
+    if (sys.platform.startswith("linux")
+            and not any(os.getenv(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"))):
+        raise DesktopUnavailable(translator(desktop_language())("当前没有可用的图形显示。"))
+    app = QGuiApplication([sys.argv[0]])
+    app.setQuitOnLastWindowClosed(False)
+    controller = DeviceController(args, desktop_language())
+    controller.quitRequested.connect(app.quit)
     try:
-        import tkinter as tk
-    except ImportError as exc:
-        raise DesktopUnavailable("缺少 Tk 图形组件，请安装与当前 Python 匹配的 Tk。") from exc
-    if sys.platform == "darwin" and tk.TkVersion < 8.6:
-        raise DesktopUnavailable(
-            f"macOS 桌面窗口需要 Tk 8.6 或更新版本，当前为 Tk {tk.TkVersion}。"
-            "请安装 python.org 的 Python 3.10–3.14，并用新解释器创建虚拟环境。"
-        )
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:
-        raise DesktopUnavailable(f"无法打开图形窗口：{exc}") from exc
-    window = DeviceWindow(root, args)
-    try:
-        root.mainloop()
+        engine = _open_window(controller)
+        window = engine.rootObjects()[0]
+        try:
+            controller.start()
+            return app.exec()
+        finally:
+            del window, engine
     finally:
-        if window.process.poll() is None:
-            window.process.terminate()
-            window.process.wait()
+        controller.dispose()
+
+
+def smoke_test():
+    """Load and render the bundled Qt Quick UI without starting a device."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault("QT_QUICK_BACKEND", "software")
+    app = QGuiApplication([sys.argv[0]])
+    controller = DeviceController([], "en")
+    try:
+        engine = _open_window(controller)
+        try:
+            app.processEvents()
+            if engine.rootObjects()[0].grabWindow().isNull():
+                raise DesktopUnavailable("Qt Quick did not render the desktop window")
+        finally:
+            del engine
+    finally:
+        controller.dispose()

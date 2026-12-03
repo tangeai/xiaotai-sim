@@ -14,6 +14,8 @@ import threading
 import time
 
 from camera_video_source import describe_video_source, is_camera_source
+from desktop_events import emit
+from media_formats import DEFAULT_AI_DOWN_AUDIO_FORMAT
 from media_source import FileMediaSource
 from rtc_ai_session import AiCallState
 from rtc_call_session import CallState
@@ -372,14 +374,14 @@ class DeviceRtcRuntime:
         generation = self._activate_runtime(
             SessionKind.STREAM, ServiceKind.STREAM)
         try:
-            self.stream.configure_talkback(
+            echo = self.stream.configure_talkback(
                 True, c.down_media_dir, c.device_id,
                 playback=c.hardware_audio)
             self.stream.start_service(
                 lambda: FileMediaSource(
                     c.up_video_file, c.up_audio_file,
                     audio_format=c.up_audio_format,
-                    video_format=c.up_video_format, hardware_audio=c.hardware_audio),
+                    video_format=c.up_video_format, hardware_audio=c.hardware_audio, echo=echo),
             )
         except BaseException:
             self._deactivate_runtime(
@@ -456,7 +458,10 @@ class DeviceRtcRuntime:
 
     def _stop_ai(self) -> None:
         self._deactivate_runtime(SessionKind.AI, ServiceKind.AI)
-        self.ai_module.stop_service()
+        try:
+            self.ai_module.stop_service()
+        finally:
+            emit(ai_caption=None)
 
     def _start_call(self) -> None:
         c = self.config
@@ -560,7 +565,7 @@ class DeviceRtcRuntime:
 
     @staticmethod
     def _resolve_ai_defaults(config: RuntimeConfig) -> tuple[str, str, str]:
-        """AI overrides are independent; omitted values retain shared defaults."""
+        """Resolve AI media independently of the shared downlink format."""
         return (config.ai_up_audio_file or config.up_audio_file,
                 config.ai_up_audio_format or config.up_audio_format,
-                config.ai_down_audio_format or config.down_audio_format)
+                config.ai_down_audio_format or DEFAULT_AI_DOWN_AUDIO_FORMAT)

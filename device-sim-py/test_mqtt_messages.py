@@ -11,6 +11,17 @@ INVALID = [b'\xff', b'[]', b'null', b'1', b'{', b'{"type":[]}',
 
 
 class MqttMessageTests(unittest.TestCase):
+    def test_unbind_notifies_desktop_before_worker_exits(self):
+        client, stop = mock.Mock(), threading.Event()
+        client.loop_start.side_effect = lambda: client.on_message(
+            client, None, SimpleNamespace(topic='device/sn_test/cmd', payload=b'{"type":"unbind"}'))
+        with mock.patch.object(device_flow, '_new_mqtt_client', return_value=client), \
+                mock.patch('desktop_events.emit') as emit:
+            device_flow.connect_mqtt_blocking('localhost', 1883, 'test', 'test',
+                                              mock.Mock(), stop, False)
+        emit.assert_called_once_with(rebind=True)
+        client.disconnect.assert_called_once()
+
     def test_permanent_connection_keeps_dispatching_after_invalid_messages(self):
         client, handler, stop = mock.Mock(), mock.Mock(), threading.Event()
         def deliver():

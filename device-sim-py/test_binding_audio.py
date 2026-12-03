@@ -1,4 +1,6 @@
+import base64
 import io
+import json
 import threading
 import unittest
 from contextlib import redirect_stdout
@@ -9,6 +11,36 @@ import device_sim_main
 
 
 class BindingAudioTests(unittest.TestCase):
+    def test_desktop_refreshes_expired_binding_code_and_keeps_device_identity(self):
+        args = SimpleNamespace(mac="test", device_id="", device_key="", with_mic=False,
+                               creds_file="", timeout=190)
+
+        def report(code, expiry):
+            claims = base64.urlsafe_b64encode(json.dumps({"exp": expiry}).encode()).decode()
+            return {"code": code, "temp_token": f"header.{claims}.signature", "temp_client_id": "test"}
+
+        with patch.dict("os.environ", {device_sim_main.WORKER_ENV: "1"}), \
+                patch.object(device_sim_main, "emit") as emit, \
+                patch.object(device_sim_main, "report_device",
+                             side_effect=[report("000001", 110), report("000002", 300)]) as request, \
+                patch.object(device_sim_main, "connect_temp_mqtt",
+                             side_effect=[device_sim_main.BindingTimeout, {}]) as mqtt, \
+                patch.object(device_sim_main.time, "time", side_effect=[100.2, 111.1]), \
+                patch.object(device_sim_main.time, "sleep"), redirect_stdout(io.StringIO()):
+            credentials = device_sim_main._bind_via_scan(
+                args, "https://example.test", "localhost", 1883, False, "test-device", "test-key")
+
+        self.assertEqual(credentials, ("test-device", "test-key"))
+        self.assertEqual([call.args[2:] for call in request.call_args_list], [credentials, credentials])
+        self.assertEqual([call.kwargs["timeout_sec"] for call in mqtt.call_args_list], [10, 189])
+        self.assertEqual([call.kwargs for call in emit.call_args_list], [
+            {"binding_state": "fetching"},
+            {"binding": "000001", "binding_expires_at": 110},
+            {"binding_state": "refreshing"},
+            {"binding": "000002", "binding_expires_at": 300},
+            {"binding_state": "complete"},
+        ])
+
     def bind(self, file_mode):
         args = SimpleNamespace(mac="test", device_id="", device_key="", with_mic=not file_mode,
                                creds_file="", timeout=1)

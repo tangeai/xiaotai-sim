@@ -41,6 +41,11 @@ def _library(name):
                 # Load only the packaged C ABI, without importing another binding
                 # layer that would share and mutate ctypes function signatures.
                 candidates.insert(0, package.locate_file('opuslib_next/_native/opus.dll'))
+        elif name == 'opus' and sys.platform == 'darwin':
+            if getattr(sys, 'frozen', False):
+                candidates.insert(0, Path(sys._MEIPASS) / 'codecs' / 'libopus.0.dylib')
+            else:
+                candidates.append(Path('/opt/homebrew/lib/libopus.0.dylib'))
     for path in candidates:
         try:
             return C.CDLL(str(path))
@@ -50,6 +55,9 @@ def _library(name):
         raise RuntimeError('AI Opus 库不可用；请使用启动模拟器的 Python 执行 '
                            'python -m pip install -r requirements-audio.txt；'
                            '需要 Windows x64 Python，或设置 AI_CODEC_LIBRARY_DIR（见 README）')
+    if name == 'opus' and sys.platform == 'darwin' and not directory:
+        raise RuntimeError('AI Opus 库不可用；从源码运行请执行 brew install opus，'
+                           '或设置 AI_CODEC_LIBRARY_DIR（见 README）')
     raise RuntimeError(f'AI 音频缺少原生库 {name}；请安装匹配进程架构的库，'
                        '或设置 AI_CODEC_LIBRARY_DIR（见 README）')
 

@@ -54,7 +54,7 @@ class FileMediaSource(MediaSource):
 
     def __init__(self, video_path: str, audio_path: str,
                  audio_format: str = "alaw_8khz",
-                 video_format: str = "h264", hardware_audio: bool = False) -> None:
+                 video_format: str = "h264", hardware_audio: bool = False, echo=None) -> None:
         self._audio_format = AUDIO_FORMATS[audio_format]
         self._video_format = VIDEO_FORMATS[video_format] if video_path else None
         self._video_is_file = bool(video_path and not is_camera_source(video_path))
@@ -63,7 +63,7 @@ class FileMediaSource(MediaSource):
         self._mic = None
         if hardware_audio:
             from room_audio import RoomAudio
-            self._mic = RoomAudio(audio_format, audio_format)
+            self._mic = RoomAudio(audio_format, audio_format, echo=echo)
         try:
             self._audio_reader = None if hardware_audio else AudioFileReader(
                 audio_path, audio_format, DEFAULT_AUDIO_PKT_MS)

@@ -1,6 +1,7 @@
 """Process-wide PCM gain shared by local microphone and speaker paths."""
 
 import audioop
+import wave
 
 muted = False
 volume = 100
@@ -16,18 +17,36 @@ def speaker_pcm(data):
 
 def play_binding(pcm, device, cancelled):
     """Play one announcement on the selected output, including native-rate devices."""
+    _play_pcm(pcm, 8000, device, cancelled)
+
+
+def play_ringtone(path, device, cancelled, volume_percent):
+    with wave.open(str(path), "rb") as source:
+        rate = source.getframerate()
+        pcm = source.readframes(source.getnframes())
+    _play_pcm(pcm, rate, device, cancelled, volume_percent)
+
+
+def _play_pcm(pcm, source_rate, device, cancelled, volume_percent=None):
     from audio_device import open_output_stream
     from recognition_capture import _resample
     if cancelled.is_set():
         return
-    stream, rate = open_output_stream(device, target_rate=8000, channels=1)
+    stream, rate = open_output_stream(device, target_rate=source_rate, channels=1)
     try:
-        data = _resample(pcm, 8000, rate, 1)
+        data = _resample(pcm, source_rate, rate, 1)
         step = max(1, rate // 50) * 2
         with stream:
-            for start in range(0, len(data), step):
-                if cancelled.is_set():
+            while not cancelled.is_set():
+                for start in range(0, len(data), step):
+                    if cancelled.is_set():
+                        stream.abort()
+                        return
+                    frame = data[start:start + step]
+                    if volume_percent is not None:
+                        frame = audioop.mul(frame, 2, volume_percent() / 100)
+                    stream.write(frame)
+                if volume_percent is None or cancelled.wait(0.35):
                     break
-                stream.write(data[start:start + step])
     finally:
         stream.close()

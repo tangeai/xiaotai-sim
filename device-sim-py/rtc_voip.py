@@ -35,6 +35,7 @@ from camera_video_source import (
     open_video_source,
 )
 from alaw import alaw_decode, alaw_encode
+from desktop_events import emit
 from media_source import VIDEO_FRAME_MS
 from media_postprocess import convert_audio_to_wav, convert_video_to_mp4
 from sdk_callback_guard import SdkCallbackGuard, join_worker_before_uninit
@@ -127,6 +128,7 @@ _audio_file_path: "str | None" = None
 _recv_file: "object | None" = None   # 接收音频文件句柄
 _recv_video_file: "object | None" = None
 _recv_audio_path = ""
+_received_audio = False
 _recv_video_path = ""
 _recv_root = ""
 _stream_thread: "threading.Thread | None" = None
@@ -139,6 +141,7 @@ _session_generation = 0
 _playback_enabled = False
 _speaker: "object | None" = None
 _mic_capture: "object | None" = None
+_audio_echo = None
 _video_file_path = ""
 _session_video_file = ""
 _video_thread: "threading.Thread | None" = None
@@ -244,7 +247,6 @@ def configure_playback(enable: bool) -> None:
             raise RuntimeError(f"设备 [{device}] 不支持音频输出")
         _speaker = SpeakerPlayback(device)
         _info(f"VoIP 扬声器播放已启用 device={device}")
-        _warn("建议降低电脑音量并使用耳机，避免回声")
     except Exception as e:
         _playback_enabled = False
         _speaker = None
@@ -252,13 +254,16 @@ def configure_playback(enable: bool) -> None:
 
 
 def configure_hardware_audio(enable: bool, fmt: str = "alaw_8khz") -> None:
-    """VoIP 使用 PC 麦克风上行、扬声器下行；主要用于 Windows 测试。"""
-    global _mic_capture
+    """VoIP 使用本机麦克风上行、扬声器下行。"""
+    global _mic_capture, _audio_echo
     if not enable:
         if _mic_capture is not None:
             _mic_capture.close()
             _mic_capture = None
         configure_playback(False)
+        if _audio_echo is not None:
+            _audio_echo.close()
+            _audio_echo = None
         return
     fmt = normalize_audio_format(fmt)
     if not supports_live_audio_capture(fmt):
@@ -270,6 +275,9 @@ def configure_hardware_audio(enable: bool, fmt: str = "alaw_8khz") -> None:
         if mic_device is None:
             raise RuntimeError("系统没有可用的麦克风输入设备")
         _mic_capture = MicCapture(mic_device)
+        from rtc_aec import create_desktop_aec
+        _audio_echo = create_desktop_aec(_info, _warn)
+        _speaker.echo = _audio_echo
         _info(f"VoIP PC 音频已启用 mic={mic_device}")
     except Exception as e:
         if _mic_capture is not None:
@@ -307,7 +315,7 @@ def start_service(device_id: str) -> None:
 
 
 def stop_service() -> None:
-    global _service_active, _speaker, _mic_capture
+    global _service_active
     if not _service_active:
         return
     _service_active = False
@@ -316,12 +324,7 @@ def stop_service() -> None:
     _callback_guard.wait_for_all()
     if _receive_work is not None:
         _receive_work.stop()
-    if _speaker is not None:
-        _speaker.close()
-        _speaker = None
-    if _mic_capture is not None:
-        _mic_capture.close()
-        _mic_capture = None
+    configure_hardware_audio(False)
     _info("VoIP 业务已停止")
 
 
@@ -363,7 +366,7 @@ def _build_callbacks() -> TIRTCCALLBACKS:
     def on_command(hconn, cmdw, data, length):
         if cmdw == 0x2000:
             hval = ctypes.cast(hconn, ctypes.c_void_p).value
-            _info(f"收到接通命令 0x2000 hconn={hval:#x}，双方对讲建立成功")
+            _info(f"收到接通命令 0x2000 hconn={hval:#x}")
             _callback_guard.defer(
                 _start_media_threads,
                 hval,
@@ -438,7 +441,7 @@ def _cancel_connect_timer() -> None:
 def _reset_session_state_locked() -> None:
     global _session_state, _active_hconn, _audio_file_path, _session_video_file
     global _stream_thread, _video_thread, _session_role, _cancel_on_connect
-    global _session_generation
+    global _session_generation, _received_audio
     _session_generation += 1
     _session_state = "IDLE"
     _media_ready.notify_all()
@@ -449,6 +452,7 @@ def _reset_session_state_locked() -> None:
     _session_video_file = ""
     _session_role = "unknown"
     _cancel_on_connect = False
+    _received_audio = False
 
 
 def _prepare_receive_files(selected_video_file: str) -> tuple[object, object | None, str, str]:
@@ -475,6 +479,9 @@ def _on_connect_ack_timeout(hconn_val: int) -> None:
     with _state_lock:
         if _active_hconn != hconn_val or _session_state != "CONNECTING":
             return
+        outgoing = _session_role == "device_caller" and not _cancel_on_connect
+    if outgoing:
+        emit(call_error="timeout")
     _warn(f"等待 0x2000 超时（{CONNECT_ACK_TIMEOUT_SEC}s）hconn={hconn_val:#x}，主动断开")
     sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
     _handle_disconnect(hconn_val)
@@ -488,7 +495,10 @@ def _on_whip_connect_timeout(generation: int) -> None:
                 or _active_hconn is not None):
             return
         _whip_connect_timer = None
+        outgoing = _session_role == "device_caller" and not _cancel_on_connect
         _reset_session_state_locked()
+    if outgoing:
+        emit(call_error="failed")
     _close_receive_files()
     _warn(
         f"等待 WHIP 连接回调超时（{WHIP_CONNECT_TIMEOUT_SEC}s），"
@@ -527,9 +537,13 @@ def _handle_disconnect(hconn_val: int):
 
 
 def _handle_audio(data: bytes):
-    global _recv_file
+    global _received_audio
     with _state_lock:
         f = _recv_file
+        first = bool(data) and not _received_audio
+        _received_audio = _received_audio or first
+    if first:
+        _info(f"收到微信下行首个音频帧 bytes={len(data)}")
     if f is not None:
         try:
             f.write(data)
@@ -602,32 +616,37 @@ def _start_media_threads(hconn_val: int) -> None:
     global _session_state, _stream_thread, _video_thread, _media_start_ms
 
     with _state_lock:
-        if _active_hconn != hconn_val or _session_state not in ("CONNECTING", "IN_CALL"):
-            _log(f"忽略媒体启动：当前活动连接已切换 hconn={hconn_val:#x}")
+        if _active_hconn != hconn_val or _session_state != "CONNECTING" or _cancel_on_connect:
+            _log(f"忽略媒体启动：连接已切换、接通或取消 hconn={hconn_val:#x}")
             return
-        if _stream_thread is not None and _stream_thread.is_alive():
-            _log(f"忽略重复媒体启动 hconn={hconn_val:#x}")
-            return
-        audio_file = _audio_file_path
-        video_file = _session_video_file
-        media_start_ms = _media_start_ms = int(time.monotonic() * 1000)
-        _session_state = "IN_CALL"
-        _media_ready.notify_all()
+        generation = _session_generation
 
-    _cancel_connect_timer()
-
-    t = threading.Thread(
-        target=_audio_stream_worker,
-        args=(hconn_val, audio_file, media_start_ms),
-        daemon=True,
-        name="voip-audio-stream",
-    )
+    conn = ctypes.c_void_p(hconn_val)
+    rc = sdk.TiRtcSubscribeAudio(conn, VOIP_AUDIO_STREAM_ID)
     with _state_lock:
-        _stream_thread = t
-    t.start()
+        if (_session_generation != generation or _active_hconn != hconn_val
+                or _session_state != "CONNECTING"):
+            return
+        _cancel_connect_timer()
+        if rc >= 0:
+            video_file = _session_video_file
+            media_start_ms = _media_start_ms = int(time.monotonic() * 1000)
+            _session_state = "IN_CALL"
+            _stream_thread = threading.Thread(
+                target=_audio_stream_worker,
+                args=(hconn_val, _audio_file_path, media_start_ms),
+                daemon=True,
+                name="voip-audio-stream",
+            )
+            _stream_thread.start()
+            _media_ready.notify_all()
+    _info(f"微信下行音频订阅 stream={VOIP_AUDIO_STREAM_ID} rc={rc}")
+    if rc < 0:
+        _warn("微信下行音频订阅失败，结束通话")
+        _schedule_disconnect_after_callback(hconn_val)
+        return
 
     if video_file:
-        conn = ctypes.c_void_p(hconn_val)
         rc = sdk.TiRtcSubscribeVideo(conn, VOIP_VIDEO_STREAM_ID)
         _info(f"微信下行视频订阅 stream={VOIP_VIDEO_STREAM_ID} rc={rc}")
         if rc >= 0:
@@ -682,6 +701,9 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
         while not _stream_stop.is_set():
             if _mic_capture is not None:
                 pcm16 = _mic_capture.read()
+                echo = _audio_echo
+                if echo is not None:
+                    pcm16 = echo.process(pcm16)
                 audio_format = AUDIO_FORMATS[_up_audio_format]
                 target_rate = audio_format.sample_rate
                 pcm_target = pcm16

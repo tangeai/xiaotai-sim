@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import tirtc_sdk as sdk
 
+DEFAULT_AI_DOWN_AUDIO_FORMAT = "opus_16khz"
+
 
 @dataclass(frozen=True)
 class AudioFormat:

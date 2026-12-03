@@ -17,7 +17,8 @@ import time
 import requests
 import rtc_voip
 import http_trace
-from call_type_policy import CallTypeError, resolve_call_type
+from call_type_policy import CallTypeError, VideoUnavailableError, resolve_call_type
+from desktop_events import emit
 from terminal_ui import print_box
 
 OUTGOING_CANCEL_ROOM_WAIT_SEC = 10.0
@@ -122,6 +123,7 @@ class VoipCallState:
         self._outgoing_generation = 0
         self._ended_outgoing_calls = {}
         self._active_room_id  = ""
+        self._active_room_outgoing = False
         self._lock = threading.Lock()
 
     def set_reject_submitter(self, submitter) -> None:
@@ -191,6 +193,7 @@ class VoipCallState:
                 self._remember_current_outgoing_ended_locked()
                 self._reset_outgoing_locked()
             _warn(f"等待对方接听超时（{OUTGOING_RING_TIMEOUT_SEC:.0f}s），已清理 VoIP 外呼状态")
+            emit(call_error="timeout")
             self._after_stop()
 
         timer = threading.Timer(OUTGOING_RING_TIMEOUT_SEC, _expire)
@@ -341,6 +344,8 @@ class VoipCallState:
                         self._reset_outgoing_locked()
                         release_owner = True
                 if release_owner:
+                    if not cancel_requested:
+                        emit(call_error="failed")
                     self._after_stop()
                 return
             if is_outgoing and not wx_user_openid:
@@ -353,6 +358,7 @@ class VoipCallState:
                 )
                 self._active_room_id  = wx_room_id
                 was_cancel_requested = self._outgoing_cancel_requested
+                self._active_room_outgoing = not was_cancel_requested
                 if is_outgoing:
                     self._reset_outgoing_locked()
             if was_cancel_requested:
@@ -371,13 +377,15 @@ class VoipCallState:
                     f"联系人={wx_user_remark or '未命名'} "
                     f"openid={wx_user_openid or '-'} room={wx_room_id}，自动接听"
                 )
-                self._begin_session(
+                started = self._begin_session(
                     wx_room_id,
                     lambda: rtc_voip.start_session(
                         peer_id, token, self._voip_audio,
                         with_video=(call_type != "audio"),
                         session_role="device_caller"),
                     consume_pending=own_outgoing_recovery)
+                if not started:
+                    emit(call_error="failed")
             return
 
         if not peer_id or not token:
@@ -392,6 +400,7 @@ class VoipCallState:
             self._pending_call.update({
                 "peer_id": peer_id, "token": token,
                 "wx_room_id": wx_room_id, "wx_server_token": wx_server_token,
+                "wx_room_type": wx_room_type,
                 "wx_payload": wx_payload_str, "wx_user_openid": wx_user_openid,
                 "wx_user_remark": wx_user_remark,
                 "wx_app_id": wx_app_id, "wx_model_id": wx_model_id,
@@ -442,6 +451,8 @@ class VoipCallState:
                 else:
                     with self._lock:
                         self._auth_list[:] = new_list
+                    from desktop_events import emit_contacts
+                    emit_contacts("wxcall", new_list)
             finally:
                 with self._lock:
                     self._callers_refreshing = False
@@ -500,6 +511,18 @@ class VoipCallState:
         with self._lock:
             return self._outgoing_call
 
+    def desktop_call_status(self, incoming):
+        with self._lock:
+            if incoming:
+                return (("incoming", self._pending_call.get("wx_user_remark", ""))
+                        if self._pending_call else ("", ""))
+            if self._outgoing_call and not self._outgoing_cancel_requested:
+                return ("outgoing", "")
+            if (self._active_room_id and self._active_room_outgoing
+                    and rtc_voip.get_state() in ("IDLE", "CONNECTING")):
+                return ("outgoing", "")
+            return ("", "")
+
     def is_active(self) -> bool:
         with self._lock:
             active = bool(self._outgoing_call or self._active_room_id)
@@ -518,6 +541,7 @@ class VoipCallState:
             if pending:
                 self._pending_call.clear()
                 self._active_room_id = pending["wx_room_id"]
+                self._active_room_outgoing = False
         if not pending:
             _warn("当前没有待确认的来电")
             return
@@ -525,7 +549,8 @@ class VoipCallState:
             pending["wx_room_id"],
             lambda: rtc_voip.start_session(
                 pending["peer_id"], pending["token"], self._voip_audio,
-                session_role="wx_caller"),
+                session_role="wx_caller",
+                with_video=False if pending.get("wx_room_type") == "voice" else None),
             consume_pending=True,
         )
         if not started:
@@ -554,6 +579,8 @@ class VoipCallState:
     def cancel(self) -> None:
         state = rtc_voip.get_state()
         if state in ("CONNECTING", "IN_CALL"):
+            with self._lock:
+                self._active_room_outgoing = False
             rtc_voip.stop_session()
             self._after_stop()
             _ok("已发送挂断信令")
@@ -592,16 +619,20 @@ class VoipCallState:
         _warn(f"对方已取消/拒接呼叫 room_id={wx_room_id}")
         cancelled_pending = False
         cancelled_active = False
+        cancelled_outgoing = False
         with self._lock:
             if self._pending_call.get("wx_room_id") == wx_room_id:
                 self._pending_call.clear()
                 self._incoming_generation += 1
                 cancelled_pending = True
             if self._active_room_id and self._active_room_id == wx_room_id:
+                cancelled_outgoing = self._active_room_outgoing
                 self._active_room_id = ""
                 self._incoming_generation += 1
                 cancelled_active = True
         state = rtc_voip.get_state()
+        if cancelled_outgoing and state in ("IDLE", "CONNECTING"):
+            emit(call_error="unanswered")
         if state in ("CONNECTING", "IN_CALL"):
             if not cancelled_active:
                 with self._lock:
@@ -634,11 +665,14 @@ class VoipCallState:
                 and wx_user_openid == outgoing_openid
             )
             if self._outgoing_call and (call_matches or openid_matches):
+                cancelled_outgoing = not self._outgoing_cancel_requested
                 self._remember_current_outgoing_ended_locked()
                 self._reset_outgoing_locked()
                 cleared_outgoing = True
         if cleared_outgoing:
             _ok("外呼已结束，清理本地等待状态")
+            if cancelled_outgoing:
+                emit(call_error="unanswered")
             self._after_stop()
 
     def do_call(self, target: dict, call_type: str | None = None) -> None:
@@ -647,13 +681,17 @@ class VoipCallState:
                 call_type, self._video_capable, subject="VoIP 呼叫")
         except CallTypeError as exc:
             _warn(str(exc))
+            if isinstance(exc, VideoUnavailableError):
+                emit(call_error="video_unavailable")
             return
         with self._lock:
             if self._outgoing_call:
                 _warn("已有外呼进行中，请等待对方接听或输入 cancel 取消")
+                emit(call_error="existing_call")
                 return
         if rtc_voip.is_active():
             _warn(f"当前通话中（state={rtc_voip.get_state()}），不能发起新呼叫")
+            emit(call_error="existing_call")
             return
         headers = {"Authorization": f"Bearer {self._mqtt_token}",
                    "Content-Type": "application/json"}
@@ -671,12 +709,14 @@ class VoipCallState:
             )
             if refreshed_target is None:
                 _warn("联系人授权已失效或联系人列表刷新失败，请让用户在小程序重新授权")
+                emit(call_error="contact_unavailable")
                 return
             target = refreshed_target
             wx_app_id = target.get("wx_app_id", "")
             wx_model_id = target.get("wx_model_id", "")
             if not wx_app_id or not wx_model_id:
                 _warn("授权记录缺少 wx_app_id / wx_model_id，无法发起呼叫")
+                emit(call_error="contact_unavailable")
                 return
             body = {
                 "device_id":       self._device_id,
@@ -711,8 +751,10 @@ class VoipCallState:
             r = http_trace.request("POST", f"{self._voip_server}/v1/voip/device/call",
                                    json=body, headers=headers, timeout=10)
             resp = r.json() if r.headers.get("Content-Type", "").startswith("application/json") else {}
+            if not isinstance(resp, dict):
+                raise ValueError("微信呼叫响应不是 JSON 对象")
             code = resp.get("code", -1)
-            msg  = resp.get("msg") or "<响应体已省略>"
+            msg  = str(resp.get("msg") or "<响应体已省略>")
             if r.status_code == 200 and code == 0:
                 _ok(
                     f"已发起{'视频' if call_type == 'video' else '语音'}呼叫 → "
@@ -761,6 +803,7 @@ class VoipCallState:
                 elif code == 6006:
                     _warn("设备已解绑，请重新完成设备绑定")
                 if release_owner:
+                    emit(call_error="contact_unavailable" if code == 40205 else "failed")
                     self._after_stop()
         except (requests.RequestException, ValueError) as e:
             release_owner = outgoing_generation is not None
@@ -773,6 +816,8 @@ class VoipCallState:
                     self._reset_outgoing_locked()
                 release_owner = release_owner and not self._active_room_id
             _warn(f"发起呼叫异常: {e}")
+            if outgoing_generation is None or release_owner:
+                emit(call_error="failed")
             if release_owner:
                 self._after_stop()
 
@@ -798,25 +843,7 @@ class VoipCallState:
                 continue
 
             if line in ("accept", "a"):
-                with self._lock:
-                    pc = dict(self._pending_call)
-                if not pc:
-                    _warn("当前没有待确认的来电")
-                    continue
-                with self._lock:
-                    self._pending_call.clear()
-                    self._active_room_id = pc["wx_room_id"]
-                started = self._begin_session(
-                    pc["wx_room_id"],
-                    lambda: rtc_voip.start_session(
-                        pc["peer_id"], pc["token"], self._voip_audio,
-                        session_role="wx_caller"),
-                    consume_pending=True,
-                )
-                if not started:
-                    with self._lock:
-                        if not self._pending_call:
-                            self._pending_call.update(pc)
+                self.accept()
 
             elif line in ("reject", "r"):
                 with self._lock:

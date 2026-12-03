@@ -62,7 +62,7 @@ class TiRtcRuntime:
         self._accepts_inbound: Dict[ServiceKind, bool] = {}
         self._service_guards: Dict[ServiceKind, SdkCallbackGuard] = {}
         self._connections: Dict[int, _ConnectionOwner] = {}
-        self._early_stream_subscriptions: dict[int, set[int]] = {}
+        self._early_subscriptions: dict[int, set[int]] = {}
         self._callback_guard = SdkCallbackGuard()
         self._sdk_log_work = CallbackWorkQueue(
             "tirtc-sdk-log",
@@ -209,7 +209,7 @@ class TiRtcRuntime:
             submitted = self._start_submitted
             initialized = self._initialized
             self._active_service = None
-            self._early_stream_subscriptions.clear()
+            self._early_subscriptions.clear()
             self._next_generation += 1
             self._active_generation = self._next_generation
 
@@ -299,7 +299,7 @@ class TiRtcRuntime:
             ):
                 return False
             self._active_service = None
-            self._early_stream_subscriptions.clear()
+            self._early_subscriptions.clear()
             self._next_generation += 1
             self._active_generation = self._next_generation
         self._info(
@@ -329,6 +329,7 @@ class TiRtcRuntime:
             generation = self._active_generation
             self._connections[handle] = _ConnectionOwner(
                 service, generation)
+            self._replay_early_subscriptions(handle, hconn)
         self._debug(
             f"出站连接已绑定 service={service.value} "
             f"generation={generation} hconn={handle:#x}")
@@ -344,7 +345,7 @@ class TiRtcRuntime:
             owner = self._connections.get(handle)
             if remove:
                 self._connections.pop(handle, None)
-                self._early_stream_subscriptions.pop(handle, None)
+                self._early_subscriptions.pop(handle, None)
                 self._rejected_connections.discard(handle)
                 self._connections_changed.notify_all()
             if owner is None:
@@ -388,12 +389,10 @@ class TiRtcRuntime:
                 self._connections[handle] = _ConnectionOwner(
                     service, generation)
                 handler = self._handlers[service]
-                # Register the pending viewer before subscription callbacks can see its owner.
-                if service == ServiceKind.STREAM:
+                # Register the pending connection before exposing it to subscription callbacks.
+                if service in (ServiceKind.STREAM, ServiceKind.CALL):
                     self._call_void(handler.on_conn_accepted, hconn)
-                    for stream_id in self._early_stream_subscriptions.pop(handle, ()):
-                        self._subscription(hconn, stream_id, video=stream_id == sdk.VIDEO_STREAM_ID,
-                                           enable=True)
+                    self._replay_early_subscriptions(handle, hconn)
             else:
                 handler = None
         if handler is None:
@@ -406,12 +405,16 @@ class TiRtcRuntime:
         self._debug(
             f"入站连接已绑定 service={service.value} "
             f"generation={generation} hconn={handle:#x}")
-        if service != ServiceKind.STREAM:
+        if service not in (ServiceKind.STREAM, ServiceKind.CALL):
             self._call_void(handler.on_conn_accepted, hconn)
+
+    def _replay_early_subscriptions(self, handle, hconn) -> None:
+        for stream_id in self._early_subscriptions.pop(handle, ()):
+            self._subscription(hconn, stream_id, video=stream_id == sdk.VIDEO_STREAM_ID, enable=True)
 
     def _on_conn_error(self, hconn, error) -> None:
         with self._lock:
-            self._early_stream_subscriptions.pop(self._handle_value(hconn), None)
+            self._early_subscriptions.pop(self._handle_value(hconn), None)
             handler, owner = self._current_handler(hconn)
         if handler is not None:
             self._call_void(handler.on_conn_error, hconn, error)
@@ -473,21 +476,23 @@ class TiRtcRuntime:
         with self._lock:
             handler, owner = self._current_handler(hconn)
             if handler is None:
-                # Windows SDK can ask for H5 media before reporting the inbound
-                # connection. Acknowledge the requested track now, but start
-                # media only through the normal connection acceptance path.
+                # A track request may arrive before the connection callback.
+                # Defer delivery until the service publishes its pending connection.
+                early_track = (self._active_service == ServiceKind.STREAM
+                               or self._active_service == ServiceKind.CALL and not video)
                 if (not handle or owner is not None or not self._started
-                        or self._active_service != ServiceKind.STREAM
-                        or not self._accepts_inbound.get(ServiceKind.STREAM)
+                        or not early_track
+                        or not self._accepts_inbound.get(self._active_service)
                         or handle in self._rejected_connections
                         or stream_id != (sdk.VIDEO_STREAM_ID if video else sdk.AUDIO_STREAM_ID)):
                     return -1
-                pending = self._early_stream_subscriptions
+                pending = self._early_subscriptions
                 if enable:
                     if handle not in pending and len(pending) + len(self._connections) >= sdk.TIRTC_REFERENCE_MAX_CONNECTIONS:
                         return -1
                     pending.setdefault(handle, set()).add(stream_id)
-                    self._debug(f"H5 订阅先于连接确认 hconn={handle:#x} stream={stream_id}")
+                    self._debug(f"订阅先于连接确认 service={self._active_service.value} "
+                                f"hconn={handle:#x} stream={stream_id}")
                 elif handle in pending:
                     pending[handle].discard(stream_id)
                     if not pending[handle]:
