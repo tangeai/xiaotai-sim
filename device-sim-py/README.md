@@ -4,9 +4,7 @@
 
 模拟器启动时读取系统显示语言。中文系统显示简体中文，其他语言显示英文。更改系统语言后，关闭窗口并重新启动模拟器。
 
-首次绑定或平台解绑后，左侧设备屏幕显示六位验证码和有效期。在小钛设备页选择「添加设备」并输入验证码。验证码过期后自动刷新，设备重新上线后返回首页。
-
-[首次安装与绑定](../README.md#快速开始) · [媒体配置](#媒体配置) · [场景操作](#按验证场景使用) · [故障排查](#故障排查)
+[下载桌面版](../README.md#下载并运行桌面版) · [从源码运行](../README.md#快速开始) · [绑定设备](../README.md#绑定设备并查看实时画面) · [媒体配置](#媒体配置) · [场景操作](#按验证场景使用) · [故障排查](#故障排查)
 
 ## 媒体配置
 
@@ -14,7 +12,7 @@
 
 ### 电脑外设
 
-Windows x64 和 Apple Silicon Mac 默认启用摄像头、麦克风和扬声器。请给启动模拟器的应用授予相机和麦克风权限。Windows 使用 OpenCV 采集视频，macOS 需要路径中可用的 FFmpeg，由它通过 AVFoundation 采集。声卡使用 `sounddevice`。
+Windows x64 和 Apple 芯片 Mac 默认启用摄像头、麦克风和扬声器。请给启动模拟器的应用授予相机和麦克风权限。Windows 使用 OpenCV 采集视频，macOS 通过 FFmpeg 的 AVFoundation 输入采集视频。macOS 桌面包内置 FFmpeg，从源码运行时需确保 `ffmpeg` 在 `PATH` 中。声卡使用 `sounddevice`。
 
 ```text
 python device_sim_main.py --list-audio-devices
@@ -86,7 +84,7 @@ AI 对讲默认上行是 8 kHz、单声道 G.711 A-law，下行是 16 kHz、单�
 
 | 场景 | 操作 |
 |---|---|
-| H5 实时查看 | 在浏览器设备列表打开本机。最多 4 个观看连接，各自订阅音视频 |
+| H5 实时查看 | [在浏览器中打开已绑定的设备](../README.md#绑定设备并查看实时画面) |
 | AI 语音对讲 | 点击设备屏幕或「AI 对话」。左侧屏幕底部显示当前的用户或 AI 字幕，最多两行。也可用 `ai-start` 和 `ai-stop` |
 | 微信 VoIP | 打开「呼叫微信」，选择已授权联系人，再点「语音呼叫」或「视频呼叫」。列表为空时，用微信扫码登录小程序，选择这台设备并授权呼叫。也可用 `wechat-call "联系人名称"` |
 | 设备互呼 | 在「呼叫设备」选择联系人，或输入 `device-call "联系人名称"` |
@@ -113,7 +111,7 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 
 | 现象 | 检查 |
 |---|---|
-| macOS 提示无法验证桌面包的开发者 | 见[首次打开 macOS 桌面包](#首次打开-macos-桌面包) |
+| Windows 或 macOS 阻止打开桌面包 | 见[系统阻止打开时怎么办](../README.md#系统阻止打开时怎么办) |
 | Qt 界面组件缺失 | 在启动模拟器的虚拟环境执行 `python -m pip install -r requirements.txt` |
 | `No module named pip3` | 使用目标虚拟环境的 Python 执行 `python -m pip install -r requirements.txt` |
 | macOS 无法打开摄像头 | 检查相机权限、`--camera-index` 和 `ffmpeg -version`。退出其他正在使用相机的应用后再启动 |
@@ -123,9 +121,18 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 | 微信端画面方向与配置不符 | 核对启动日志里的 `voip.camera_rotation`，刷新手机小程序的设备列表，再发起新通话 |
 | 微信接通后单边黑屏 | 模拟器显示「微信下行首帧已解码」表示收到手机画面。上行发送成功表示本地 SDK 接受了帧。手机仍无画面时，需按房间号查媒体桥收帧和转发 |
 
+## 设备数据目录
+
+| 运行方式 | 默认数据目录 |
+|---|---|
+| 从源码运行 | 仓库内的 `device-sim-py/` |
+| Windows 桌面包 | `%LOCALAPPDATA%\XiaoTai-Sim` |
+| macOS 桌面包 | `~/Library/Application Support/XiaoTai-Sim` |
+
+凭证默认保存在该目录下的 `device_creds.json`，可用 `--creds-file` 指定其他位置。接收的媒体默认写入 `received/<device_id>/`。
+
 ## 二次开发
 
-- 设备凭证默认保存在 `device-sim-py/device_creds.json`，也可用 `--creds-file` 指定。接收媒体默认写入 `received/<device_id>/`。
 - `device_sim_main.py` 运行设备后台。`desktop_ui.py` 将后台消息和操作接入 `desktop_qml/` 的 Qt Quick 界面。`device_rtc_runtime.py` 集成设备业务，`tirtc_runtime.py` 管理 SDK 生命周期，`session_arbiter.py` 和 `session_coordinator.py` 管理会话切换。
 - 修改 Python 代码后，在本目录运行 `python -m unittest discover -p 'test_*.py'`。硬件外设与线上通话需另做实机验证。
 - 设备协议、字段含义与错误码以服务端文档为准。[HTTP / MQTT API](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/api-reference.md) · [设备接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-integration.md) · [会话模型](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-model.md) · [会话仲裁](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-session-arbiter.md)
@@ -152,16 +159,6 @@ python3.12 -m venv .venv-macos-build
   ./.venv-macos-build/bin/python scripts/package-desktop.py
 ```
 
-脚本通过包内启动检查后，把 ZIP 和 SHA-256 校验文件写入 `dist/`。完整解压 ZIP 后，Windows 打开 `XiaoTai-Sim.exe` 并保留同目录的配套文件，macOS 打开 `XiaoTai-Sim.app`。
+脚本通过包内启动检查后，把 ZIP 和 SHA-256 校验文件写入 `dist/`。打开方式见[下载并运行桌面版](../README.md#下载并运行桌面版)。
 
 也可以在 GitHub Actions 手动运行 **Desktop packages**，一次构建两个平台。发布时选择 `main`，填写与模拟器版本一致的 `release_tag`，并可填写 `release_notes`。GitHub Actions 校验两个平台的包和校验值后发布 Release。macOS 包同时附上 FFmpeg 源码和构建说明。[打包工作流](../.github/workflows/desktop-packages.yaml) · [正式发布包](https://github.com/tangeai/xiaotai-sim/releases)
-
-#### 首次打开 macOS 桌面包
-
-如果 macOS 提示无法验证开发者或无法检查 App，先确认 ZIP 来自本仓库的 Release。将 ZIP 和同名的 `.sha256` 文件放在同一目录，在该目录运行 `shasum -a 256 -c XiaoTai-Sim-macOS-arm64.zip.sha256`。显示 `OK` 后，可按以下步骤单独允许这个 App 运行。
-
-1. 解压 ZIP，在访达中双击 `XiaoTai-Sim.app`。出现拦截提示后关闭提示。
-2. 打开 **苹果菜单 → 系统设置 → 隐私与安全性**（部分版本显示「隐私与安全」）。向下滚动到「安全性」，在该 App 的提示旁点 **仍要打开**。
-3. 按系统提示验证身份，再点 **打开**。以后可直接双击启动。
-
-如果没看到「仍要打开」，先再次双击 App 触发提示，然后回到设置查看。[Apple 官方图文指引](https://support.apple.com/zh-cn/102445)

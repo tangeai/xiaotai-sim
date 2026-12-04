@@ -4,13 +4,26 @@
 
 Run a XiaoTai device on your computer. Use the desktop window to control the device, then link it to your account to watch and listen live in a browser. The repository includes the TiRTC SDK and sample media. No development board is required.
 
-[Open the XiaoTai devices page](https://xiaotai.chat/devices) · [Python simulator guide (Chinese)](device-sim-py/README.md)
+[Open the XiaoTai devices page](https://xiaotai.chat/devices) · [Python simulator guide (Chinese)](device-sim-py/README.md) · [Linux C reference implementation (Chinese)](device-sim-c/README.md)
 
-![XiaoTai desktop simulator showing a WeChat video call on the left and device controls on the right](device-sim-py/images/desktop-wechat-call.png)
+The simulated device screen on the left shows a code while waiting to pair and the other person's video during a video call. Use the controls on the right to make calls, adjust the volume, send device commands, and view logs.
+
+![XiaoTai simulator in English, with a WeChat video call on the left and device controls and logs on the right](device-sim-py/images/desktop-preview-en.webp)
+
+## Download and run the desktop app
+
+Download the ZIP for your platform from [GitHub Releases](https://github.com/tangeai/xiaotai-sim/releases/latest), extract the entire archive, and open the app.
+
+| Platform | Download | Open |
+|---|---|---|
+| Windows x64 | `XiaoTai-Sim-Windows-x64.zip` | Double-click `XiaoTai-Sim.exe` |
+| macOS (Apple silicon) | `XiaoTai-Sim-macOS-arm64.zip` | Double-click `XiaoTai-Sim.app` in Finder |
+
+Once the app opens, [link the device and view live video](#link-the-device-and-view-live-video). If your system blocks the app, see [first-launch troubleshooting](#what-to-do-if-your-system-blocks-the-app).
 
 ## Quick start
 
-Run the commands for your platform from the directory where you want to clone the repository.
+Running from source requires Python 3.10–3.14. Use the commands for your platform in the directory where you want to clone the repository.
 
 ### Windows x64 (PowerShell)
 
@@ -64,13 +77,33 @@ Ubuntu and WSL use sample media by default. The simulator opens a Qt window if a
 
 1. Read the six-digit pairing code from the simulator window or terminal log.
 2. Sign in with your email address, select **添加设备** (Add device), and enter the code. [Open the XiaoTai devices page](https://xiaotai.chat/devices)
-3. When the simulator shows **在线** (Online), open the device from the list in your browser. Up to four viewers can connect at once.
+3. When the simulator shows **Online**, open the device from the list in your browser. Up to four viewers can connect at once.
 
 The simulator saves its credentials locally and uses them to reconnect after a restart. The desktop window refreshes an expired pairing code automatically. In terminal mode, restart after the pairing timeout.
 
+## What to do if your system blocks the app
+
+If you see one of the first-launch warnings below, get the ZIP and its matching `.sha256` file from the [same official release](https://github.com/tangeai/xiaotai-sim/releases), then follow the steps for your platform to verify and open the app.
+
+### Windows shows “Windows protected your PC”
+
+1. Open PowerShell in the directory containing the ZIP and run `Get-FileHash .\XiaoTai-Sim-Windows-x64.zip -Algorithm SHA256`. Check that the reported `Hash` matches the value in the `.sha256` file.
+2. Open the extracted `XiaoTai-Sim.exe`. If Microsoft Defender SmartScreen warns that the app is unrecognized, choose **More info → Run anyway**. [Microsoft SmartScreen documentation](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+
+### macOS says it can’t verify “XiaoTai-Sim”
+
+1. Put the ZIP and its checksum file in the same directory. From that directory, run `shasum -a 256 -c XiaoTai-Sim-macOS-arm64.zip.sha256` in Terminal and check for `OK`.
+2. In Finder, double-click the extracted `XiaoTai-Sim.app` and dismiss the warning.
+3. Go to **Apple menu → System Settings → Privacy & Security**. Scroll down to **Security** and click **Open Anyway** next to `XiaoTai-Sim`.
+4. Authenticate if prompted, then choose **Open Anyway** or **Open** in the confirmation dialog.
+
+![macOS Privacy & Security settings in English, showing the Open Anyway button next to XiaoTai-Sim](device-sim-py/images/macos-open-anyway-en.webp)
+
+If **Open Anyway** is missing, double-click the app again to trigger the warning, then return to System Settings. [Apple Support instructions](https://support.apple.com/en-us/102445)
+
 ## More ways to use the simulator
 
-Click the device screen to start an AI conversation. Enter `help` in the **设备命令** (Device command) field or in the terminal to list the commands. For WeChat calls, device-to-device calls, and group talkback, see the [scenario guide (Chinese)](device-sim-py/README.md#按验证场景使用).
+When the device is online and idle, click its screen to start an AI conversation. Enter `help` in the **Device command** field or in the terminal to list the commands. For WeChat calls, device-to-device calls, and group talkback, see the [scenario guide (Chinese)](device-sim-py/README.md#按验证场景使用).
 
 ## License
 
