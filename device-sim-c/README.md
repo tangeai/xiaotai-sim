@@ -2,7 +2,7 @@
 
 TiRTC Linux C 参考实现面向设备接入和二次开发。它提供文件媒体示例、`DeviceAdapterV1` 适配接口和可链接的 `libdevice-reference.a`。
 
-[编译与测试](#编译与测试) · [快速运行](#快速运行) · [二次开发](#二次开发接口) · [故障排查](#常见故障与排查) · [威胁模型](device-sim-c-threat-model.md)
+[编译与测试](#编译与测试) · [快速运行](#快速运行) · [二次开发](#二次开发接口) · [故障排查](#常见故障与排查)
 
 ## 定位与边界
 
@@ -40,7 +40,7 @@ TiRTC Linux C 参考实现面向设备接入和二次开发。它提供文件媒
 - [ ] **产品交互**：将终端命令替换为按键、触摸屏、应用 UI、LED、提示音或其他产品交互；明确来电、忙线、超时和错误反馈。
 - [ ] **资源仲裁**：保留或按产品需求调整会话仲裁规则，并将逻辑会话映射到真实麦克风、扬声器、摄像头、编码器、屏幕和内存资源的申请与释放。
 - [ ] **异常恢复**：实现网络重连、MQTT token 刷新、服务重新发现、业务超时、SDK 启动失败、队列满、任务异常、迟到回调、看门狗和进程拉起。
-- [ ] **安全与量产**：实现安全注入或加密存储、可验证随机数源、时间防回拨、TLS/CA 更新、日志脱敏、最小权限、固件签名/OTA、弱网与长稳测试、故障注入和量产验收。
+- [ ] **安全与量产**：使用专用低权限账户运行，启用 TLS 证书校验和安全凭证存储，限制日志与录音的访问权限。完成随机数源、时间防回拨、CA 更新、固件签名和 OTA 验证，并执行弱网、长稳和故障注入测试。
 
 逐项实施和验收方法见 [从 Linux C 参考实现进行二次开发](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-porting.md)。
 
@@ -49,7 +49,8 @@ TiRTC Linux C 参考实现面向设备接入和二次开发。它提供文件媒
 默认目标是 Linux x86_64，依赖 `libcurl`、OpenSSL `libcrypto`、`libmosquitto`、`cJSON`、`pthread` 和仓库附带的 TiRTC SDK。
 
 ```bash
-sudo apt install libcurl4-openssl-dev libssl-dev libmosquitto-dev libcjson-dev pkg-config
+sudo apt update
+sudo apt install build-essential libcurl4-openssl-dev libssl-dev libmosquitto-dev libcjson-dev pkg-config
 
 cd device-sim-c
 make WERROR=1
