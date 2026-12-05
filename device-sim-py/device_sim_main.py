@@ -432,15 +432,24 @@ def main():
             parser.error(f"打包依赖缺失：{missing}")
         if getattr(sys, "frozen", False):
             import av
+            from tempfile import TemporaryDirectory
 
             from ai_audio_codec import validate_live_codecs
+            from desktop_video import RemoteVideo
             from rtc_aec import AcousticEchoCanceller
             from rtc_ai_aec import WebRtcAiAudio
 
             validate_live_codecs("alaw_8khz", DEFAULT_AI_DOWN_AUDIO_FORMAT)
-            with av.open(_default_video_file, format="h264") as media:
-                if next(media.decode(video=0), None) is None:
-                    parser.error("随附的 PyAV 无法解码 H.264")
+            with TemporaryDirectory() as directory, av.open(_default_video_file, format="h264") as media:
+                preview_path = Path(directory) / "frame.png"
+                preview = RemoteVideo(preview_path, "h264", print, rotation=90)
+                for packet in media.demux(video=0):
+                    if packet.size:
+                        preview.receive(bytes(packet))
+                    if preview_path.is_file():
+                        break
+                else:
+                    parser.error("桌面包无法将 H.264 下行视频转换成微信预览图像")
             av.CodecContext.create("libx264", "w")
             if sys.platform == "win32":
                 import cv2

@@ -49,7 +49,8 @@ a = Analysis(
     pathex=[str(source)],
     binaries=binaries,
     datas=datas,
-    hiddenimports=["av", "av.video.reformatter", "sounddevice", "soxr", "livekit.rtc.resources"],
+    # PyAV loads Pillow at runtime when converting the received frame to a preview image.
+    hiddenimports=["av", "av.video.reformatter", "PIL.Image", "sounddevice", "soxr", "livekit.rtc.resources"],
 )
 pyz = PYZ(a.pure)
 gui = EXE(pyz, a.scripts, [], exclude_binaries=True, name=name, console=False, upx=False,
