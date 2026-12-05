@@ -1,5 +1,2 @@
+# The base requirements include PyAV and the Windows OpenCV backend.
 -r requirements.txt
-
-# Optional Windows PC camera capture used by --with-camera.
-opencv-python>=4.10; sys_platform == "win32"
-av>=12

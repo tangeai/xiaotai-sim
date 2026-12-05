@@ -1,0 +1,3 @@
+# Build a desktop ZIP on Windows x64 or Apple Silicon macOS.
+-r requirements.txt
+pyinstaller==6.17.0

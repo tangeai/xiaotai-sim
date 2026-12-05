@@ -23,7 +23,7 @@ python device_sim_main.py --mic-device 1 --speaker-device 3 --camera-index 0
 
 Windows 和 macOS 的 AI 对讲默认使用 WebRTC AEC3。桌面包内置 LiveKit 的音频处理库，从源码运行时随 Python 依赖安装。出现「WebRTC AEC3 已启用」表示音频处理库加载成功。[LiveKit 音频处理接口](https://docs.livekit.io/reference/python/livekit/rtc/apm.html)
 
-其他电脑外设会话可使用 SpeexDSP。AI 对讲在 AEC3 无法加载时也会尝试 SpeexDSP。桌面包内置该库。从源码运行时，Apple 芯片 Mac 执行 `brew install speexdsp`，Windows 使用 vcpkg 安装 `speexdsp:x64-windows` 后，将 `XIAOTAI_SPEEXDSP_LIBRARY` 设为 `libspeexdsp.dll` 的完整路径。
+其他电脑外设会话可使用 SpeexDSP。AI 对讲在 AEC3 无法加载时也会尝试 SpeexDSP。桌面包内置该库。从源码运行时见[可选媒体依赖](#可选媒体依赖)。
 
 | 摄像头使用场景 | 上行视频 |
 |---|---|
@@ -34,7 +34,7 @@ Windows 和 macOS 的 AI 对讲默认使用 WebRTC AEC3。桌面包内置 LiveKi
 
 ### 文件模式
 
-Linux 默认进入文件模式。Windows 和 macOS 加 `--file-media` 切换。窗口中可用「选择音频」「选择视频」更换素材并重启。也可以在启动时指定文件和编码。
+Ubuntu / WSL 使用文件模式。Windows 和 macOS 加 `--file-media` 切换。窗口中可用「选择音频」「选择视频」更换素材并重启。也可以在启动时指定文件和编码。
 
 ```text
 python device_sim_main.py --file-media
@@ -49,7 +49,7 @@ python device_sim_main.py --file-media --up-video-file audio-only
 | 音频 | A-law 裸数据、PCM S16LE、带标准文件头的 AMR、Ogg/Opus、带 ADTS 帧头的 AAC |
 | 视频 | H.264 或 H.265 Annex-B 裸流、逐帧 JPEG 的 MJPEG 裸流 |
 
-音频格式及采样率的完整参数见 `--help`。通用下行音频还用于微信 VoIP 能力上报，支持 A-law、AMR、Opus。需要额外素材时，安装 FFmpeg 和 espeak-ng，再从仓库根目录执行 `bash scripts/gen_assets.sh`。
+音频格式及采样率的完整参数见 `--help`。通用下行音频还用于微信 VoIP 能力上报，支持 A-law、AMR、Opus。需要额外素材时见[生成测试素材](#生成测试素材)。
 
 ### 微信画面方向
 
@@ -68,7 +68,36 @@ python device_sim_main.py --file-media --up-video-file audio-only
 
 AI 对讲默认上行是 8 kHz、单声道 G.711 A-law，下行是 16 kHz、单声道 Opus。未指定 AI 上行格式时沿用通用上行格式。用 `--ai-up-audio-format` 和 `--ai-down-audio-format` 分别调整。支持 8/16 kHz 的 A-law、PCM 和 AMR，以及 16 kHz Opus。文件模式更换上行格式时，用 `--ai-up-audio-file` 指定匹配素材。
 
-电脑外设模式使用 AMR 或 Opus 时需要相应的原生库。Windows 和 macOS 桌面包内置 Opus。Windows 从源码运行时由 Python 依赖安装 Opus，Apple 芯片 Mac 执行 `brew install opus`。使用其他安装目录时，设置 `AI_CODEC_LIBRARY_DIR` 指向动态库所在目录。
+电脑外设模式使用 AMR 或 Opus 时需要相应的原生库。Windows 和 macOS 桌面包内置 Opus。其他安装方式见[可选媒体依赖](#可选媒体依赖)。
+
+### 可选媒体依赖
+
+从源码运行的基础安装见[快速开始](../README.md#快速开始)。下表中的 pip 命令在 `device-sim-py/` 内使用启动模拟器的虚拟环境执行。
+
+| 场景 | 安装方式 |
+|---|---|
+| Ubuntu / WSL 用 `--list-audio-devices` 查看音频设备 | `sudo apt install libportaudio2`，然后执行 `python -m pip install -r requirements-audio.txt`。 |
+| AI 外设音频使用 Opus | macOS 执行 `brew install opus`，Windows 随 Python 依赖安装。 |
+| AI 外设音频使用 AMR-NB / WB | macOS 执行 `brew install opencore-amr vo-amrwbenc`。Windows x64 见下方安装步骤。 |
+| SpeexDSP 回声消除 | macOS 执行 `brew install speexdsp`。Windows 可运行 `vcpkg install speexdsp:x64-windows`，并将 `XIAOTAI_SPEEXDSP_LIBRARY` 指向安装的 `libspeexdsp.dll`。 |
+| 将收到的媒体转成 WAV 或 MP4 | 将 FFmpeg 加入 `PATH`。Ubuntu 执行 `sudo apt install ffmpeg`，macOS 执行 `brew install ffmpeg`。Windows 可从 [FFmpeg 下载页](https://ffmpeg.org/download.html) 获取可执行文件。 |
+
+Ubuntu 上运行与 CI 一致的原生编解码测试时，先执行 `sudo apt install libopus0 libopencore-amrnb0 libopencore-amrwb0 libvo-amrwbenc0 libspeexdsp1`，再运行 `REQUIRE_AI_CODECS=1 python -m unittest discover -p 'test_*.py'`。
+
+Windows 如需 AMR，在 [MSYS2](https://www.msys2.org/) 的 UCRT64 终端安装动态库。这里一并安装 Opus，以便保留 AI 默认的 Opus 下行。
+
+```bash
+pacman -S mingw-w64-ucrt-x86_64-opencore-amr mingw-w64-ucrt-x86_64-vo-amrwbenc mingw-w64-ucrt-x86_64-opus
+```
+
+在启动模拟器的 PowerShell 里设置 `$env:AI_CODEC_LIBRARY_DIR = 'C:\msys64\ucrt64\bin'`。如果 MSYS2 装在其他位置，把示例路径换成实际目录。
+
+### 生成测试素材
+
+- Ubuntu / WSL 执行 `sudo apt install ffmpeg espeak-ng fonts-dejavu-core`。Apple 芯片 Mac 执行 `brew install ffmpeg-full espeak-ng`，然后用 `export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` 让素材脚本找到完整版。
+- 使用[源码运行](../README.md#快速开始)准备的 Python 虚拟环境，其中包含 NumPy、soxr，以及 Python 3.13–3.14 所需的 audioop-lts。从仓库根目录运行 `PYTHON_BIN=/path/to/venv/bin/python bash scripts/gen_assets.sh`，将示例路径换成该环境的 Python。
+- 素材生成使用 `ffmpeg`、`ffprobe`、espeak-ng 和 Bash。FFmpeg 需支持 `libx264`、`libopus`、`drawtext` 和 `lavfi`。生成 AMR-NB 或 AMR-WB 还分别需要 `libopencore_amrnb` 或 `libvo_amrwbenc` 编码器。脚本会跳过当前 FFmpeg 缺少的 AMR 编码。默认尝试联网安装和运行 `edge-tts`，也可设 `TTS_ENGINE=espeak` 使用本地语音。
+- 只转换已有 MP4 时，运行 `bash 'scripts/mp4ToH264&alaw.sh' input.mp4 output_dir`。需要 Bash、Python 3、`ffprobe` 和支持 `libx264` 的 `ffmpeg`。
 
 ## 按验证场景使用
 
@@ -142,25 +171,54 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 
 ### 打包桌面程序
 
-在目标系统上用原生 Python 3.12 打包。从仓库根目录运行对应命令。
+在目标系统上使用原生 64 位 Python 打包。最低版本为 3.11，下文使用与 GitHub Actions 一致的 3.12。从完整的仓库根目录执行命令，保留仓库内的 `sdk/`、`assets/` 和 `licenses/`。首次构建需要联网下载 Python 依赖和对应平台的构建依赖。
 
-**Windows x64（PowerShell）**。先安装 x64 版 Python 3.12。脚本会下载、核验并缓存 MSYS2 的 SpeexDSP 预编译库。如果本机已通过 vcpkg 安装 `speexdsp:x64-windows`，脚本优先使用它，可通过 `VCPKG_ROOT` 指定 vcpkg 目录。[MSYS2 SpeexDSP 包](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-speexdsp)
+`requirements-desktop-build.txt` 安装模拟器的 Python 依赖和 PyInstaller。本地与 GitHub Actions 使用同一份清单。
+
+#### Windows x64
+
+在 PowerShell 安装 Git 和 x64 版 Python 3.12。已安装时可跳过对应命令。
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0
-.\.venv\Scripts\python.exe scripts/package-desktop.py
+winget install -e --id Git.Git
+winget install -e --id Python.Python.3.12 --architecture x64
 ```
 
-**macOS（Apple 芯片）**。先安装 Homebrew 和 Xcode Command Line Tools，后者可用 `xcode-select --install` 安装。脚本会获取并编译随包分发的 FFmpeg。
+重新打开 PowerShell，在仓库根目录安装 Python 依赖并打包。
+
+```powershell
+py -3.12 -m venv .venv-desktop-build
+if ($LASTEXITCODE -ne 0) { throw "Could not create the Python 3.12 build environment." }
+.\.venv-desktop-build\Scripts\python.exe -m pip install -r device-sim-py/requirements-desktop-build.txt
+if ($LASTEXITCODE -eq 0) { .\.venv-desktop-build\Scripts\python.exe scripts/package-desktop.py }
+```
+
+脚本使用 Windows 自带的 `tar.exe` 解包，并自动下载、核验和缓存 MSYS2 的 SpeexDSP 预编译库。已用 vcpkg 安装 `speexdsp:x64-windows` 时，可设置 `$env:VCPKG_ROOT` 指向 vcpkg 根目录，脚本会优先使用该版本。Opus 随 Python 依赖安装。 [MSYS2 SpeexDSP 包](https://packages.msys2.org/packages/mingw-w64-ucrt-x86_64-speexdsp)
+
+#### macOS（Apple 芯片）
+
+1. 在原生 arm64 终端运行 `uname -m`，确认输出为 `arm64`。
+2. 运行 `xcode-select -p`。如果提示未安装开发工具，执行 `xcode-select --install` 并完成系统安装。打包 FFmpeg 会用到其中的 Git、Clang 和 Make。
+3. 安装 Apple 芯片版 Homebrew，并按安装程序提示把 `brew` 加入 `PATH`。默认安装位置为 `/opt/homebrew`。 [Homebrew 官方安装指南](https://docs.brew.sh/Installation)
+4. 在仓库根目录安装 Python、音频库和打包依赖，再运行脚本。
 
 ```bash
-brew install python@3.12 speexdsp opus
-python3.12 -m venv .venv-macos-build
-./.venv-macos-build/bin/python -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0 &&
+brew install python@3.12 speexdsp opus &&
+  "$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv-macos-build &&
+  ./.venv-macos-build/bin/python -m pip install -r device-sim-py/requirements-desktop-build.txt &&
   ./.venv-macos-build/bin/python scripts/package-desktop.py
 ```
 
-脚本通过包内启动检查后，把 ZIP 和 SHA-256 校验文件写入 `dist/`。打开方式见[下载并运行桌面版](../README.md#下载并运行桌面版)。
+脚本从 GitHub 获取并编译随包分发的 FFmpeg 8.0.2。归档和签名检查使用系统自带的 `ditto` 和 `codesign`。
+
+| 打包报错 | 排查 |
+|---|---|
+| 找不到 `brew`，或终端调用的是 Intel 版 Homebrew | 运行 `command -v brew` 和 `brew --prefix` 检查当前 Homebrew。使用默认安装路径时，可运行 `eval "$(/opt/homebrew/bin/brew shellenv)"` 更新当前终端的环境。 |
+| 提示安装 SpeexDSP 或 Opus | 运行 `brew list --versions speexdsp opus` 查看已安装的公式，再运行 `brew install speexdsp opus` 补齐。 |
+| 提示缺少动态库或许可证 | 检查错误列出的目录，以及 `brew --prefix speexdsp` 或 `brew --prefix opus` 的输出。确认使用 Apple 芯片版 Homebrew 后，可用 `brew reinstall speexdsp` 或 `brew reinstall opus` 修复对应安装。 |
+
+#### 打包产物
+
+脚本通过包内启动检查后，把 ZIP 和 SHA-256 校验文件写入 `dist/`。可在打包命令后加 `--output-dir <目录>` 更改输出位置。ZIP 根目录的 `VERSION.txt` 记录模拟器版本、目标平台和源码提交。打开方式见[下载并运行桌面版](../README.md#下载并运行桌面版)。
 
 也可以在 GitHub Actions 手动运行 **Desktop packages**，一次构建两个平台。发布时选择 `main`，填写与模拟器版本一致的 `release_tag`，并可填写 `release_notes`。GitHub Actions 校验两个平台的包和校验值后发布 Release。macOS 包同时附上 FFmpeg 源码和构建说明。[打包工作流](../.github/workflows/desktop-packages.yaml) · [正式发布包](https://github.com/tangeai/xiaotai-sim/releases)

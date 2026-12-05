@@ -18,7 +18,9 @@ __pycache__/
 *.py[cod]
 .venv/
 .venv-macos/
+/.venv-desktop-build/
 /.venv-macos-build/
+/venv/
 /build/
 /dist/
 

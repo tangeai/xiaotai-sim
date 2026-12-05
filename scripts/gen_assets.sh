@@ -27,32 +27,14 @@
 #   - 安装或在线合成失败时自动回退到 espeak-ng，不中断素材生成
 #
 # 依赖：
-#   - 系统命令：espeak-ng（回退语音）, ffmpeg, python3
+#   - 系统命令：espeak-ng（回退语音）、ffmpeg、ffprobe、python3
+#   - FFmpeg 需支持 libx264、libopus、drawtext 和 lavfi
 #   - Python 包：numpy, soxr；Python 3.13+ 还需 audioop-lts；
 #     edge-tts 由脚本按需安装
 #   - AMR 编码（生成 number.amr_nb / number.amr_wb）：
 #       ffmpeg 需带 libopencore_amrnb / libvo_amrwbenc
 #
-# 可直接安装：
-#   macOS:
-#     brew install espeak-ng ffmpeg python
-#     python3 -m pip install numpy soxr edge-tts
-#     # Python 3.13+:
-#     python3 -m pip install audioop-lts
-#
-#   Ubuntu / Debian:
-#     apt update
-#     apt install -y espeak-ng ffmpeg python3 python3-pip python3-numpy \
-#       libavcodec-extra
-#     python3 -m pip install soxr edge-tts
-#     # Python 3.13+:
-#     python3 -m pip install audioop-lts
-#
-#   Windows:
-#     1. 安装 Python 3
-#     2. 安装 ffmpeg、espeak-ng 并加入 PATH
-#     3. 执行: py -m pip install numpy soxr edge-tts
-#        Python 3.13+ 再执行: py -m pip install audioop-lts
+# 安装命令见 device-sim-py/README.md 的「生成测试素材」。
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -94,15 +76,7 @@ done
 if [ -n "$_missing" ]; then
     echo ""
     echo -e "${RED}请安装缺失的依赖后重试:${RESET}"
-    echo "  macOS:"
-    echo "    brew install espeak-ng ffmpeg python"
-    echo "    python3 -m pip install -r $SCRIPT_DIR/../device-sim-py/requirements.txt"
-    echo "  Ubuntu / Debian:"
-    echo "    apt update"
-    echo "    apt install -y espeak-ng ffmpeg python3 python3-pip python3-numpy libavcodec-extra"
-    echo "    python3 -m pip install -r $SCRIPT_DIR/../device-sim-py/requirements.txt"
-    echo "  Windows:"
-    echo "    py -m pip install -r $SCRIPT_DIR/../device-sim-py/requirements.txt"
+    echo "  安装命令见 device-sim-py/README.md 的「生成测试素材」。"
     exit 1
 fi
 
@@ -123,11 +97,7 @@ fi
 # 检查 Python 依赖（3.13+ 的 audioop 由 audioop-lts 提供）
 "$PYTHON_BIN" -c "import audioop, numpy, soxr" 2>/dev/null || {
     echo -e "${RED}✗ Python 依赖缺失 (audioop, numpy, soxr)${RESET}"
-    echo "  Ubuntu / Debian:"
-    echo "    apt install -y python3-pip python3-numpy"
-    echo "    python3 -m pip install -r $SCRIPT_DIR/../device-sim-py/requirements.txt"
-    echo "  macOS / Windows:"
-    echo "    python3 -m pip install -r $SCRIPT_DIR/../device-sim-py/requirements.txt"
+    echo "  使用虚拟环境的 Python 安装 device-sim-py/requirements.txt，再用 PYTHON_BIN 指定该解释器。"
     exit 1
 }
 
