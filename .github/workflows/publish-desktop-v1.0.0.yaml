@@ -49,7 +49,7 @@ jobs:
           - 首次启动时允许相机和麦克风权限。Windows 包未签名，macOS 包未公证。
           - 附件包含 SHA-256 校验文件，以及 macOS 随包 FFmpeg 的对应源码和构建说明。
           NOTES
-          gh release create "$TAG" --target "$BUILD_SHA" --title "小钛设备模拟器 $TAG" \
+          gh release create "$TAG" --target "$BUILD_SHA" --title "$TAG" \
             --draft --notes-file release-notes.md \
             XiaoTai-Sim-Windows-x64.zip XiaoTai-Sim-Windows-x64.zip.sha256 \
             XiaoTai-Sim-macOS-arm64.zip XiaoTai-Sim-macOS-arm64.zip.sha256 \

@@ -105,7 +105,7 @@ jobs:
             test "$tag_sha" = "$GITHUB_SHA"
           fi
           gh release create "$RELEASE_TAG" --verify-tag \
-            --title "小钛设备模拟器 $RELEASE_TAG" --latest "${notes[@]}" \
+            --title "$RELEASE_TAG" --latest "${notes[@]}" \
             XiaoTai-Sim-Windows-x64.zip XiaoTai-Sim-Windows-x64.zip.sha256 \
             XiaoTai-Sim-macOS-arm64.zip XiaoTai-Sim-macOS-arm64.zip.sha256 \
             FFmpeg-8.0.2-source.tar.gz FFmpeg-build.txt

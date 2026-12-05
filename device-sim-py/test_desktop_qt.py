@@ -488,8 +488,11 @@ class QtDesktopTests(unittest.TestCase):
                 self.wait_until(lambda: "room-talk-stop" in device.logs)
 
                 QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(control("wechatButton")))
-                self.wait_until(lambda: device.state["contactsReady"])
-                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(control("voiceCallButton")))
+                voice_call = control("voiceCallButton")
+                self.wait_until(lambda: voice_call.property("visible") and voice_call.property("enabled"))
+                # The controller publishes contacts before QML finishes laying out the buttons.
+                self.assertFalse(window.grabWindow().isNull())
+                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(voice_call))
                 self.wait_until(lambda: "call test-target audio" in device.logs)
 
                 frame = QImage(12, 12, QImage.Format.Format_RGB32)
