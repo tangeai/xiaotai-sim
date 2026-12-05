@@ -130,7 +130,7 @@ def mac_audio_library(formula: str, library: str) -> tuple[Path, Path]:
     if not dylib.is_file():
         raise ValueError(f"Missing {dylib}. Check that you are using Apple Silicon Homebrew.")
     if subprocess.run(
-        ["/usr/bin/xcrun", "lipo", "-verify_arch", "arm64", str(dylib)],
+        ["/usr/bin/xcrun", "lipo", str(dylib), "-verify_arch", "arm64"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     ).returncode:
