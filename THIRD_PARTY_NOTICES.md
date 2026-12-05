@@ -8,6 +8,8 @@ Python 依赖及版本约束见 `device-sim-py/requirements*.txt`。发行方应
 
 桌面包在 `licenses/speexdsp/` 内附带 SpeexDSP 的 BSD-3-Clause 许可。[SpeexDSP](https://www.speex.org/)
 
+AI 对讲使用 LiveKit Python SDK 的 WebRTC 音频处理接口。桌面包在 `licenses/livekit/` 内附带 LiveKit 的 Apache 2.0 许可，以及 wheel 提供的 WebRTC 和原生依赖许可声明。[LiveKit Python SDK](https://github.com/livekit/python-sdks) · [WebRTC 许可](https://webrtc.googlesource.com/src/+/refs/heads/main/LICENSE)
+
 macOS 桌面包在 `licenses/opus/` 内附带 libopus 的许可。[Opus COPYING](https://github.com/xiph/opus/blob/main/COPYING)
 
 桌面模拟器复用 xiaotai 的呼入和呼出铃声，许可见 `licenses/xiaotai/MIT.txt`。[铃声来源](https://github.com/tangeai/xiaotai/tree/e17e7b40077f3652443e2add40a419ab44951642/product/assets/audio/rings)

@@ -156,9 +156,17 @@ def main():
 
     app = dist / (NAME if is_windows else f"{NAME}.app")
     worker = app / (f"{NAME}-Worker.exe" if is_windows else f"Contents/MacOS/{NAME}")
+    smoke_env = {**os.environ, "XIAOTAI_DESKTOP_WORKER": "1"}
+    if is_windows:
+        # Exercise the frozen app without DLLs or Python modules from the build environment.
+        windows = Path(os.environ["SYSTEMROOT"])
+        smoke_env["PATH"] = os.pathsep.join((str(windows / "System32"), str(windows)))
+        for key in ("PYTHONPATH", "PYTHONHOME", "LIVEKIT_LIB_PATH", "QT_PLUGIN_PATH",
+                    "QT_QPA_PLATFORM_PLUGIN_PATH", "QML_IMPORT_PATH", "QML2_IMPORT_PATH"):
+            smoke_env.pop(key, None)
     smoke = subprocess.run(
         [str(worker), "--package-smoke-test"],
-        env={**env, "XIAOTAI_DESKTOP_WORKER": "1"}, cwd=work,
+        env=smoke_env, cwd=work,
         capture_output=True, encoding="utf-8", errors="replace", timeout=30,
     )
     print(smoke.stdout + smoke.stderr, flush=True)

@@ -3,7 +3,7 @@ import sys
 from importlib.metadata import distribution
 from pathlib import Path
 
-from PyInstaller.utils.hooks import copy_metadata
+from PyInstaller.utils.hooks import collect_dynamic_libs, copy_metadata
 
 root = Path(SPECPATH).resolve().parent
 source = root / "device-sim-py"
@@ -19,6 +19,7 @@ sdk_lib = Path(platform_dir) / DEFAULT_SDK_VERSION / "lib"
 libraries = ("libTiRTC.dll", "webrtc.dll") if is_windows else ("libTiRTC.dylib", "libtgrtc.dylib")
 binaries = [(str(root / "sdk" / sdk_lib / library), sdk_lib.as_posix()) for library in libraries]
 binaries.append((os.environ["XIAOTAI_PACKAGE_SPEEXDSP"], "aec"))
+binaries += collect_dynamic_libs("livekit.rtc")
 datas = [(str(root / "assets" / asset), "assets")
          for asset in ("audio.g711a", "video.h264", "ai.pcm", "ca-certificates.crt", "wx_xiaotai.png")]
 datas.append((app_icon, "assets"))
@@ -29,6 +30,9 @@ datas.append((str(root / "licenses" / "xiaotai" / "MIT.txt"), "licenses/xiaotai"
 datas += copy_metadata("PySide6-Essentials") + copy_metadata("shiboken6")
 datas += [(str(license_file), "licenses/qt") for license_file in (root / "licenses" / "qt").glob("*.txt")]
 datas.append((os.environ["XIAOTAI_PACKAGE_SPEEXDSP_LICENSE"], "licenses/speexdsp"))
+livekit_licenses = distribution("livekit").locate_file("livekit/rtc/resources/LICENSE.md")
+datas.append((str(livekit_licenses), "licenses/livekit"))
+datas.append((str(root / "licenses" / "livekit" / "Apache-2.0.txt"), "licenses/livekit"))
 if is_windows:
     opus = distribution("opuslib-next-bundled").locate_file("opuslib_next/_native/opus.dll")
     binaries.append((str(opus), "opuslib_next/_native"))
@@ -45,12 +49,26 @@ a = Analysis(
     pathex=[str(source)],
     binaries=binaries,
     datas=datas,
-    hiddenimports=["av", "av.video.reformatter", "sounddevice", "soxr"],
+    hiddenimports=["av", "av.video.reformatter", "sounddevice", "soxr", "livekit.rtc.resources"],
 )
 pyz = PYZ(a.pure)
 gui = EXE(pyz, a.scripts, [], exclude_binaries=True, name=name, console=False, upx=False,
           icon=app_icon if is_windows else None)
 if is_windows:
+    # The wheels register their own DLL search paths. Keep their copies and
+    # drop the identical root entries discovered by dependency analysis.
+    # Keep OpenCV's video I/O plugins available to automatic camera selection.
+    wheel_dlls = {
+        (Path(dest).name.casefold(), Path(src).resolve())
+        for dest, src, _ in a.binaries
+        if Path(dest).parent.name in {"av.libs", "numpy.libs"} and Path(dest).suffix.lower() == ".dll"
+    }
+    a.binaries = [
+        (dest, src, kind)
+        for dest, src, kind in a.binaries
+        if not (Path(dest).parent == Path(".")
+                and (Path(dest).name.casefold(), Path(src).resolve()) in wheel_dlls)
+    ]
     # The worker needs real standard streams even when the desktop launcher has no console.
     worker = EXE(pyz, a.scripts, [], exclude_binaries=True, name=name + "-Worker", console=True, upx=False)
     collect = COLLECT(gui, worker, a.binaries, a.datas, upx=False, name=name)

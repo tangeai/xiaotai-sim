@@ -21,7 +21,9 @@ python device_sim_main.py --mic-device 1 --speaker-device 3 --camera-index 0
 
 设备编号以本机列表为准，摄像头编号默认是 `0`。`--with-mic` 或 `--with-camera` 可单独开启一类外设，另一类继续使用文件。通用硬件音频的上下行必须采用同一 A-law 格式，支持 `alaw_8khz` 和 `alaw_16khz`。
 
-Windows 和 macOS 的电脑外设模式可以用 SpeexDSP 做声学回声消除（AEC）。桌面包内置该库。从源码运行时，Apple 芯片 Mac 执行 `brew install speexdsp`，Windows 使用 vcpkg 安装 `speexdsp:x64-windows` 后，将 `XIAOTAI_SPEEXDSP_LIBRARY` 设为 `libspeexdsp.dll` 的完整路径。音频会话中看到「SpeexDSP AEC 已启用」表示加载成功。
+Windows 和 macOS 的 AI 对讲默认使用 WebRTC AEC3。桌面包内置 LiveKit 的音频处理库，从源码运行时随 Python 依赖安装。出现「WebRTC AEC3 已启用」表示音频处理库加载成功。[LiveKit 音频处理接口](https://docs.livekit.io/reference/python/livekit/rtc/apm.html)
+
+其他电脑外设会话可使用 SpeexDSP。AI 对讲在 AEC3 无法加载时也会尝试 SpeexDSP。桌面包内置该库。从源码运行时，Apple 芯片 Mac 执行 `brew install speexdsp`，Windows 使用 vcpkg 安装 `speexdsp:x64-windows` 后，将 `XIAOTAI_SPEEXDSP_LIBRARY` 设为 `libspeexdsp.dll` 的完整路径。
 
 | 摄像头使用场景 | 上行视频 |
 |---|---|

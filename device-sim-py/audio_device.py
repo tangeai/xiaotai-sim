@@ -45,20 +45,21 @@ _SPK_PREFER = [
 
 
 def open_input_stream(device: "int | None", target_rate: int = 16000,
-                      channels: int = 1, pkt_ms: int = 20) -> "tuple[object, int]":
+                      channels: int = 1, pkt_ms: int = 20, *, callback=None) -> "tuple[object, int]":
     """打开麦克风输入流：target_rate → MME target_rate → 原生率+soxr
 
     返回 (RawInputStream, actual_rate)。多平台通用（Win/Mac/Linux）。
     """
     if not HAS_SD:
         raise RuntimeError("sounddevice 未安装")
+    options = {"callback": callback} if callback is not None else {}
 
     def _try(dev, rate):
         try:
             return sd.RawInputStream(
                 samplerate=rate, channels=channels, dtype="int16",
                 blocksize=rate * pkt_ms // 1000,
-                device=dev, latency="low",
+                device=dev, latency="low", **options,
             )
         except sd.PortAudioError:
             return None
@@ -86,26 +87,27 @@ def open_input_stream(device: "int | None", target_rate: int = 16000,
     s = sd.RawInputStream(
         samplerate=native, channels=channels, dtype="int16",
         blocksize=native * pkt_ms // 1000,
-        device=device, latency="low",
+        device=device, latency="low", **options,
     )
     return s, native
 
 
 def open_output_stream(device: "int | None", target_rate: int = 16000,
-                       channels: int = 1, pkt_ms: int = 20) -> "tuple[object, int]":
+                       channels: int = 1, pkt_ms: int = 20, *, callback=None) -> "tuple[object, int]":
     """打开扬声器输出流：target_rate → MME target_rate → 原生率+soxr
 
     返回 (RawOutputStream, actual_rate)。多平台通用（Win/Mac/Linux）。
     """
     if not HAS_SD:
         raise RuntimeError("sounddevice 未安装")
+    options = {"callback": callback} if callback is not None else {}
 
     def _try(dev, rate):
         try:
             return sd.RawOutputStream(
                 samplerate=rate, channels=channels, dtype="int16",
                 blocksize=rate * pkt_ms // 1000,
-                device=dev, latency="low",
+                device=dev, latency="low", **options,
             )
         except sd.PortAudioError:
             return None
@@ -131,7 +133,7 @@ def open_output_stream(device: "int | None", target_rate: int = 16000,
     s = sd.RawOutputStream(
         samplerate=native, channels=channels, dtype="int16",
         blocksize=native * pkt_ms // 1000,
-        device=device, latency="low",
+        device=device, latency="low", **options,
     )
     return s, native
 
