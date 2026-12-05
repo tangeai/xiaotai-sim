@@ -156,7 +156,7 @@ def main():
 
     app = dist / (NAME if is_windows else f"{NAME}.app")
     worker = app / (f"{NAME}-Worker.exe" if is_windows else f"Contents/MacOS/{NAME}")
-    smoke_env = {**os.environ, "XIAOTAI_DESKTOP_WORKER": "1"}
+    smoke_env = {**os.environ, "XIAOTAI_DESKTOP_WORKER": "1", "PYTHONIOENCODING": "utf-8"}
     if is_windows:
         # Exercise the frozen app without DLLs or Python modules from the build environment.
         windows = Path(os.environ["SYSTEMROOT"])
@@ -169,6 +169,8 @@ def main():
         env=smoke_env, cwd=work,
         capture_output=True, encoding="utf-8", errors="replace", timeout=30,
     )
+    # Keep the worker's Unicode diagnostics readable on Windows CI and in redirected logs.
+    sys.stdout.reconfigure(encoding="utf-8")
     print(smoke.stdout + smoke.stderr, flush=True)
     if smoke.returncode or "Desktop package ready:" not in smoke.stdout:
         raise SystemExit("Packaged worker failed its startup smoke test")
