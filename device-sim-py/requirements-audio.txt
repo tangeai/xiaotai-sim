@@ -1,4 +1,5 @@
 -r requirements.txt
 
-# Optional Windows microphone/speaker support for --with-mic and recognition recording/playback.
-sounddevice>=0.5.5
+# Windows and macOS already install sounddevice through requirements.txt.
+# Listing audio devices on Linux also needs the system PortAudio library.
+sounddevice>=0.5.5; sys_platform != "win32" and sys_platform != "darwin"

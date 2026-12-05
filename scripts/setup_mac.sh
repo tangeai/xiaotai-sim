@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
-# setup_mac.sh — macOS 开发环境一键安装
+# setup_mac.sh — macOS 源码运行环境安装
 #
 # 用法:
-#   chmod +x scripts/setup_mac.sh
-#   ./scripts/setup_mac.sh
-#
-# 完成后激活虚拟环境:
-#   source venv/bin/activate
-#   然后运行: python3 device_sim_main.py ...
+#   bash scripts/setup_mac.sh
+#   bash scripts/run.sh
 
 set -euo pipefail
 
@@ -59,32 +55,20 @@ else
     echo -e "${GREEN}✓ 虚拟环境已存在: $VENV_DIR${RESET}"
 fi
 
-# ── 3. 激活并安装依赖 ───────────────────────────────────────────────────────
+# ── 3. 安装依赖 ────────────────────────────────────────────────────────────
 echo ""
 echo -e "${CYAN}安装 Python 依赖...${RESET}"
-source "$VENV_DIR/bin/activate"
-pip install --upgrade pip -q
-pip install -r "$PROJECT_DIR/device-sim-py/requirements.txt"
+"$VENV_DIR/bin/python" -m pip install -r "$PROJECT_DIR/device-sim-py/requirements.txt"
 
-# ── 4. 检查扩展素材生成依赖（非首次启动必需） ──────────────────────────────
+# ── 4. 检查默认外设模式所需的原生依赖 ──────────────────────────────────
 echo ""
-echo -e "${CYAN}检查扩展素材生成依赖（可选）...${RESET}"
-_brew_missing=""
-for _cmd in espeak-ng ffmpeg; do
-    if command -v "$_cmd" &>/dev/null; then
-        echo -e "${GREEN}  ✓ $_cmd${RESET}"
-    else
-        echo -e "${RED}  ✗ $_cmd${RESET}"
-        _brew_missing="$_brew_missing $_cmd"
-    fi
-done
-
-if [ -n "$_brew_missing" ]; then
-    echo ""
-    echo -e "${CYAN}未安装可选依赖，不影响使用仓库随附的默认音视频素材。${RESET}"
-    echo "需要生成 Opus、AMR、H264 或 MJPEG 扩展素材时，请执行:"
-    echo "  brew install$_brew_missing"
+if ! command -v ffmpeg >/dev/null || ! "$VENV_DIR/bin/python" -c \
+    'import sys; sys.path.insert(0, sys.argv[1]); from ai_audio_codec import AudioCodec; AudioCodec("opus_16khz", encode=False).close()' \
+    "$PROJECT_DIR/device-sim-py" >/dev/null 2>&1; then
+    echo "默认外设模式需要 FFmpeg 和 Opus。请执行 brew install ffmpeg opus。"
+    echo "也可在启动时添加 --file-media 使用仓库随附的素材。"
 fi
+echo "打包和可选媒体依赖见 device-sim-py/README.md。"
 
 # ── 5. 完成 ─────────────────────────────────────────────────────────────────
 echo ""
@@ -92,8 +76,6 @@ echo -e "${GREEN}═════════════════════
 echo -e "${GREEN}  安装完成！${RESET}"
 echo -e "${GREEN}══════════════════════════════════════════${RESET}"
 echo ""
-echo "激活虚拟环境后运行:"
-echo "  source venv/bin/activate"
-echo "  # 文件模式请在启动命令后添加 --file-media"
-echo "  python3 device-sim-py/device_sim_main.py --endpoint=http://ep-open.tangeopen.com"
+echo "从仓库根目录运行，可在命令后添加 --file-media 使用测试素材。"
+echo "  bash scripts/run.sh"
 echo ""

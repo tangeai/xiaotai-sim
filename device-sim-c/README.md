@@ -46,7 +46,7 @@ TiRTC Linux C 参考实现面向设备接入和二次开发。它提供文件媒
 
 ## 编译与测试
 
-默认目标是 Linux x86_64，依赖 `libcurl`、OpenSSL `libcrypto`、`libmosquitto`、`cJSON`、`pthread` 和仓库附带的 TiRTC SDK。
+默认目标是 Linux x86_64（glibc）。`build-essential` 提供编译器、Make、链接工具和 libc 开发文件，`pkg-config` 提供链接参数。第三方库为 libcurl、OpenSSL libcrypto、Mosquitto 和 cJSON。TiRTC SDK 随仓库提供，使用相对路径加载。参考程序直接读取预编码素材。从仓库根目录执行以下命令。
 
 ```bash
 sudo apt update
