@@ -9,6 +9,8 @@ on:
       - '.github/workflows/desktop-packages.yaml'
       - 'scripts/package-desktop.py'
       - 'scripts/desktop-package.spec'
+      - 'device-sim-py/requirements*.txt'
+      - 'device-sim-py/sim_version.py'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -44,12 +46,38 @@ jobs:
           cache: pip
           cache-dependency-path: device-sim-py/requirements*.txt
       - name: Install packaging dependencies
-        run: python -m pip install -r device-sim-py/requirements-audio.txt pyinstaller==6.17.0
+        run: python -m pip install -r device-sim-py/requirements-desktop-build.txt
       - name: Install macOS audio libraries
         if: runner.os == 'macOS'
         run: brew install speexdsp opus
       - name: Build and test desktop bundle
         run: python scripts/package-desktop.py
+      - name: Verify version file in the desktop ZIP
+        shell: bash
+        env:
+          DESKTOP_TARGET: ${{ matrix.target }}
+          PYTHONUTF8: "1"
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          from zipfile import ZipFile
+
+          sys.path.insert(0, "device-sim-py")
+          from sim_version import DEVICE_SIM_VERSION
+
+          target = os.environ["DESKTOP_TARGET"]
+          with ZipFile(f"dist/XiaoTai-Sim-{target}.zip") as archive:
+              version = archive.read("VERSION.txt").decode("utf-8").splitlines()[1]
+          if version != f"版本：{DEVICE_SIM_VERSION}":
+              raise SystemExit(f"Unexpected version in {target} VERSION.txt: {version}")
+          PY
+      - name: Verify the archived macOS app signature
+        if: runner.os == 'macOS'
+        run: |
+          extracted="$(mktemp -d "${RUNNER_TEMP}/xiaotai-sim.XXXXXX")"
+          ditto -x -k dist/XiaoTai-Sim-macOS-arm64.zip "$extracted"
+          codesign --verify --deep --strict "$extracted/XiaoTai-Sim.app"
       - uses: actions/upload-artifact@v4
         with:
           name: XiaoTai-Sim-${{ matrix.target }}

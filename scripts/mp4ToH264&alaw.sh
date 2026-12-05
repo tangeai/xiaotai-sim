@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 将 mp4 转换为模拟器所需的 video.h264 和 audio.g711a
-# 用法: bash convert_media.sh input.mp4 [output_dir]
+# 用法: bash 'scripts/mp4ToH264&alaw.sh' input.mp4 [output_dir]
+# 依赖：Python 3、ffprobe 和支持 libx264 的 ffmpeg。
 #
 # 要点：
 #   - 重新编码（不用 copy），保证 SPS/PPS 在文件头

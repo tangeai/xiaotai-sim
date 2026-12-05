@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+from importlib.util import find_spec
 import os
 from pathlib import Path
 import platform
@@ -11,10 +12,16 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "device-sim-py"))
+from sim_version import DEVICE_SIM_VERSION
+
 NAME = "XiaoTai-Sim"
+PACKAGING_GUIDE = "https://github.com/tangeai/xiaotai-sim/blob/main/device-sim-py/README.md#打包桌面程序"
+BUILD_REQUIREMENTS = ROOT / "device-sim-py" / "requirements-desktop-build.txt"
 FFMPEG_COMMIT = "1c28c14f778a167936fe5e026e07b17223db39e5"
 SPEEXDSP_VERSION = "1.2.1-2"
 SPEEXDSP_URL = (
@@ -25,7 +32,7 @@ SPEEXDSP_SHA256 = "397f3e3b7922cc7016c965ba42a67c22372ab8e0c4c144eddd26092a562ac
 
 
 def windows_speexdsp(work: Path) -> tuple[Path, Path]:
-    vcpkg = os.environ.get("VCPKG_INSTALLATION_ROOT") or os.environ.get("VCPKG_ROOT")
+    vcpkg = os.environ.get("VCPKG_ROOT") or os.environ.get("VCPKG_INSTALLATION_ROOT")
     if not vcpkg and (vcpkg_exe := shutil.which("vcpkg.exe")):
         vcpkg = Path(vcpkg_exe).resolve().parent
     if vcpkg:
@@ -79,12 +86,18 @@ def mac_ffmpeg(work: Path, artifacts: Path) -> Path:
         raise SystemExit("FFmpeg checkout does not match the expected source")
     build = work / "ffmpeg-build"
     build.mkdir(exist_ok=True)
+    # FFmpeg accepts src/configure even when the checkout path contains spaces.
+    source_link = build / "src"
+    if not source_link.exists() and not source_link.is_symlink():
+        source_link.symlink_to(Path("..") / source.name, target_is_directory=True)
+    if source_link.resolve() != source:
+        raise SystemExit(f"Unexpected FFmpeg source link at {source_link}. Move {build} aside and retry.")
     flags = [
         "--disable-autodetect", "--disable-doc", "--disable-debug",
         "--disable-ffplay", "--disable-ffprobe", "--disable-network",
         "--enable-avfoundation", "--enable-videotoolbox",
     ]
-    subprocess.run([str(source / "configure"), *flags], cwd=build, check=True)
+    subprocess.run(["src/configure", *flags], cwd=build, check=True)
     subprocess.run(["make", "-j", str(os.cpu_count() or 2), "ffmpeg"], cwd=build, check=True)
     shutil.copyfile(source / "COPYING.LGPLv2.1", build / "COPYING.LGPLv2.1")
     # Include the exact corresponding source and the build recipe with the test artifact.
@@ -103,19 +116,102 @@ def mac_ffmpeg(work: Path, artifacts: Path) -> Path:
     return build / "ffmpeg"
 
 
+def mac_audio_library(formula: str, library: str) -> tuple[Path, Path]:
+    try:
+        prefix = Path(subprocess.check_output(
+            ["brew", "--prefix", "--installed", formula], text=True,
+        ).strip())
+    except FileNotFoundError as exc:
+        raise ValueError("Install Apple Silicon Homebrew and make brew available on PATH.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"Install {formula} with brew install {formula}.") from exc
+
+    dylib = prefix / "lib" / library
+    if not dylib.is_file():
+        raise ValueError(f"Missing {dylib}. Check that you are using Apple Silicon Homebrew.")
+    if subprocess.run(
+        ["/usr/bin/xcrun", "lipo", str(dylib), "-verify_arch", "arm64"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode:
+        raise ValueError(f"{dylib} is not usable as an arm64 library. Check your Homebrew installation.")
+    for filename in ("COPYING", "LICENSE"):
+        license_file = prefix / filename
+        if license_file.is_file():
+            return dylib, license_file
+    raise ValueError(f"Missing COPYING or LICENSE in {prefix}. Try brew reinstall {formula}.")
+
+
+def package_version(platform_label: str) -> str:
+    revision = "未知"
+    try:
+        prefix, _, commit = subprocess.check_output(
+            ["git", "rev-parse", "--show-prefix", "HEAD"], cwd=ROOT,
+            stderr=subprocess.DEVNULL,
+        ).partition(b"\n")
+        if not prefix.rstrip(b"\r") and commit.strip():
+            status = subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=normal"], cwd=ROOT,
+                stderr=subprocess.DEVNULL,
+            )
+            revision = commit.strip().decode("ascii")
+            if status:
+                revision += "（含未提交改动）"
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return (
+        f"小钛设备模拟器（{NAME}）\n"
+        f"版本：{DEVICE_SIM_VERSION}\n"
+        f"平台：{platform_label}\n"
+        f"源码提交：{revision}\n"
+    )
+
+
+def archive_desktop(app: Path, zip_path: Path, version_text: str, is_windows: bool) -> None:
+    with TemporaryDirectory(dir=zip_path.parent) as tmp:
+        archive = Path(tmp) / zip_path.name
+        if is_windows:
+            shutil.make_archive(str(archive.with_suffix("")), "zip", app.parent, app.name)
+        else:
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
+            subprocess.run([
+                "ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(archive),
+            ], check=True)
+        with ZipFile(archive, "a") as package:
+            package.writestr("VERSION.txt", version_text)
+        archive.replace(zip_path)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=f"Build setup: {PACKAGING_GUIDE}",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     is_windows = sys.platform == "win32"
     machine = platform.machine().lower()
-    if is_windows and machine in ("amd64", "x86_64"):
+    if is_windows and machine in ("amd64", "x86_64") and sys.maxsize > 2**32:
         target = "Windows-x64"
+        platform_label = "Windows x64"
     elif sys.platform == "darwin" and machine in ("arm64", "aarch64"):
         target = "macOS-arm64"
+        platform_label = "macOS（Apple 芯片）"
     else:
-        parser.error("Build on Windows x64 or an Apple Silicon Mac with a native Python.")
+        parser.error(f"Use native 64-bit Python on Windows x64 or Apple Silicon macOS. See {PACKAGING_GUIDE}")
+    if sys.version_info < (3, 11):
+        parser.error(f"Desktop packaging needs Python 3.11 or newer. Use Python 3.12 as in CI. See {PACKAGING_GUIDE}")
+    if find_spec("PyInstaller") is None:
+        command = f'"{sys.executable}" -m pip install -r "{BUILD_REQUIREMENTS}"'
+        launcher = "& " if is_windows else ""
+        parser.error(f"Install the desktop build dependencies in this Python environment. Run {launcher}{command}")
+    if not is_windows and subprocess.run(
+        ["/usr/bin/xcrun", "--find", "clang"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode:
+        parser.error(f"Install Xcode Command Line Tools with xcode-select --install. See {PACKAGING_GUIDE}")
 
+    version_text = package_version(platform_label)
     artifacts = args.output_dir.resolve()
     artifacts.mkdir(parents=True, exist_ok=True)
     work = ROOT / "build" / "desktop-package" / target
@@ -131,22 +227,16 @@ def main():
                 "Alternatively install speexdsp:x64-windows with vcpkg and set VCPKG_ROOT."
             )
     else:
-        native = Path(subprocess.check_output(["brew", "--prefix", "speexdsp"], text=True).strip())
-        speex = native / "lib" / "libspeexdsp.1.dylib"
-        speex_license = native / "COPYING"
-        if not speex.is_file() or not speex_license.is_file():
-            parser.error("Install SpeexDSP with brew install speexdsp.")
-    env["XIAOTAI_PACKAGE_SPEEXDSP"] = str(speex)
-    env["XIAOTAI_PACKAGE_SPEEXDSP_LICENSE"] = str(speex_license)
-    if not is_windows:
-        opus_prefix = Path(subprocess.check_output(["brew", "--prefix", "opus"], text=True).strip())
-        opus = opus_prefix / "lib" / "libopus.0.dylib"
-        opus_license = opus_prefix / "COPYING"
-        if not opus.is_file() or not opus_license.is_file():
-            parser.error("Install Opus with brew install opus.")
+        try:
+            speex, speex_license = mac_audio_library("speexdsp", "libspeexdsp.1.dylib")
+            opus, opus_license = mac_audio_library("opus", "libopus.0.dylib")
+        except ValueError as exc:
+            parser.error(f"{exc} See {PACKAGING_GUIDE}")
         env["XIAOTAI_PACKAGE_OPUS"] = str(opus)
         env["XIAOTAI_PACKAGE_OPUS_LICENSE"] = str(opus_license)
         env["XIAOTAI_PACKAGE_FFMPEG"] = str(mac_ffmpeg(work, artifacts))
+    env["XIAOTAI_PACKAGE_SPEEXDSP"] = str(speex)
+    env["XIAOTAI_PACKAGE_SPEEXDSP_LICENSE"] = str(speex_license)
 
     subprocess.run([
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
@@ -174,11 +264,7 @@ def main():
         raise SystemExit("Packaged worker failed its startup smoke test")
 
     zip_path = artifacts / f"{NAME}-{target}.zip"
-    if is_windows:
-        shutil.make_archive(str(zip_path.with_suffix("")), "zip", app.parent, app.name)
-    else:
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
-        subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(zip_path)], check=True)
+    archive_desktop(app, zip_path, version_text, is_windows)
     with zip_path.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     zip_path.with_suffix(".zip.sha256").write_text(f"{digest}  {zip_path.name}\n", encoding="ascii")

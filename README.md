@@ -25,10 +25,12 @@
 
 从源码运行需要 Python 3.10–3.14。在准备存放仓库的目录执行对应平台的命令。
 
+[打包 Windows / macOS 桌面 ZIP](device-sim-py/README.md#打包桌面程序) · [可选媒体依赖](device-sim-py/README.md#可选媒体依赖) · [编译 Linux C 参考实现](device-sim-c/README.md#编译与测试)
+
 ### Windows x64（PowerShell）
 
 ```powershell
-winget install -e --id Python.Python.3.14
+winget install -e --id Python.Python.3.14 --architecture x64
 winget install -e --id Git.Git
 ```
 
@@ -47,8 +49,7 @@ if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe device_sim_main.py }
 先安装 Homebrew，再执行以下命令。[Homebrew 安装](https://brew.sh/)
 
 ```bash
-brew install python@3.14
-brew install git ffmpeg opus
+brew install python@3.14 git ffmpeg opus
 git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
 cd xiaotai-sim/device-sim-py
 "$(brew --prefix python@3.14)/bin/python3.14" -m venv .venv-macos

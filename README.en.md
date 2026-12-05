@@ -25,10 +25,12 @@ Once the app opens, [link the device and view live video](#link-the-device-and-v
 
 Running from source requires Python 3.10–3.14. Use the commands for your platform in the directory where you want to clone the repository.
 
+[Build Windows and macOS desktop ZIPs](device-sim-py/README.md#打包桌面程序) · [Optional media dependencies](device-sim-py/README.md#可选媒体依赖) · [Build the Linux C reference implementation](device-sim-c/README.md#编译与测试) (Chinese)
+
 ### Windows x64 (PowerShell)
 
 ```powershell
-winget install -e --id Python.Python.3.14
+winget install -e --id Python.Python.3.14 --architecture x64
 winget install -e --id Git.Git
 ```
 
@@ -47,8 +49,7 @@ if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe device_sim_main.py }
 Install Homebrew first, then run the following commands. [Install Homebrew](https://brew.sh/)
 
 ```bash
-brew install python@3.14
-brew install git ffmpeg opus
+brew install python@3.14 git ffmpeg opus
 git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
 cd xiaotai-sim/device-sim-py
 "$(brew --prefix python@3.14)/bin/python3.14" -m venv .venv-macos
