@@ -155,6 +155,8 @@ class AiHardwareFailureTests(unittest.TestCase):
     def test_media_start_failures_join_both_workers_before_disconnect(self):
         self.ai._session_state = 'CONNECTING'
         workers = []
+        session_ended = threading.Event()
+        self.ended.side_effect = session_ended.set
         real_thread = threading.Thread
         def remember_thread(*args, **kwargs):
             worker = real_thread(*args, **kwargs)
@@ -169,11 +171,40 @@ class AiHardwareFailureTests(unittest.TestCase):
                 mock.patch.object(self.ai.threading, 'Thread', side_effect=remember_thread):
             self.ai._callback_guard.defer(self.ai._start_media_after_callback, 7, 123,
                                            name='test-media-start')
+            self.assertTrue(session_ended.wait(timeout=5))
             self.ai._callback_guard.wait_for_all()
         self.assertEqual(len(workers), 2)
         self.assertEqual(self.ai.get_state(), 'IDLE')
         self.ended.assert_called_once_with()
         self.disconnect.assert_called_once()
+
+    def test_media_start_keeps_audio_received_during_aec_initialization(self):
+        self.ai._session_state = 'CONNECTING'
+        echo = mock.Mock()
+        frame = (bytes(160), self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0)
+
+        def initialize(*_args):
+            self.ai._handle_audio(*frame)
+            return echo
+
+        with mock.patch.object(self.ai, 'create_webrtc_ai_audio', side_effect=initialize), \
+                mock.patch.object(self.ai.threading, 'Thread'):
+            self.ai._start_media_after_callback(7, 123)
+        self.assertEqual(self.ai._play_queue.get_nowait(), frame)
+
+    def test_partial_media_thread_start_cleans_up_started_worker(self):
+        self.ai._session_state = 'CONNECTING'
+        echo, mic, speaker = mock.Mock(), mock.Mock(), mock.Mock()
+        mic.is_alive.return_value = False
+        speaker.start.side_effect = RuntimeError('injected')
+        with mock.patch.object(self.ai, 'create_webrtc_ai_audio', return_value=echo), \
+                mock.patch.object(self.ai.threading, 'Thread', side_effect=[mic, speaker]):
+            self.ai._start_media_after_callback(7, 123)
+        mic.join.assert_called_once()
+        speaker.join.assert_not_called()
+        echo.close.assert_called_once()
+        self.disconnect.assert_called_once()
+        self.assertEqual(self.ai.get_state(), 'IDLE')
 
     def test_microphone_sends_twenty_ms_with_negotiated_metadata(self):
         import ctypes

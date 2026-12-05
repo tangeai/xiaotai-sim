@@ -431,10 +431,30 @@ def main():
         if missing:
             parser.error(f"打包依赖缺失：{missing}")
         if getattr(sys, "frozen", False):
+            import av
+
             from ai_audio_codec import validate_live_codecs
             from rtc_aec import AcousticEchoCanceller
+            from rtc_ai_aec import WebRtcAiAudio
 
             validate_live_codecs("alaw_8khz", DEFAULT_AI_DOWN_AUDIO_FORMAT)
+            with av.open(_default_video_file, format="h264") as media:
+                if next(media.decode(video=0), None) is None:
+                    parser.error("随附的 PyAV 无法解码 H.264")
+            av.CodecContext.create("libx264", "w")
+            if sys.platform == "win32":
+                import cv2
+
+                if not any(cv2.videoio_registry.hasBackend(backend)
+                           for backend in (cv2.CAP_DSHOW, cv2.CAP_MSMF)):
+                    parser.error("随附的 OpenCV 缺少 Windows 摄像头后端")
+            ai_audio = WebRtcAiAudio()
+            try:
+                silence = bytes(ai_audio.frame_bytes)
+                if ai_audio.process_capture(silence, time.monotonic()) != silence:
+                    parser.error("随附的 WebRTC AEC3 静音检查失败")
+            finally:
+                ai_audio.close()
             aec = AcousticEchoCanceller()
             try:
                 silence = bytes(aec.frame_bytes)
