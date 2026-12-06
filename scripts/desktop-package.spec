@@ -10,6 +10,7 @@ source = root / "device-sim-py"
 name = "XiaoTai-Sim"
 is_windows = sys.platform == "win32"
 signing_identity = None if is_windows else os.environ.get("XIAOTAI_CODESIGN_IDENTITY")
+entitlements = None if is_windows else str(root / "scripts" / "desktop-macos-entitlements.plist")
 app_icon = str(root / "assets" / "app-icon.png")
 platform_dir = "windows-x86_64" if is_windows else "macos-arm64"
 sys.path.insert(0, str(source))
@@ -55,7 +56,8 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 gui = EXE(pyz, a.scripts, [], exclude_binaries=True, name=name, console=False, upx=False,
-          icon=app_icon if is_windows else None, codesign_identity=signing_identity)
+          icon=app_icon if is_windows else None, codesign_identity=signing_identity,
+          entitlements_file=entitlements)
 if is_windows:
     # The wheels register their own DLL search paths. Keep their copies and
     # drop the identical root entries discovered by dependency analysis.

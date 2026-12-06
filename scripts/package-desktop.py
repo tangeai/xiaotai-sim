@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -183,6 +184,15 @@ def archive_desktop(app: Path, zip_path: Path, version_text: str, is_windows: bo
         archive.replace(zip_path)
 
 
+def verify_macos_capture_entitlements(app: Path) -> None:
+    embedded = subprocess.check_output(["codesign", "-d", "--xml", "--entitlements", "-", str(app)],
+                                       stderr=subprocess.PIPE)
+    entitlements = plistlib.loads(embedded) if embedded else {}
+    for key in ("com.apple.security.device.camera", "com.apple.security.device.audio-input"):
+        if entitlements.get(key) is not True:
+            raise SystemExit(f"Packaged app is missing required entitlement: {key}")
+
+
 def notarize_macos(app: Path, keychain: str) -> None:
     with TemporaryDirectory() as tmp:
         submission = Path(tmp) / "notarization.zip"
@@ -265,6 +275,8 @@ def main():
 
     app = dist / (NAME if is_windows else f"{NAME}.app")
     worker = app / (f"{NAME}-Worker.exe" if is_windows else f"Contents/MacOS/{NAME}")
+    if not is_windows:
+        verify_macos_capture_entitlements(app)
     smoke_env = {**os.environ, "XIAOTAI_DESKTOP_WORKER": "1", "PYTHONIOENCODING": "utf-8"}
     if is_windows:
         # Exercise the frozen app without DLLs or Python modules from the build environment.

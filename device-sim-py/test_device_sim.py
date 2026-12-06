@@ -210,6 +210,33 @@ class DeviceSimulatorTests(unittest.TestCase):
         dependencies.assert_not_called()
         camera.assert_not_called()
 
+    def test_desktop_continues_after_default_camera_times_out(self):
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform):
+                self._assert_desktop_continues_after_default_camera_times_out(platform)
+
+    def _assert_desktop_continues_after_default_camera_times_out(self, platform):
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {device_sim_main.WORKER_ENV: "1"}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "platform", platform), \
+                mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py"]), \
+                mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
+                mock.patch.dict("sys.modules", {"rtc_ai_hw": mock.Mock()}), \
+                mock.patch("ai_audio_codec.validate_live_codecs"), \
+                mock.patch("audio_device.configure_audio_devices"), \
+                mock.patch("audio_device.select_speaker"), \
+                mock.patch.object(device_sim_main, "validate_camera_source",
+                                  side_effect=RuntimeError("等待摄像头 0 首帧超时")), \
+                mock.patch.object(device_sim_main, "emit") as emit, \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                redirect_stderr(stderr), self.assertRaisesRegex(RuntimeError, "discovery"):
+            device_sim_main.main()
+        media = next(call.kwargs["media"] for call in emit.call_args_list if "media" in call.kwargs)
+        self.assertTrue(media["speaker"])
+        self.assertIsNone(media["audio"])
+        self.assertTrue(media["video"].endswith("video.h264"))
+        self.assertIn("使用视频素材，麦克风保持启用", stderr.getvalue())
+
     def test_unsupported_python_is_rejected_before_opening_window(self):
         import runpy
 
