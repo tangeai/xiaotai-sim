@@ -37,7 +37,8 @@ jobs:
           - runner: macos-15
             target: macOS-arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    environment: ${{ matrix.target == 'macOS-arm64' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'macos-signing' || 'desktop-build' }}
+    timeout-minutes: ${{ matrix.target == 'macOS-arm64' && 60 || 30 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -50,8 +51,48 @@ jobs:
       - name: Install macOS audio libraries
         if: runner.os == 'macOS'
         run: brew install speexdsp opus
+      - name: Load Apple signing identity for a manual main build
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${DEVELOPER_ID_P12_BASE64:?}" "${DEVELOPER_ID_P12_PASSWORD:?}"
+          : "${NOTARY_TEAM_ID:?}" "${NOTARY_APPLE_ID:?}" "${NOTARY_PASSWORD:?}"
+          umask 077
+          certificate="$(mktemp "$RUNNER_TEMP/xiaotai-p12.XXXXXX")"
+          trap 'unlink "$certificate"' EXIT
+          keychain="$RUNNER_TEMP/xiaotai-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 --decode > "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -k "$keychain" -f pkcs12 \
+            -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          identity="$(security find-identity -v -p codesigning "$keychain" |
+            awk '/"Developer ID Application:/ { id=$2; found++ } END { if (found == 1) print id; else exit 1 }')"
+          xcrun notarytool store-credentials xiaotai-sim-ci --keychain "$keychain" \
+            --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD"
+          {
+            printf 'XIAOTAI_CODESIGN_IDENTITY=%s\n' "$identity"
+            printf 'XIAOTAI_NOTARY_KEYCHAIN=%s\n' "$keychain"
+          } >> "$GITHUB_ENV"
       - name: Build and test desktop bundle
         run: python scripts/package-desktop.py
+      - name: Remove the Apple signing keychain
+        if: always() && runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        run: |
+          keychain="$RUNNER_TEMP/xiaotai-signing.keychain-db"
+          if test -f "$keychain"; then security delete-keychain "$keychain"; fi
       - name: Verify version file in the desktop ZIP
         shell: bash
         env:
