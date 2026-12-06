@@ -211,6 +211,8 @@ brew install python@3.12 speexdsp opus &&
 
 脚本从 GitHub 获取并编译随包分发的 FFmpeg 8.0.2。归档和签名检查使用系统自带的 `ditto` 和 `codesign`。
 
+检查解压后的成品用 `python scripts/package-desktop.py --verify-macos-app "/路径/XiaoTai-Sim.app"`。该命令校验签名、相机和麦克风 entitlement、局域网及音视频权限说明，以及 FFmpeg 的相机权限。macOS 仍会向用户请求授权。
+
 | 打包报错 | 排查 |
 |---|---|
 | 找不到 `brew`，或终端调用的是 Intel 版 Homebrew | 运行 `command -v brew` 和 `brew --prefix` 检查当前 Homebrew。使用默认安装路径时，可运行 `eval "$(/opt/homebrew/bin/brew shellenv)"` 更新当前终端的环境。 |

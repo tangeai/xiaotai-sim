@@ -85,5 +85,6 @@ else:
         info_plist={
             "NSCameraUsageDescription": "小钛设备模拟器使用相机发送实时视频。",
             "NSMicrophoneUsageDescription": "小钛设备模拟器使用麦克风采集设备音频。",
+            "NSLocalNetworkUsageDescription": "小钛设备模拟器通过局域网连接设备服务并传输实时音视频。",
         },
     )

@@ -184,13 +184,27 @@ def archive_desktop(app: Path, zip_path: Path, version_text: str, is_windows: bo
         archive.replace(zip_path)
 
 
-def verify_macos_capture_entitlements(app: Path) -> None:
-    embedded = subprocess.check_output(["codesign", "-d", "--xml", "--entitlements", "-", str(app)],
-                                       stderr=subprocess.PIPE)
-    entitlements = plistlib.loads(embedded) if embedded else {}
+def macos_entitlements(path: Path) -> dict:
+    contents = subprocess.check_output(
+        ["codesign", "-d", "--xml", "--entitlements", "-", str(path)], stderr=subprocess.PIPE,
+    )
+    return plistlib.loads(contents) if contents else {}
+
+
+def verify_macos_permissions(app: Path) -> None:
+    with (app / "Contents" / "Info.plist").open("rb") as file:
+        info = plistlib.load(file)
+    for key in ("NSCameraUsageDescription", "NSMicrophoneUsageDescription", "NSLocalNetworkUsageDescription"):
+        description = info.get(key)
+        if not isinstance(description, str) or not description.strip():
+            raise SystemExit(f"Packaged app is missing required usage description: {key}")
+    entitlements = macos_entitlements(app)
     for key in ("com.apple.security.device.camera", "com.apple.security.device.audio-input"):
         if entitlements.get(key) is not True:
             raise SystemExit(f"Packaged app is missing required entitlement: {key}")
+    ffmpeg = app / "Contents" / "Frameworks" / "bin" / "ffmpeg"
+    if macos_entitlements(ffmpeg).get("com.apple.security.device.camera") is not True:
+        raise SystemExit("Packaged FFmpeg is missing the camera entitlement")
 
 
 def notarize_macos(app: Path, keychain: str) -> None:
@@ -218,7 +232,14 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument("--verify-macos-app", type=Path, help="check the signature and permissions of an extracted macOS app")
     args = parser.parse_args()
+    if args.verify_macos_app is not None:
+        if sys.platform != "darwin":
+            parser.error("--verify-macos-app requires macOS")
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(args.verify_macos_app)], check=True)
+        verify_macos_permissions(args.verify_macos_app)
+        return
     is_windows = sys.platform == "win32"
     machine = platform.machine().lower()
     if is_windows and machine in ("amd64", "x86_64") and sys.maxsize > 2**32:
@@ -276,7 +297,7 @@ def main():
     app = dist / (NAME if is_windows else f"{NAME}.app")
     worker = app / (f"{NAME}-Worker.exe" if is_windows else f"Contents/MacOS/{NAME}")
     if not is_windows:
-        verify_macos_capture_entitlements(app)
+        verify_macos_permissions(app)
     smoke_env = {**os.environ, "XIAOTAI_DESKTOP_WORKER": "1", "PYTHONIOENCODING": "utf-8"}
     if is_windows:
         # Exercise the frozen app without DLLs or Python modules from the build environment.
