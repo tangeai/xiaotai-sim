@@ -498,7 +498,8 @@ def main():
     if args.file_media and (args.with_mic or args.with_camera or
                             args.mic_device is not None or args.speaker_device is not None):
         parser.error("--file-media 不能与外设参数同时使用")
-    if not args.file_media and not args.with_mic and not args.with_camera:
+    use_default_peripherals = not (args.file_media or args.with_mic or args.with_camera)
+    if use_default_peripherals:
         args.with_mic = args.with_camera = True
     if not args.with_mic and (args.mic_device is not None or args.speaker_device is not None):
         parser.error("选择音频设备需要启用麦克风")
@@ -570,8 +571,16 @@ def main():
         try:
             validate_camera_source(args.camera_index)
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
-            parser.error(f"--with-camera 初始化失败: {exc}")
-        args.up_video_file = camera_source_uri(args.camera_index)
+            if not (sys.platform in ("darwin", "win32") and use_default_peripherals
+                    and os.environ.get(WORKER_ENV) == "1"
+                    and not is_camera_source(args.up_video_file)):
+                parser.error(f"--with-camera 初始化失败: {exc}")
+            args.with_camera = False
+            fallback = "使用视频素材" if args.up_video_file else "以纯音频继续"
+            print(f"[device] 摄像头初始化失败：{exc}。{fallback}，麦克风保持启用。",
+                  file=sys.stderr, flush=True)
+        else:
+            args.up_video_file = camera_source_uri(args.camera_index)
     if AUDIO_FORMATS[args.down_audio_format].codec not in ("alaw", "amr", "opus"):
         parser.error("--down-audio-format 必须使用 VoIP 支持的 alaw/amr/opus 编码")
 

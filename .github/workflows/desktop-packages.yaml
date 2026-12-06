@@ -9,6 +9,7 @@ on:
       - '.github/workflows/desktop-packages.yaml'
       - 'scripts/package-desktop.py'
       - 'scripts/desktop-package.spec'
+      - 'scripts/desktop-macos-entitlements.plist'
       - 'device-sim-py/requirements*.txt'
       - 'device-sim-py/sim_version.py'
   workflow_dispatch:
@@ -113,12 +114,19 @@ jobs:
           if version != f"版本：{DEVICE_SIM_VERSION}":
               raise SystemExit(f"Unexpected version in {target} VERSION.txt: {version}")
           PY
-      - name: Verify the archived macOS app signature
+      - name: Verify the archived macOS app signature and permissions
         if: runner.os == 'macOS'
         run: |
           extracted="$(mktemp -d "${RUNNER_TEMP}/xiaotai-sim.XXXXXX")"
           ditto -x -k dist/XiaoTai-Sim-macOS-arm64.zip "$extracted"
-          codesign --verify --deep --strict "$extracted/XiaoTai-Sim.app"
+          app="$extracted/XiaoTai-Sim.app"
+          python scripts/package-desktop.py --verify-macos-app "$app"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]; then
+            codesign -dv --verbose=4 "$app" > "$extracted/signature.txt" 2>&1
+            grep -q '^Authority=Developer ID Application:' "$extracted/signature.txt"
+            grep -q '(runtime)' "$extracted/signature.txt"
+            xcrun stapler validate "$app"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: XiaoTai-Sim-${{ matrix.target }}

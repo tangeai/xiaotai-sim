@@ -70,7 +70,7 @@ python3 -m venv .venv
   ./.venv/bin/python device_sim_main.py
 ```
 
-Windows 和 macOS 默认使用本机外设。首次启动请允许访问相机和麦克风。想用测试素材时，在启动命令末尾加 `--file-media`。
+Windows 和 macOS 默认使用本机外设。首次启动请允许访问相机和麦克风。桌面版无法打开默认相机时会保留麦克风，并改用随包视频；命令行显式指定 `--with-camera` 时会报告初始化错误。想用测试素材时，在启动命令末尾加 `--file-media`。
 
 Ubuntu 和 WSL 默认使用模拟音视频。图形显示可用时会打开 Qt 窗口，否则在终端运行。也可以加 `--headless` 直接从终端启动。
 
