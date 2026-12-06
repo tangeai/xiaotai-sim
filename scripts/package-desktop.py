@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 from importlib.util import find_spec
+import json
 import os
 from pathlib import Path
 import platform
@@ -182,6 +183,24 @@ def archive_desktop(app: Path, zip_path: Path, version_text: str, is_windows: bo
         archive.replace(zip_path)
 
 
+def notarize_macos(app: Path, keychain: str) -> None:
+    with TemporaryDirectory() as tmp:
+        submission = Path(tmp) / "notarization.zip"
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
+        subprocess.run([
+            "ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(submission),
+        ], check=True)
+        result = subprocess.check_output([
+            "xcrun", "notarytool", "submit", str(submission), "--wait", "--timeout", "25m",
+            "--keychain", keychain, "--keychain-profile", "xiaotai-sim-ci", "--output-format", "json",
+        ], text=True)
+        status = json.loads(result).get("status")
+        if status != "Accepted":
+            raise SystemExit(f"Apple notarization did not succeed: {result}")
+    subprocess.run(["xcrun", "stapler", "staple", str(app)], check=True)
+    subprocess.run(["xcrun", "stapler", "validate", str(app)], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -264,6 +283,12 @@ def main():
     print(smoke.stdout + smoke.stderr, flush=True)
     if smoke.returncode or "Desktop package ready:" not in smoke.stdout:
         raise SystemExit("Packaged worker failed its startup smoke test")
+
+    notary_keychain = os.environ.get("XIAOTAI_NOTARY_KEYCHAIN")
+    if not is_windows and notary_keychain:
+        if not os.environ.get("XIAOTAI_CODESIGN_IDENTITY"):
+            raise SystemExit("A Developer ID signing identity is required for notarization")
+        notarize_macos(app, notary_keychain)
 
     zip_path = artifacts / f"{NAME}-{target}.zip"
     archive_desktop(app, zip_path, version_text, is_windows)
