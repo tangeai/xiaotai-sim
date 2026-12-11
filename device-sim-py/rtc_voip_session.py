@@ -10,6 +10,7 @@ rtc_voip_session.py — VoIP 来/去电状态机
 """
 
 import json
+import sqlite3
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ import time
 import requests
 import rtc_voip
 import http_trace
+from rtc_voip import VoipMediaEnd
 from call_type_policy import CallTypeError, VideoUnavailableError, resolve_call_type
 from desktop_events import emit
 from terminal_ui import print_box
@@ -84,6 +86,18 @@ def _extract_wx_openid(payload: dict) -> str:
     )
 
 
+def _room_key(payload: dict) -> tuple[str, str] | None:
+    app, room = payload.get("wx_app_id"), payload.get("wx_room_id")
+    if _valid_room(app, room):
+        return app, room
+    return None
+
+
+def _valid_room(app, room) -> bool:
+    return (isinstance(app, str) and 0 < len(app) <= 64
+            and isinstance(room, str) and 0 < len(room) <= 128)
+
+
 class VoipCallState:
     """VoIP 来/去电状态机，实现 handler 接口供 device_flow 路由消息。"""
 
@@ -91,7 +105,7 @@ class VoipCallState:
                  mqtt_token: str, voip_audio: str, auth_list: list = None,
                  before_start=None, after_stop=None, before_accept=None,
                  before_continue=None, before_accept_ticket=None,
-                 video_capable: bool | None = None):
+                 video_capable: bool | None = None, room_history=None):
         self._voip_server  = voip_server
         self._device_id    = device_id
         self._mqtt_token   = mqtt_token
@@ -123,8 +137,33 @@ class VoipCallState:
         self._outgoing_generation = 0
         self._ended_outgoing_calls = {}
         self._active_room_id  = ""
+        self._active_app_id = ""
         self._active_room_outgoing = False
         self._lock = threading.Lock()
+        self._room_history = room_history
+        self._room_transition = threading.RLock()
+        self._room_media = {}
+        self._room_ended_submitter = None
+        self._ending_reports = set()
+
+    def admit_room_notification(self, payload: dict) -> bool:
+        room = _room_key(payload)
+        if room is None:
+            return not payload.get("wx_app_id")
+        with self._room_transition:
+            if not payload.get("peer_id") or not payload.get("token"):
+                return True
+            try:
+                if self._room_history is None or self._room_history.remember(room):
+                    return True
+            except (sqlite3.Error, OSError):
+                _warn("无法保存微信房间身份，忽略本次来电")
+            with self._lock:
+                live = (_room_key(self._pending_call) == room
+                        or (self._active_app_id, self._active_room_id) == room)
+        if not live:
+            self._reject_later(payload, 7)
+        return False
 
     def set_reject_submitter(self, submitter) -> None:
         """Inject the MQTT-safe background submitter owned by the router."""
@@ -133,6 +172,9 @@ class VoipCallState:
     def set_callers_refresh_submitter(self, submitter) -> None:
         """Inject the process-owned background executor for contact refresh."""
         self._callers_refresh_submitter = submitter
+
+    def set_room_ended_submitter(self, submitter) -> None:
+        self._room_ended_submitter = submitter
 
     def _reject_later(self, payload: dict, reason: int) -> None:
         self._reject_submitter(dict(payload), reason)
@@ -242,21 +284,33 @@ class VoipCallState:
                     return str(contact.get("remark") or "")
         return ""
 
-    def _begin_session(self, room_id: str, action,
+    def _begin_session(self, room_id: str, app_id: str, action,
                        consume_pending: bool = False) -> bool:
+        room = (app_id, room_id)
+
+        def start_media():
+            with self._room_transition:
+                with self._lock:
+                    if (self._active_app_id, self._active_room_id) != room:
+                        raise RuntimeError("微信房间已结束或已取消")
+                media = action()
+                if _valid_room(*room) and isinstance(media, VoipMediaEnd):
+                    self._room_media[room] = media
+                    media.when_closed(lambda: self._media_closed(room, media))
+
         try:
             if consume_pending and self._before_accept_ticket:
-                self._before_accept_ticket(action, room_id)
+                self._before_accept_ticket(start_media, room_id)
             else:
                 callback = (
                     self._before_accept if consume_pending
                     else self._before_continue
                 )
-                callback(action)
+                callback(start_media)
             return True
         except Exception as exc:
             with self._lock:
-                if self._active_room_id == room_id:
+                if (self._active_app_id, self._active_room_id) == room:
                     self._active_room_id = ""
             _warn(f"VoIP 会话启动失败 room={room_id}: {exc}")
             return False
@@ -357,6 +411,7 @@ class VoipCallState:
                     else ("audio" if wx_room_type == "voice" else "video")
                 )
                 self._active_room_id  = wx_room_id
+                self._active_app_id = wx_app_id
                 was_cancel_requested = self._outgoing_cancel_requested
                 self._active_room_outgoing = not was_cancel_requested
                 if is_outgoing:
@@ -364,7 +419,7 @@ class VoipCallState:
             if was_cancel_requested:
                 _ok(f"外呼取消：房间已到达 room={wx_room_id}，自动进房间后发送 0x2001 挂断")
                 self._begin_session(
-                    wx_room_id,
+                    wx_room_id, wx_app_id,
                     lambda: rtc_voip.start_session(
                         peer_id, token, self._voip_audio,
                         with_video=(call_type != "audio"),
@@ -378,7 +433,7 @@ class VoipCallState:
                     f"openid={wx_user_openid or '-'} room={wx_room_id}，自动接听"
                 )
                 started = self._begin_session(
-                    wx_room_id,
+                    wx_room_id, wx_app_id,
                     lambda: rtc_voip.start_session(
                         peer_id, token, self._voip_audio,
                         with_video=(call_type != "audio"),
@@ -502,8 +557,9 @@ class VoipCallState:
         with self._lock:
             if self._pending_call.get("wx_room_id") != room_id:
                 return False
-            self._pending_call.clear()
+            pending, self._pending_call = self._pending_call, {}
             self._incoming_generation += 1
+        self._reject_later(pending, 7)
         _warn(f"VoIP 来电等待接听超时，已清理 room_id={room_id}")
         return True
 
@@ -541,12 +597,13 @@ class VoipCallState:
             if pending:
                 self._pending_call.clear()
                 self._active_room_id = pending["wx_room_id"]
+                self._active_app_id = pending["wx_app_id"]
                 self._active_room_outgoing = False
         if not pending:
             _warn("当前没有待确认的来电")
             return
         started = self._begin_session(
-            pending["wx_room_id"],
+            pending["wx_room_id"], pending["wx_app_id"],
             lambda: rtc_voip.start_session(
                 pending["peer_id"], pending["token"], self._voip_audio,
                 session_role="wx_caller",
@@ -612,7 +669,13 @@ class VoipCallState:
             self._active_room_id = ""
         self._after_stop()
 
-    def on_call_cancel(self, p: dict) -> None:
+    def on_call_cancel(self, p: dict) -> tuple[tuple[str, str], bool, bool] | None:
+        if "wx_app_id" in p:
+            room = _room_key(p)
+            if room is not None:
+                return self._cancel_registered_room(room)
+            return None
+
         wx_room_id = p.get("wx_room_id", "")
         wx_user_openid = _extract_wx_openid(p)
         wx_call_id = p.get("wx_call_id", "")
@@ -674,6 +737,80 @@ class VoipCallState:
             if cancelled_outgoing:
                 emit(call_error="unanswered")
             self._after_stop()
+
+    def _cancel_registered_room(self, room: tuple[str, str]):
+        with self._room_transition:
+            saved = True
+            try:
+                if self._room_history is not None:
+                    self._room_history.remember(room)
+            except (sqlite3.Error, OSError):
+                _warn("无法保存微信房间取消记录，等待服务端重发")
+                saved = False
+            media_will_report = room in self._room_media
+            with self._lock:
+                pending = _room_key(self._pending_call) == room
+                if pending:
+                    self._pending_call.clear()
+                    self._incoming_generation += 1
+                active = (self._active_app_id, self._active_room_id) == room
+                outgoing = active and self._active_room_outgoing
+                if active:
+                    self._active_room_id = ""
+                    self._incoming_generation += 1
+            if active:
+                state = rtc_voip.get_state()
+                if outgoing and state in ("IDLE", "CONNECTING"):
+                    emit(call_error="unanswered")
+                rtc_voip.stop_session()
+                self._after_stop()
+            return room, pending or active, saved and not media_will_report
+
+    def _media_closed(self, room: tuple[str, str], media: VoipMediaEnd) -> None:
+        with self._room_transition:
+            if self._room_media.get(room) is not media:
+                return
+            self._room_media.pop(room)
+        self.submit_room_ended(room)
+
+    def submit_room_ended(self, room: tuple[str, str]) -> None:
+        # MySQL retains pending revocations until a matching acknowledgement.
+        # A replay after failure, queue overflow or reboot serves as the retry.
+        if self._room_ended_submitter is None:
+            return
+        with self._room_transition:
+            if room in self._room_media or room in self._ending_reports:
+                return
+            self._ending_reports.add(room)
+        try:
+            submitted = self._room_ended_submitter(self._report_room_ended, room)
+        except Exception:
+            submitted = False
+            _warn("微信通话结束确认任务提交失败")
+        if not submitted:
+            with self._room_transition:
+                self._ending_reports.discard(room)
+
+    def _report_room_ended(self, room: tuple[str, str]) -> None:
+        try:
+            if self._room_history is not None:
+                self._room_history.remember(room)
+            response = http_trace.request(
+                "POST", f"{self._voip_server.rstrip('/')}/v1/voip/device/call-ended",
+                headers={"Authorization": f"Bearer {self._mqtt_token}"},
+                json={"wx_app_id": room[0], "wx_room_id": room[1]},
+                timeout=5,
+            )
+            body = response.json()
+            if response.status_code != 200 or not isinstance(body, dict) or body.get("code") != 0:
+                _warn("微信通话结束确认未成功，等待服务端重发")
+        except (requests.RequestException, ValueError):
+            _warn("微信通话结束确认失败，等待服务端重发")
+        except (sqlite3.Error, OSError):
+            _warn("无法保存微信房间身份，未提交结束确认")
+        finally:
+            with self._room_transition:
+                self._ending_reports.discard(room)
 
     def do_call(self, target: dict, call_type: str | None = None) -> None:
         try:

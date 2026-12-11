@@ -438,9 +438,15 @@ def main():
             from desktop_video import RemoteVideo
             from rtc_aec import AcousticEchoCanceller
             from rtc_ai_aec import WebRtcAiAudio
+            from voip_room_history import VoipRoomHistory
 
             validate_live_codecs("alaw_8khz", DEFAULT_AI_DOWN_AUDIO_FORMAT)
             with TemporaryDirectory() as directory, av.open(_default_video_file, format="h264") as media:
+                room_path = Path(directory) / "voip_rooms.sqlite3"
+                room = ("fixture-app", "fixture-room")
+                if (not VoipRoomHistory(room_path, "smoke-test", "device").remember(room)
+                        or VoipRoomHistory(room_path, "smoke-test", "device").remember(room)):
+                    parser.error("桌面包无法持久保存微信房间防重记录")
                 preview_path = Path(directory) / "frame.png"
                 preview = RemoteVideo(preview_path, "h264", print, rotation=90)
                 for packet in media.demux(video=0):

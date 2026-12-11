@@ -39,6 +39,7 @@ _STATE_FIELDS = {
     "speaker": "_speaker",
     "mic_capture": "_mic_capture",
     "received_audio": "_received_audio",
+    "media_end": "_media_end",
 }
 
 
@@ -549,27 +550,41 @@ class RtcVoipTests(unittest.TestCase):
             rtc_voip._video_file_path = ""
             rtc_voip._device_id = "DEV000001"
             rtc_voip._connect_cb_refs = {}
-            captured = {}
+            captured = []
+            runtime = rtc_voip.process_tirtc_runtime
+            runtime._callback_guard.start()
+            self.addCleanup(runtime._callback_guard.close)
 
             def whip_connect(_peer_id, _token, callback, _user_data):
-                captured["callback"] = callback
+                captured.append(callback)
                 return 0
 
             with mock.patch.object(rtc_voip, "_log_whip_connect_params"), \
                     mock.patch.object(rtc_voip.sdk, "TiRtcWhipConnect", side_effect=whip_connect), \
-                    mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect") as disconnect:
-                rtc_voip.start_session("whips://peer", "token", audio_path, with_video=False)
+                    mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect", return_value=0) as disconnect:
+                old_media = rtc_voip.start_session("whips://peer", "token", audio_path, with_video=False)
                 self.assertEqual(rtc_voip._session_state, "CONNECTING")
 
                 rtc_voip.stop_session()
                 self.assertEqual(rtc_voip._session_state, "IDLE")
+                self.assertFalse(old_media.is_set())
+                new_media = rtc_voip.start_session("whips://peer", "token", audio_path, with_video=False)
+                new_timer = rtc_voip._whip_connect_timer
 
-                captured["callback"](0, ctypes.c_void_p(0x4321), None)
+                captured[0](0, ctypes.c_void_p(0x4321), None)
                 rtc_voip._callback_guard.wait_for_all()
-                self.assertEqual(rtc_voip._session_state, "IDLE")
+                self.assertFalse(old_media.is_set())
+                runtime._on_disconnected(0x4321)
+                runtime._callback_guard.wait_for_all()
+                self.assertTrue(old_media.is_set())
+                self.assertFalse(new_media.is_set())
+                self.assertEqual(rtc_voip._session_state, "CONNECTING")
+                self.assertIs(rtc_voip._whip_connect_timer, new_timer)
                 self.assertIsNone(rtc_voip._active_hconn)
                 disconnect.assert_called_once()
                 self.assertEqual(disconnect.call_args.args[0].value, 0x4321)
+                rtc_voip.stop_session()
+                captured[1](1, None, None)
 
     def test_async_connect_failure_notifies_session_end(self):
         with tempfile.TemporaryDirectory() as root:
@@ -603,6 +618,36 @@ class RtcVoipTests(unittest.TestCase):
 
             self.assertEqual(rtc_voip._session_state, "IDLE")
             session_end.assert_called_once_with()
+
+    def test_disconnect_error_keeps_media_end_without_acknowledgement(self):
+        media_end = rtc_voip.VoipMediaEnd()
+        finished = mock.Mock()
+        media_end.when_closed(finished)
+        with mock.patch.object(rtc_voip, "_media_end", media_end), \
+                mock.patch.object(rtc_voip, "_session_state", "IN_CALL"), \
+                mock.patch.object(rtc_voip, "_active_hconn", 0x1234), \
+                mock.patch.object(rtc_voip, "_close_receive_files"), \
+                mock.patch.object(rtc_voip.sdk, "TiRtcSendCommand"), \
+                mock.patch.object(rtc_voip.sdk, "TiRtcGetErrorStr", return_value=b"disconnect failed"), \
+                mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect", return_value=-1) as disconnect:
+            rtc_voip.stop_session()
+            self.assertTrue(media_end.media_stopped.is_set())
+            self.assertFalse(media_end.is_set())
+            finished.assert_not_called()
+            disconnect.assert_called_once()
+
+    def test_late_handle_disconnect_error_keeps_media_end_without_acknowledgement(self):
+        media_end = rtc_voip.VoipMediaEnd()
+        media_end.mark_media_stopped()
+        finished = mock.Mock()
+        media_end.when_closed(finished)
+        with mock.patch.object(rtc_voip, "_err") as error, \
+                mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect", return_value=-1):
+            rtc_voip._disconnect_stale_after_callback(0x1234, media_end)
+            rtc_voip._callback_guard.wait_for_all()
+        error.assert_called_once()
+        self.assertFalse(media_end.is_set())
+        finished.assert_not_called()
 
     def test_cancel_on_connect_notifies_session_end_after_explicit_stop(self):
         with tempfile.TemporaryDirectory() as root:
@@ -715,11 +760,16 @@ class RtcVoipTests(unittest.TestCase):
         self.assertEqual(disconnect.call_args.args[0].value, 0x1234)
 
     def test_hangup_releases_connection_after_both_media_workers_exit(self):
+        runtime = rtc_voip.process_tirtc_runtime
+        runtime._callback_guard.start()
+        self.addCleanup(runtime._callback_guard.close)
         for local_hangup in (True, False):
             with self.subTest(local_hangup=local_hangup):
                 events = mock.Mock()
                 rtc_voip._session_state = "IN_CALL"
                 rtc_voip._active_hconn = 0x1234
+                media_end = rtc_voip._media_end = rtc_voip.VoipMediaEnd()
+                media_end.when_closed(events.media_closed)
                 rtc_voip._stream_stop.clear()
                 rtc_voip._stream_thread = mock.Mock(join=events.audio_join)
                 rtc_voip._stream_thread.is_alive.return_value = False
@@ -727,20 +777,21 @@ class RtcVoipTests(unittest.TestCase):
                 rtc_voip._video_thread.is_alive.return_value = False
                 callbacks = rtc_voip._build_callbacks()
 
-                def disconnect(hconn):
-                    callbacks.on_disconnected(hconn)
-                    return 0
-
                 with mock.patch.object(rtc_voip.sdk, "TiRtcSendCommand", events.hangup), \
                         mock.patch.object(rtc_voip.sdk, "TiRtcDisconnect", events.disconnect), \
                         mock.patch.object(rtc_voip, "_close_receive_files", events.close_files), \
                         mock.patch.object(rtc_voip, "_session_end_callback", events.session_end):
-                    events.disconnect.side_effect = disconnect
+                    events.disconnect.return_value = 0
                     if local_hangup:
                         rtc_voip.stop_session()
                     else:
                         callbacks.on_command(ctypes.c_void_p(0x1234), 0x2001, None, 0)
                     rtc_voip._callback_guard.wait_for_all()
+                    self.assertFalse(media_end.is_set())
+                    # Native release can arrive after another business has taken over.
+                    runtime._build_callbacks().on_disconnected(0x1234)
+                    runtime._callback_guard.wait_for_all()
+                    self.assertTrue(media_end.is_set())
 
                 expected = ["audio_join", "video_join"]
                 if local_hangup:
@@ -748,6 +799,7 @@ class RtcVoipTests(unittest.TestCase):
                 expected.extend(("disconnect", "close_files"))
                 if not local_hangup:
                     expected.append("session_end")
+                expected.append("media_closed")
                 self.assertEqual([call[0] for call in events.mock_calls], expected)
                 self.assertEqual(rtc_voip.get_state(), "IDLE")
 

@@ -60,9 +60,11 @@ class CallbackWorkQueue:
     def drain(self) -> None:
         self._queue.join()
 
-    def stop(self) -> None:
+    def stop(self, *, discard_pending: bool = False) -> None:
         with self._lock:
             thread, self._thread = self._thread, None
+            if discard_pending:
+                self._discard_queued_locked()
         if thread is None:
             return
         self._queue.join()
