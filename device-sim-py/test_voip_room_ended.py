@@ -1,5 +1,5 @@
 import io
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -242,7 +242,7 @@ class VoipRoomEndedTests(unittest.TestCase):
             router.on_call_cancel(room)
             router.on_call_cancel(room)
         router.wait_for_idle()
-        with sqlite3.connect(self.history) as history:
+        with closing(sqlite3.connect(self.history)) as history:
             count, = history.execute("SELECT COUNT(*) FROM voip_rooms").fetchone()
         self.assertEqual(count, 24)
         self.assertEqual(state._ending_reports, set())
