@@ -156,6 +156,42 @@ _down_video_format = "h264"
 _session_role = "unknown"
 _cancel_on_connect = False
 _receive_work: "CallbackWorkQueue | None" = None
+_media_end = None
+
+
+class VoipMediaEnd:
+    """Completion of local media teardown and the corresponding SDK handle."""
+
+    def __init__(self):
+        self.media_stopped = threading.Event()
+        self.handle_closed = threading.Event()
+        self._lock = threading.Lock()
+        self._callbacks = []
+
+    def is_set(self) -> bool:
+        return self.media_stopped.is_set() and self.handle_closed.is_set()
+
+    def when_closed(self, callback) -> None:
+        with self._lock:
+            if not self.is_set():
+                self._callbacks.append(callback)
+                return
+        callback()
+
+    def mark_media_stopped(self) -> None:
+        self._mark(self.media_stopped)
+
+    def mark_handle_closed(self) -> None:
+        self._mark(self.handle_closed)
+
+    def _mark(self, event) -> None:
+        with self._lock:
+            event.set()
+            if not self.is_set():
+                return
+            callbacks, self._callbacks = self._callbacks, []
+        for callback in callbacks:
+            callback()
 
 
 def _tracked_callback(callback):
@@ -185,10 +221,13 @@ def _schedule_disconnect_after_callback(hconn_val: int) -> None:
         disconnect, name="voip-remote-disconnect")
 
 
-def _disconnect_stale_after_callback(hconn_val: int) -> None:
+def _disconnect_stale_after_callback(hconn_val: int, media_end: VoipMediaEnd) -> None:
     """Disconnect an unowned connection after leaving the SDK callback."""
     def disconnect():
-        sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
+        rc = process_tirtc_runtime.disconnect_with_release(
+            hconn_val, media_end.mark_handle_closed)
+        if rc != 0:
+            _err(f"迟到的 VoIP 连接断开失败 hconn={hconn_val:#x} rc={rc}，未确认房间结束")
 
     _callback_guard.defer(
         disconnect, name="voip-stale-disconnect")
@@ -349,16 +388,14 @@ def _build_callbacks() -> TIRTCCALLBACKS:
             return
         fi = ctypes.cast(pFi, ctypes.POINTER(TIRTCFRAMEINFO)).contents
         payload = ctypes.string_at(data, fi.length)
-        if _receive_work is not None:
-            _receive_work.submit(("audio", payload))
+        _submit_received(hconn, "audio", payload)
 
     def on_video(hconn, pFi, data):
         if not data:
             return
         fi = ctypes.cast(pFi, ctypes.POINTER(TIRTCFRAMEINFO)).contents
         payload = ctypes.string_at(data, fi.length)
-        if _receive_work is not None:
-            _receive_work.submit(("video", payload))
+        _submit_received(hconn, "video", payload)
     def on_message(hconn, pFi, data): pass
     def on_command(hconn, cmdw, data, length):
         if cmdw == 0x2000:
@@ -438,7 +475,8 @@ def _cancel_connect_timer() -> None:
 def _reset_session_state_locked() -> None:
     global _session_state, _active_hconn, _audio_file_path, _session_video_file
     global _stream_thread, _video_thread, _session_role, _cancel_on_connect
-    global _session_generation, _received_audio
+    global _session_generation, _received_audio, _media_end
+    _media_end = None
     _session_generation += 1
     _session_state = "IDLE"
     _media_ready.notify_all()
@@ -497,10 +535,13 @@ def _on_whip_connect_timeout(generation: int) -> None:
             return
         _whip_connect_timer = None
         outgoing = _session_role == "device_caller" and not _cancel_on_connect
+        media_end = _media_end
         _reset_session_state_locked()
     if outgoing:
         emit(call_error="failed")
     _close_receive_files()
+    if media_end is not None:
+        media_end.mark_media_stopped()
     _warn(
         f"等待 WHIP 连接回调超时（{WHIP_CONNECT_TIMEOUT_SEC}s），"
         "已结束 VoIP 会话"
@@ -520,6 +561,7 @@ def _handle_disconnect(hconn_val: int):
         _session_state = "DISCONNECTING"
         _media_ready.notify_all()
         _active_hconn = None
+        media_end = _media_end
         t = _stream_thread
         vt = _video_thread
     _cancel_connect_timer()
@@ -532,6 +574,9 @@ def _handle_disconnect(hconn_val: int):
     with _state_lock:
         if _session_state == "DISCONNECTING":
             _reset_session_state_locked()
+    if media_end is not None:
+        media_end.mark_handle_closed()
+        media_end.mark_media_stopped()
     _info("连接已断开，回到 IDLE")
     if _session_end_callback:
         _session_end_callback()
@@ -583,10 +628,19 @@ def _process_receive_item(item) -> None:
         _handle_video(data)
 
 
+def _submit_received(hconn, kind: str, payload: bytes) -> None:
+    handle = ctypes.cast(hconn, ctypes.c_void_p).value
+    with _state_lock:
+        if _receive_work is not None and handle is not None and _active_hconn == handle:
+            _receive_work.submit((kind, payload))
+
+
 def _close_receive_files() -> None:
     global _recv_file, _recv_video_file, _recv_audio_path, _recv_video_path
     if _receive_work is not None:
         _receive_work.drain()
+    if _speaker is not None:
+        _speaker.flush()
     with _state_lock:
         af, _recv_file = _recv_file, None
         vf, _recv_video_file = _recv_video_file, None
@@ -903,12 +957,12 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
 def start_session(peer_id: str, token: str, audio_file: str,
                   with_video: bool | None = None,
                   session_role: str = "unknown",
-                  cancel_on_connect: bool = False) -> None:
+                  cancel_on_connect: bool = False) -> VoipMediaEnd:
     global _session_state, _audio_file_path, _session_role, _session_video_file
     global _recv_file, _recv_video_file, _connect_cb_ref, _connect_timer
     global _whip_connect_timer
     global _recv_audio_path, _recv_video_path
-    global _stream_stop, _cancel_on_connect, _session_generation
+    global _stream_stop, _cancel_on_connect, _session_generation, _media_end
     if not peer_id or not token:
         raise ValueError("peer_id 和 token 不能为空")
     _cancel_connect_timer()
@@ -921,6 +975,7 @@ def start_session(peer_id: str, token: str, audio_file: str,
             raise RuntimeError(f"start_session: 当前状态 {_session_state}，不能发起新会话")
         _session_generation += 1
         generation = _session_generation
+        media_end = _media_end = VoipMediaEnd()
         _session_state = "CONNECTING"
         _audio_file_path = audio_file
         _session_video_file = selected_video_file
@@ -974,16 +1029,21 @@ def start_session(peer_id: str, token: str, audio_file: str,
                 and _session_state == "CONNECTING"
             )
             _connect_cb_refs.pop(generation, None)
-            whip_timer, _whip_connect_timer = _whip_connect_timer, None
+            whip_timer = None
+            if is_current:
+                whip_timer, _whip_connect_timer = _whip_connect_timer, None
         if whip_timer is not None:
             whip_timer.cancel()
         if not is_current:
             if error == 0 and hconn_val is not None:
                 _log(f"忽略过期 WHIP 连接回调 hconn={hconn_val:#x}，主动断开")
-                _disconnect_stale_after_callback(hconn_val)
+                _disconnect_stale_after_callback(hconn_val, media_end)
+            else:
+                media_end.mark_handle_closed()
             return
 
         if error != 0 or hconn_val is None:
+            media_end.mark_handle_closed()
             detail = (
                 f"rc={error} ({sdk.TiRtcGetErrorStr(error).decode()})"
                 if error != 0
@@ -998,6 +1058,7 @@ def start_session(peer_id: str, token: str, audio_file: str,
                     return
                 _reset_session_state_locked()
             _close_receive_files()
+            media_end.mark_media_stopped()
             if _session_end_callback:
                 _session_end_callback()
             return
@@ -1009,13 +1070,16 @@ def start_session(peer_id: str, token: str, audio_file: str,
                 f"WHIP 连接完成时 VoIP 会话已切换 "
                 f"hconn={hconn_val:#x}，丢弃连接")
             with _state_lock:
-                if (
+                owns_media = (
                     _session_generation == generation
                     and _session_state == "CONNECTING"
-                ):
+                )
+                if owns_media:
                     _reset_session_state_locked()
-            _close_receive_files()
-            _disconnect_stale_after_callback(hconn_val)
+            if owns_media:
+                _close_receive_files()
+                media_end.mark_media_stopped()
+            _disconnect_stale_after_callback(hconn_val, media_end)
             return
 
         with _state_lock:
@@ -1042,7 +1106,7 @@ def start_session(peer_id: str, token: str, audio_file: str,
                 _connect_timer.start()
         if stale_success:
             _log(f"WHIP 连接完成时会话已结束 hconn={hconn_val:#x}，主动断开")
-            _disconnect_stale_after_callback(hconn_val)
+            _disconnect_stale_after_callback(hconn_val, media_end)
             return
 
         if cancel_after_connect:
@@ -1050,21 +1114,14 @@ def start_session(peer_id: str, token: str, audio_file: str,
         else:
             _info(f"WHIP 连接成功 hconn={hconn_val:#x}，等待平台下发 cmdw=0x2000 后再启动音视频线程")
 
-        with _state_lock:
-            still_current = (
-                _session_generation == generation
-                and _active_hconn == hconn_val
-            )
-        if not still_current:
-            _disconnect_stale_after_callback(hconn_val)
-            return
-
         if cancel_after_connect:
             def stop_cancelled_session():
-                stop_session()
                 # 显式取消会先把低层状态置为 IDLE，随后到达的 disconnected
                 # 回调不会再触发生命周期通知，因此这里负责让协调器恢复推流。
-                if _session_end_callback:
+                if _stop_session(
+                    send_hangup=True, expected_generation=generation,
+                    expected_hconn=hconn_val,
+                ) and _session_end_callback:
                     _session_end_callback()
 
             _callback_guard.defer(
@@ -1109,6 +1166,7 @@ def start_session(peer_id: str, token: str, audio_file: str,
             whip_timer = None
     if whip_timer is not None:
         whip_timer.start()
+    return media_end
 
 
 def stop_session() -> None:
@@ -1127,6 +1185,7 @@ def _stop_session(*, send_hangup: bool, expected_hconn: int | None = None,
             return False
         # Claim teardown before an SDK callback can repeat it.
         hconn_val = _active_hconn
+        media_end = _media_end
         _active_hconn = None
         _session_state = "DISCONNECTING"
         audio_thread, video_thread = _stream_thread, _video_thread
@@ -1145,13 +1204,19 @@ def _stop_session(*, send_hangup: bool, expected_hconn: int | None = None,
                 _log(f"发送挂断信令 0x2001 hconn={hconn_val:#x}")
                 command = b'{"reason":0}'
                 sdk.TiRtcSendCommand(conn, 0x2001, command, len(command))
-            rc = sdk.TiRtcDisconnect(conn)
+            if media_end is None:
+                rc = sdk.TiRtcDisconnect(conn)
+            else:
+                rc = process_tirtc_runtime.disconnect_with_release(
+                    hconn_val, media_end.mark_handle_closed)
             if rc != 0:
-                _err(f"TiRtcDisconnect 失败 hconn={hconn_val:#x} rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})")
+                _err(f"TiRtcDisconnect 失败 hconn={hconn_val:#x} rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})，未确认房间结束")
 
     _close_receive_files()
     with _state_lock:
         _reset_session_state_locked()
+    if media_end is not None:
+        media_end.mark_media_stopped()
     _info("stop_session 完成")
     return True
 

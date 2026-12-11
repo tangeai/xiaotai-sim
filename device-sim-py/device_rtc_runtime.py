@@ -8,11 +8,13 @@ from dataclasses import dataclass
 import logging
 import math
 import os
+from pathlib import Path
 import platform
 import re
 import threading
 import time
 
+from app_paths import user_data_dir
 from camera_video_source import describe_video_source
 from desktop_events import emit
 from media_formats import DEFAULT_AI_DOWN_AUDIO_FORMAT
@@ -29,6 +31,7 @@ from tirtc_runtime import (
     ServiceKind,
     process_tirtc_runtime,
 )
+from voip_room_history import VoipRoomHistory
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -210,6 +213,11 @@ class DeviceRtcRuntime:
                 SessionKind.VOIP, action),
             after_stop=lambda: self._finish_async(SessionKind.VOIP),
             video_capable=bool(config.up_video_file),
+            room_history=VoipRoomHistory(
+                (Path(creds_file).parent if creds_file else user_data_dir())
+                / "voip_rooms.sqlite3",
+                config.voip_server, config.device_id,
+            ),
         )
         voip.set_session_end_callback(self.voip.on_session_end)
         self.ai = AiCallState(

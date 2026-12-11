@@ -162,6 +162,8 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 
 凭证默认保存在该目录下的 `device_creds.json`，可用 `--creds-file` 指定其他位置。接收的媒体默认写入 `received/<device_id>/`。
 
+模拟器在设备凭证同目录的 `voip_rooms.sqlite3` 记录已见的微信房间，重启后仍能拒绝迟到来电。每个不同的服务地址、设备、微信应用和房间组合保留一条记录，重复投递不会增加行数。微信通话正常挂断或访客通话撤销后，模拟器在对应房间的等待和媒体均已结束时提交确认。收到服务端重发的撤销通知时，会重新尝试确认。协议见[微信 VoIP 取消和挂断](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-voip.md#对方取消挂断)。
+
 ## 二次开发
 
 - `device_sim_main.py` 运行设备后台。`desktop_ui.py` 将后台消息和操作接入 `desktop_qml/` 的 Qt Quick 界面。`device_rtc_runtime.py` 集成设备业务，`tirtc_runtime.py` 管理 SDK 生命周期，`session_arbiter.py` 和 `session_coordinator.py` 管理会话切换。

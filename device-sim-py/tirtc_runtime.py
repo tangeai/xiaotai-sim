@@ -62,6 +62,7 @@ class TiRtcRuntime:
         self._accepts_inbound: Dict[ServiceKind, bool] = {}
         self._service_guards: Dict[ServiceKind, SdkCallbackGuard] = {}
         self._connections: Dict[int, _ConnectionOwner] = {}
+        self._release_callbacks = {}
         self._early_subscriptions: dict[int, set[int]] = {}
         self._callback_guard = SdkCallbackGuard()
         self._sdk_log_work = CallbackWorkQueue(
@@ -273,7 +274,8 @@ class TiRtcRuntime:
     def _wait_for_connections_released(self) -> None:
         with self._connections_changed:
             released = self._connections_changed.wait_for(
-                lambda: not self._connections and not self._rejected_connections,
+                lambda: not (self._connections or self._rejected_connections
+                             or self._release_callbacks),
                 timeout=8.0,
             )
         if not released:
@@ -436,16 +438,32 @@ class TiRtcRuntime:
         # Unknown handles may already have completed that release as well.
 
     def _on_disconnected(self, hconn) -> None:
-        handler, owner = self._current_handler(hconn, remove=True)
+        handle = self._handle_value(hconn)
+        with self._lock:
+            released = self._release_callbacks.pop(handle, None)
+            handler, owner = self._current_handler(hconn, remove=True)
+        if released is not None:
+            self._callback_guard.defer(released, name="rtc-connection-released")
+            return
         if handler is not None:
             self._call_void(handler.on_disconnected, hconn)
             return
-        handle = self._handle_value(hconn)
         self._debug(
             "清理迟到断连"
             f" service={owner.service.value if owner else 'unknown'}"
             f" generation={owner.generation if owner else 0}"
             f" hconn={handle if handle is not None else 0:#x}")
+
+    def disconnect_with_release(self, handle: int, on_released) -> int:
+        """Observe native release even after the initiating business is deactivated."""
+        with self._lock:
+            self._release_callbacks[handle] = on_released
+        rc = sdk.TiRtcDisconnect(ctypes.c_void_p(handle))
+        if rc != 0:
+            with self._connections_changed:
+                self._release_callbacks.pop(handle, None)
+                self._connections_changed.notify_all()
+        return rc
 
     def _on_audio(self, hconn, frame, data) -> None:
         self._dispatch_void("on_audio", hconn, frame, data)

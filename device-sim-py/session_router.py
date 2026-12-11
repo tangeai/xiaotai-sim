@@ -41,14 +41,25 @@ class SessionMessageRouter:
             self._warn,
             maxsize=1,
         )
+        self._room_ended_work = CallbackWorkQueue(
+            "voip-room-ended-http", self._run_io, self._warn, maxsize=32,
+        )
         self._reject_work.start()
         self._refresh_work.start()
+        self._room_ended_work.start()
         self._timer_lock = threading.Lock()
         self._pending_timers = {}
         set_reject_submitter = getattr(
             self.voip, "set_reject_submitter", None)
         if callable(set_reject_submitter):
             set_reject_submitter(self._submit_voip_reject)
+        set_room_ended_submitter = getattr(self.voip, "set_room_ended_submitter", None)
+        if callable(set_room_ended_submitter):
+            set_room_ended_submitter(
+                lambda callback, room: self._submit_io(
+                    self._room_ended_work, "微信房间结束确认", callback, room,
+                ),
+            )
         set_callers_refresh_submitter = getattr(
             self.voip, "set_callers_refresh_submitter", None)
         if callable(set_callers_refresh_submitter):
@@ -71,11 +82,13 @@ class SessionMessageRouter:
                 timer.join()
         self._refresh_work.stop()
         self._reject_work.stop()
+        self._room_ended_work.stop(discard_pending=True)
 
     def wait_for_idle(self) -> None:
         """测试和有序关闭使用；MQTT 回调本身不等待 HTTP。"""
         self._reject_work.drain()
         self._refresh_work.drain()
+        self._room_ended_work.drain()
 
     @staticmethod
     def _warn(message: str) -> None:
@@ -154,6 +167,9 @@ class SessionMessageRouter:
         if not room_id:
             self._submit_voip_reject(payload, 7)
             return
+        admit = getattr(self.voip, "admit_room_notification", None)
+        if callable(admit) and admit(payload) is False:
+            return
         decision = self.arbiter.admit_incoming(
             SessionKind.VOIP, room_id, PENDING_CALL_TTL_SEC)
         if decision == IncomingDecision.DUPLICATE:
@@ -185,8 +201,15 @@ class SessionMessageRouter:
     def on_callers_update(self): self.voip.on_callers_update()
     def on_call_cancel(self, payload):
         room_id = payload.get("wx_room_id", "")
-        self.voip.on_call_cancel(payload)
-        if not self.voip.has_pending():
+        cancellation = self.voip.on_call_cancel(payload)
+        if "wx_app_id" in payload:
+            if isinstance(cancellation, tuple):
+                room, matched, report_now = cancellation
+                if matched:
+                    self.arbiter.clear_pending(SessionKind.VOIP, room_id)
+                if report_now:
+                    self.voip.submit_room_ended(room)
+        elif room_id and not self.voip.has_pending():
             self.arbiter.clear_pending(SessionKind.VOIP, room_id)
     def on_device_call_incoming(self, payload):
         room_id = payload.get("room_id", "")
