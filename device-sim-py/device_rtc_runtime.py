@@ -559,7 +559,7 @@ class DeviceRtcRuntime:
         profiles["voip"] = rtc_voip.build_profile(
             bool(video), up_video_format=c.voip_up_video_format,
             down_video_format=c.down_video_format,
-            down_audio_format=c.down_audio_format)
+            down_audio_format=c.down_audio_format, video_source=c.up_video_file)
         return profiles
 
     def _refresh_voip_contacts(self) -> None:

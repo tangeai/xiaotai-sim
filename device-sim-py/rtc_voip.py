@@ -851,9 +851,9 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
                          *, prewarm=False) -> None:
     """发送文件或摄像头视频源，固定按 15fps 节奏。"""
     hconn = ctypes.c_void_p(hconn_val)
-    source_label = describe_video_source(video_file, _up_video_format, profile=WECHAT_CAMERA)
     camera = is_camera_source(video_file)
-    rotation = _video_rotation("VOIP_UPLINK_PIXEL_ROTATION", 0) if camera else 0
+    rotation = _uplink_pixel_rotation() if camera else 0
+    source_label = describe_video_source(video_file, _up_video_format, profile=WECHAT_CAMERA, rotation=rotation)
     input_video_format = _input_video_format or _up_video_format
     source_options = {}
     if not camera and (_up_video_format == "h264" or input_video_format != _up_video_format):
@@ -1267,9 +1267,14 @@ def _video_rotation(name: str, default: int) -> int:
     return default
 
 
+def _uplink_pixel_rotation() -> int:
+    return _video_rotation("VOIP_UPLINK_PIXEL_ROTATION", 0)
+
+
 def build_profile(with_video: bool | None = None, *, up_video_format: str | None = None,
                   down_video_format: str | None = None,
-                  down_audio_format: str | None = None) -> dict:
+                  down_audio_format: str | None = None,
+                  video_source: str | None = None) -> dict:
     """生成 /v1/device/profile 中的 voip 场景快照。"""
     camera_rotation = _video_rotation("VOIP_CAMERA_ROTATION", 270)
     try:
@@ -1279,13 +1284,20 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
     if down_video_rotation not in (0, 1, 2):
         _warn("VOIP_DOWN_VIDEO_ROTATION 仅支持 0/1/2，已回退为 0")
         down_video_rotation = 0
-    try:
-        aspect_ratio = float(os.getenv("VOIP_ASPECT_RATIO", str(4 / 3)))
-    except ValueError:
-        aspect_ratio = 4 / 3
-    if not math.isfinite(aspect_ratio) or aspect_ratio <= 0:
-        _warn("VOIP_ASPECT_RATIO 必须大于 0，已回退为 4/3")
-        aspect_ratio = 4 / 3
+    selected_source = _video_file_path if video_source is None else video_source
+    selected_has_video = bool(selected_source) if with_video is None else bool(with_video)
+    camera = selected_has_video and is_camera_source(selected_source)
+    width, height = WECHAT_CAMERA.frame_size(_uplink_pixel_rotation() if camera else 0)
+    aspect_ratio = width / height
+    if not camera:
+        try:
+            override = float(os.getenv("VOIP_ASPECT_RATIO", str(aspect_ratio)))
+        except ValueError:
+            override = aspect_ratio
+        if math.isfinite(override) and override > 0:
+            aspect_ratio = override
+        else:
+            _warn("VOIP_ASPECT_RATIO 必须大于 0，已回退为 4/3")
     object_fit = os.getenv("VOIP_OBJECT_FIT", "").strip().lower() or "contain"
     if object_fit not in ("fill", "contain"):
         _warn("VOIP_OBJECT_FIT 仅支持 fill/contain，已回退为 contain")
@@ -1309,7 +1321,6 @@ def build_profile(with_video: bool | None = None, *, up_video_format: str | None
             _warn(f"{name} 必须是 true/false，已回退为 false")
         return False
 
-    selected_has_video = has_video() if with_video is None else bool(with_video)
     selected_up_video = up_video_format or _up_video_format
     selected_down_video = down_video_format or _down_video_format
     selected_down_audio = down_audio_format or _down_audio_format

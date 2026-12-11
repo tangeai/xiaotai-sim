@@ -2,12 +2,17 @@
 
 from fractions import Fraction
 from types import SimpleNamespace
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+
+import av
+import numpy as np
+from PIL import Image
 
 from camera_video_source import (
     CAMERA_FPS,
@@ -23,12 +28,8 @@ from camera_video_source import (
 )
 
 
-class _FakeImage:
-    def __init__(self, width=640, height=480):
-        self.shape = (height, width, 3)
-
-    def copy(self):
-        return _FakeImage(self.shape[1], self.shape[0])
+def _fake_image(width=640, height=480):
+    return np.zeros((height, width, 3), dtype=np.uint8)
 
 
 class _FakeCapture:
@@ -43,9 +44,12 @@ class _FakeCapture:
         self.properties[prop] = value
         return True
 
+    def get(self, prop):
+        return 0
+
     def read(self):
         time.sleep(0.002)
-        return self.opened, (_FakeImage() if self.opened else None)
+        return self.opened, (_fake_image() if self.opened else None)
 
     def release(self):
         self.opened = False
@@ -58,6 +62,8 @@ class _FakeCv2:
     CAP_PROP_FRAME_HEIGHT = 3
     CAP_PROP_FPS = 4
     CAP_PROP_BUFFERSIZE = 5
+    CAP_PROP_SAR_NUM = 6
+    CAP_PROP_SAR_DEN = 7
     INTER_LINEAR = 6
 
     def __init__(self):
@@ -74,7 +80,7 @@ class _FakeCv2:
 
     def resize(self, image, size, interpolation=None):
         self.resize_calls.append((image.shape, size, interpolation))
-        return _FakeImage(*size)
+        return _fake_image(*size)
 
 
 class _FakeFrame:
@@ -135,6 +141,100 @@ def _fake_av():
 
 
 class CameraVideoSourceTests(unittest.TestCase):
+    def _assert_circle(self, source, video_format, size, content_size, center):
+        with self.subTest(video_format=video_format):
+            payload, is_key = source.next_frame(force_key=True)
+            self.assertTrue(is_key)
+            decoder = av.CodecContext.create(video_format, "r")
+            frame, = decoder.decode(av.Packet(payload)) + decoder.decode(None)
+            self.assertEqual((frame.width, frame.height), size)
+            pixels = frame.to_ndarray(format="gray")
+            yy, xx = np.nonzero(pixels > 180)
+            circle_width = int(xx.max() - xx.min() + 1)
+            circle_height = int(yy.max() - yy.min() + 1)
+            self.assertAlmostEqual(circle_width, circle_height, delta=2,
+                                   msg=f"decoded circle: {circle_width}x{circle_height}")
+            self.assertAlmostEqual(xx.mean(), center[0], delta=2)
+            self.assertAlmostEqual(yy.mean(), center[1], delta=2)
+            content_y, content_x = np.nonzero(pixels > 24)
+            self.assertEqual((int(np.ptp(content_x)) + 1, int(np.ptp(content_y)) + 1), content_size)
+            self.assertAlmostEqual((content_x.min() + content_x.max()) / 2, (size[0] - 1) / 2, delta=1)
+            self.assertAlmostEqual((content_y.min() + content_y.max()) / 2, (size[1] - 1) / 2, delta=1)
+            if video_format == "h264":
+                self.assertEqual(decoder.sample_aspect_ratio, Fraction(1))
+
+    def test_camera_fits_actual_frames_before_encoding(self):
+        cv2 = _FakeCv2()
+        cv2.resize = lambda frame, size, **_: np.asarray(
+            Image.fromarray(frame).resize(size, Image.Resampling.BILINEAR))
+        for index, (size, sar, rotation, video_format, encoded_size, content_size, center) in enumerate([
+            ((640, 360), 1, 0, "h264", (320, 240), (320, 180), (80, 120)),
+            ((640, 480), 1, 0, "mjpeg", (320, 240), (320, 240), (80, 120)),
+            ((360, 640), 1, 90, "h264", (240, 320), (240, 135), (120, 126)),
+            ((480, 360), Fraction(4, 3), 0, "h264", (320, 240), (320, 180), (80, 120)),
+        ]):
+            with self.subTest(size=size, sar=sar, rotation=rotation):
+                w, h = size
+                x, y = np.meshgrid(np.arange(w), np.arange(h))
+                mask = ((x - w / 4) * float(sar)) ** 2 + (y - h / 2) ** 2 <= 70 ** 2
+                image = np.repeat(np.where(mask, 255, 64).astype(np.uint8)[:, :, None], 3, axis=2)
+                cv2.capture = _FakeCapture()
+
+                def read():
+                    time.sleep(0.002)
+                    return True, image
+
+                cv2.capture.read = read
+                open_capture = cv2.VideoCapture
+                expected_opens = [call(index, cv2.CAP_DSHOW)]
+                if sar != 1:
+                    # DirectShow exposes no SAR. Exercise the default backend fallback with SAR.
+                    closed = _FakeCapture()
+                    closed.release()
+                    cv2.capture.get = {cv2.CAP_PROP_SAR_NUM: sar.numerator,
+                                       cv2.CAP_PROP_SAR_DEN: sar.denominator}.get
+                    open_capture = [closed, cv2.capture]
+                    expected_opens.append(call(index))
+
+                with patch("camera_video_source.sys", SimpleNamespace(platform="win32")), \
+                        patch.object(cv2, "VideoCapture", side_effect=open_capture) as open_camera:
+                    source = CameraVideoSource(index, profile=WECHAT_CAMERA, rotation=rotation,
+                                               video_format=video_format, cv2_module=cv2)
+                    try:
+                        self.assertEqual(open_camera.call_args_list, expected_opens)
+                        self.assertEqual(cv2.capture.properties[cv2.CAP_PROP_FRAME_WIDTH], 320)
+                        self.assertEqual(cv2.capture.properties[cv2.CAP_PROP_FRAME_HEIGHT], 240)
+                        self._assert_circle(source, video_format, encoded_size, content_size, center)
+                    finally:
+                        source.close()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires the camera's FFmpeg filter")
+    def test_macos_ffmpeg_fits_source_display_aspect_before_h264_encoding(self):
+        popen = subprocess.Popen
+        for width, height, sar, rotation, size, content_size, center in [
+            (640, 360, 1, 0, (320, 240), (320, 180), (80, 120)),
+            (640, 480, 1, 0, (320, 240), (320, 240), (80, 120)),
+            (360, 640, 1, 90, (240, 320), (240, 135), (120, 126)),
+            (480, 360, Fraction(4, 3), 0, (320, 240), (320, 180), (80, 120)),
+        ]:
+            with self.subTest(size=(width, height), sar=sar):
+                # Generate a circle in display pixels, including for an anamorphic source.
+                circle = f"64+191*lte(pow((X-W/4)*{sar},2)+pow(Y-H/2,2),4900)"
+                fixture = (f"nullsrc=s={width}x{height}:r=30,format=gbrp,"
+                           f"geq=r='{circle}':g='{circle}':b='{circle}',setsar={sar}")
+
+                def capture_fixture(command, **kwargs):
+                    return popen([*command[:5], "-f", "lavfi", "-i", fixture,
+                                  *command[command.index("-vf"):]], **kwargs)
+
+                with patch("camera_video_source.sys", SimpleNamespace(platform="darwin")), \
+                        patch("camera_video_source.subprocess.Popen", side_effect=capture_fixture):
+                    source = CameraVideoSource(0, profile=WECHAT_CAMERA, rotation=rotation)
+                    try:
+                        self._assert_circle(source, "h264", size, content_size, center)
+                    finally:
+                        source.close()
+
     def test_capture_is_released_by_the_read_thread_after_read_returns(self):
         entered = threading.Event()
         unblock = threading.Event()
@@ -149,8 +249,8 @@ class CameraVideoSourceTests(unittest.TestCase):
                     unblock.wait(2)
                 else:
                     entered.set()
-                    return True, _FakeImage()
-                return True, _FakeImage()
+                    return True, _fake_image()
+                return True, _fake_image()
 
             def release(self):
                 release_ids.append(threading.get_ident())
@@ -254,6 +354,7 @@ class CameraVideoSourceTests(unittest.TestCase):
         self.assertTrue(is_camera_source(uri))
         self.assertEqual(camera_index_from_uri(uri), 2)
         self.assertIn("1280x720 15fps H.264", describe_video_source(uri))
+        self.assertIn("240x320 15fps", describe_video_source(uri, profile=WECHAT_CAMERA, rotation=270))
         with self.assertRaises(ValueError):
             camera_source_uri(-1)
 
@@ -275,7 +376,9 @@ class CameraVideoSourceTests(unittest.TestCase):
         self.assertEqual(codec.framerate, Fraction(CAMERA_FPS, 1))
         self.assertEqual(codec.max_b_frames, 0)
         self.assertIn("repeat-headers=1", codec.options["x264-params"])
-        self.assertEqual(cv2.resize_calls[0][1], (CAMERA_WIDTH, CAMERA_HEIGHT))
+        self.assertEqual(cv2.resize_calls[0][1], (960, CAMERA_HEIGHT))
+        image, _ = _FakeVideoFrame.last_args
+        self.assertEqual(image.shape, (CAMERA_HEIGHT, CAMERA_WIDTH, 3))
         self.assertTrue(codec.closed)
         self.assertFalse(capture_thread.is_alive())
 
