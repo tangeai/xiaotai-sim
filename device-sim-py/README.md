@@ -30,7 +30,9 @@ Windows 和 macOS 的 AI 对讲默认使用 WebRTC AEC3。桌面包内置 LiveKi
 | H5 实时查看、设备互呼 | H.264 Annex-B，1280×720，15 fps，编码目标 2 Mbit/s |
 | 微信 VoIP | 默认 H.264 Annex-B Baseline，可切换为 MJPEG，320×240、15 fps，H.264 编码目标 200 kbit/s |
 
-微信视频通话默认用 H.264 上行，与通用上行素材的编码无关。在右侧媒体设置的「微信上行编码」选择 MJPEG 或切回 H.264，再点「保存并重启」。桌面客户端会记住选择。来电、通话或对讲期间，先结束当前会话再保存。H.264 上行使用 320×240、单切片 Baseline 编码，文件素材从完整画面重新编码。选择 MJPEG 时，其他编码的素材也会实时转码。终端模式可用 `--voip-up-video-format h264` 或 `--voip-up-video-format mjpeg`。
+摄像头画面按采集帧的显示比例缩放，居中放入编码画布，空余区域补黑边。微信上行像素旋转为 90° 或 270° 时，编码尺寸为 240×320。
+
+微信视频通话默认用 H.264 上行，与通用上行素材的编码无关。在右侧媒体设置的「微信上行编码」选择 MJPEG 或切回 H.264，再点「保存并重启」。桌面客户端会记住选择。来电、通话或对讲期间，先结束当前会话再保存。H.264 上行采用单切片 Baseline 编码，文件素材从完整画面重新编码。选择 MJPEG 时，其他编码的素材也会实时转码。终端模式可用 `--voip-up-video-format h264` 或 `--voip-up-video-format mjpeg`。
 
 ### 文件模式
 
@@ -58,7 +60,7 @@ python device_sim_main.py --file-media --up-video-file audio-only
 | `VOIP_CAMERA_ROTATION` | `270` | 微信端呈现设备上行画面时的顺时针角度，随能力上报，适用于双方发起的通话 |
 | `VOIP_PREVIEW_ROTATION` | `90` | 模拟器窗口呈现手机画面时的顺时针角度 |
 | `VOIP_UPLINK_PIXEL_ROTATION` | `0` | 摄像头画面在编码前的顺时针旋转角度，例如用于校正不同安装方向。使用此项校正时可将上报角度设为 `0`，避免重复旋转 |
-| `VOIP_ASPECT_RATIO` | 4:3 | 上报画面宽高比，可用大于 0 的数字覆盖 |
+| `VOIP_ASPECT_RATIO` | 4:3 | 文件模式的上报画面宽高比，可用大于 0 的数字覆盖。摄像头模式始终上报编码画布的宽高比 |
 | `VOIP_OBJECT_FIT` | `contain` | 微信端按原比例完整显示，`fill` 可填满显示区域 |
 | `VOIP_DOWN_VIDEO_ROTATION` | `0` | 微信下行编码方向。`0` 省略该字段，`1` 请求正向画面，`2` 保留旋转画面 |
 

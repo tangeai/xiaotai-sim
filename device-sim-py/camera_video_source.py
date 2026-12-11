@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from fractions import Fraction
+import math
 import shutil
 import subprocess
 from typing import NamedTuple
@@ -28,6 +29,11 @@ class CameraProfile(NamedTuple):
     height: int
     bitrate: int
 
+    def frame_size(self, rotation: int = 0) -> tuple[int, int]:
+        if rotation in (90, 270):
+            return self.height, self.width
+        return self.width, self.height
+
 
 DEFAULT_CAMERA = CameraProfile(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_BIT_RATE)
 WECHAT_CAMERA = CameraProfile(320, 240, 200_000)
@@ -42,10 +48,18 @@ class _MacCameraCapture:
             raise RuntimeError("macOS 摄像头需要 FFmpeg，请先运行 brew install ffmpeg")
         self.width, self.height = profile.width, profile.height
         self.frame_bytes = self.width * self.height * 3
+        # Compute the fit in display pixels: dar includes the input sample aspect ratio.
+        width, height = self.width, self.height
+        filters = (
+            f"fps={CAMERA_FPS},"
+            f"scale=w='max(1,round(min({width},{height}*dar)))':"
+            f"h='max(1,round(min({height},{width}/dar)))',"
+            f"format=bgr24,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        )
         self.process = subprocess.Popen(
             [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning",
              "-f", "avfoundation", "-framerate", "30", "-i", f"{camera_index}:none",
-             "-vf", f"fps={CAMERA_FPS},scale={self.width}:{self.height}",
+             "-vf", filters,
              "-pix_fmt", "bgr24", "-threads", "1", "-f", "rawvideo", "pipe:1"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         )
@@ -96,14 +110,15 @@ def camera_index_from_uri(source: str) -> int:
     return camera_index
 
 
-def describe_video_source(source: str, video_format: str = "h264", *, profile=DEFAULT_CAMERA) -> str:
+def describe_video_source(source: str, video_format: str = "h264", *, profile=DEFAULT_CAMERA, rotation=0) -> str:
     if is_camera_source(source):
         camera_index = camera_index_from_uri(source)
+        width, height = profile.frame_size(rotation)
         codec = ("MJPEG" if video_format == "mjpeg" else
                  f"H.264 目标 {profile.bitrate // 1000} kbit/s")
         return (
             f"摄像头[{camera_index}] "
-            f"{profile.width}x{profile.height} {CAMERA_FPS}fps {codec}"
+            f"{width}x{height} {CAMERA_FPS}fps {codec}"
         )
     return f"{source or '未启用'} ({video_format})"
 
@@ -140,11 +155,8 @@ def _open_video_encoder(av, video_format, profile, rotation=0):
     try:
         mjpeg = video_format == "mjpeg"
         codec = av.CodecContext.create("mjpeg" if mjpeg else "libx264", "w")
-        width, height = profile.width, profile.height
-        if rotation in (90, 270):
-            width, height = height, width
-        codec.width = width
-        codec.height = height
+        codec.width, codec.height = profile.frame_size(rotation)
+        codec.sample_aspect_ratio = Fraction(1)
         codec.pix_fmt = "yuvj420p" if mjpeg else "yuv420p"
         codec.time_base = Fraction(1, CAMERA_FPS)
         codec.framerate = Fraction(CAMERA_FPS, 1)
@@ -301,6 +313,8 @@ class CameraVideoSource:
     def _capture_loop(self) -> None:
         failures = 0
         capture = None
+        capture_size = None
+        sample_aspect_ratio = 1.0
         try:
             capture = self._open_capture()
             with self._frame_ready:
@@ -316,8 +330,14 @@ class CameraVideoSource:
                     time.sleep(0.02)
                     continue
                 failures = 0
+                if self._cv2 is not None and frame.shape[:2] != capture_size:
+                    capture_size = frame.shape[:2]
+                    num = capture.get(self._cv2.CAP_PROP_SAR_NUM)
+                    den = capture.get(self._cv2.CAP_PROP_SAR_DEN)
+                    ratio = num / den if num > 0 and den > 0 else 1.0
+                    sample_aspect_ratio = ratio if math.isfinite(ratio) and ratio > 0 else 1.0
                 with self._frame_ready:
-                    self._latest_frame = frame
+                    self._latest_frame = frame, sample_aspect_ratio
                     self._frame_ready.notify_all()
         except Exception as exc:
             with self._frame_ready:
@@ -358,14 +378,11 @@ class CameraVideoSource:
                     raise RuntimeError(str(self._capture_error)) from self._capture_error
                 if self._latest_frame is None:
                     raise RuntimeError("摄像头尚未产生视频帧")
-                image = self._latest_frame.copy()
+                frame, sample_aspect_ratio = self._latest_frame
+                image = frame.copy()
 
-            if image.shape[1] != self.profile.width or image.shape[0] != self.profile.height:
-                image = self._cv2.resize(
-                    image,
-                    (self.profile.width, self.profile.height),
-                    interpolation=getattr(self._cv2, "INTER_LINEAR", 1),
-                )
+            if self._cv2 is not None:
+                image = self._fit_opencv_frame(image, sample_aspect_ratio)
             if self.rotation:
                 # NumPy rotates counterclockwise. Copy for PyAV's packed input.
                 import numpy as np
@@ -385,6 +402,24 @@ class CameraVideoSource:
             # 继续送入最新画面，直至拿到首个 packet。
             force_key = False
         return self._pending_packets.popleft()
+
+    def _fit_opencv_frame(self, image, sample_aspect_ratio):
+        height, width = image.shape[:2]
+        target_width, target_height = self.profile.frame_size()
+        display_aspect = width / height * sample_aspect_ratio
+        fit_width = max(1, round(min(target_width, target_height * display_aspect)))
+        fit_height = max(1, round(min(target_height, target_width / display_aspect)))
+        if (width, height) != (fit_width, fit_height):
+            image = self._cv2.resize(image, (fit_width, fit_height), interpolation=self._cv2.INTER_LINEAR)
+        if (fit_width, fit_height) == (target_width, target_height):
+            return image
+
+        import numpy as np
+
+        canvas = np.zeros((target_height, target_width, 3), dtype=image.dtype)
+        top, left = (target_height - fit_height) // 2, (target_width - fit_width) // 2
+        canvas[top:top + fit_height, left:left + fit_width] = image
+        return canvas
 
     def close(self) -> None:
         if self._stop_event.is_set():

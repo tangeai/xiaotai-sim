@@ -47,14 +47,23 @@ class DeviceMediaTests(unittest.TestCase):
         self.assertEqual(profiles["call"]["down_video_mt"], ["mjpeg"])
         self.assertNotIn("camera_rotation", profiles["stream"])
         runtime.config = replace(config, up_video_file="camera://0", up_video_format="h264", down_video_format="h264")
-        profiles = runtime.profiles()
+        with patch.dict(os.environ, {"VOIP_UPLINK_PIXEL_ROTATION": "0", "VOIP_ASPECT_RATIO": "1.77"}):
+            profiles = runtime.profiles()
         self.assertEqual(profiles["voip"]["up_video_mt"], "h264")
         self.assertEqual(profiles["voip"]["down_video_mt"], "h264")
+        self.assertEqual(profiles["voip"]["aspect_ratio"], 4 / 3)
         self.assertEqual(profiles["stream"]["up_video_mt"], ["h264"])
         runtime.config = replace(runtime.config, voip_up_video_format="mjpeg")
-        profiles = runtime.profiles()
+        with patch.dict(os.environ, {
+            "VOIP_UPLINK_PIXEL_ROTATION": "90", "VOIP_CAMERA_ROTATION": "180",
+            "VOIP_SCREEN_WIDTH": "1280", "VOIP_SCREEN_HEIGHT": "720",
+        }):
+            profiles = runtime.profiles()
         self.assertEqual(profiles["voip"]["up_video_mt"], "mjpeg")
         self.assertEqual(profiles["voip"]["down_video_mt"], "h264")
+        self.assertEqual(profiles["voip"]["aspect_ratio"], 3 / 4)
+        self.assertEqual(profiles["voip"]["camera_rotation"], 180)
+        self.assertEqual((profiles["voip"]["screen_width"], profiles["voip"]["screen_height"]), (1280, 720))
         self.assertEqual(profiles["call"]["up_video_mt"], ["h264"])
         runtime.config = replace(runtime.config, up_video_file="")
         profiles = runtime.profiles()
