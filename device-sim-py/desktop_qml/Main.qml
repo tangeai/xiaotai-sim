@@ -33,11 +33,11 @@ ApplicationWindow {
     palette.mid: "#cdd7d0"
 
     component PanelButton: ActionButton {
-        implicitHeight: 32
+        implicitHeight: window.compactHeight ? 28 : 32
         leftPadding: 6
         rightPadding: 6
-        topPadding: 4
-        bottomPadding: 4
+        topPadding: window.compactHeight ? 2 : 4
+        bottomPadding: window.compactHeight ? 2 : 4
         font.pixelSize: 13
     }
 
@@ -126,7 +126,7 @@ ApplicationWindow {
                 ColumnLayout {
                     objectName: "controlPanel"
                     Layout.fillWidth: true
-                    spacing: 8
+                    spacing: window.compactHeight ? 5 : 8
 
                     RowLayout {
                         Layout.fillWidth: true

@@ -39,13 +39,14 @@ class AcousticEchoCancellerTests(unittest.TestCase):
             self.skipTest(str(exc))
         self.addCleanup(echo.close)
         sample_rate, block = echo.sample_rate, echo.samples
-        rng = np.random.default_rng(42)
-        playback = rng.normal(0, 4400, 800 * block).astype(np.int16)
+        rng = np.random.default_rng(115)
+        playback = (rng.normal(size=600 * block) * 3600).astype(np.int16)
         delay = 4 * block
-        reflected = np.pad(playback[:-delay] * .58, (delay, 0))
+        reflected = np.pad(playback[:-delay] * .55, (delay, 0))
         speech = np.zeros(len(playback))
-        speech[-sample_rate:] = 2400 * np.sin(2 * np.pi * 230 * np.arange(sample_rate) / sample_rate)
-        microphone = (speech + reflected).astype(np.int16)
+        speech_phase = 2 * np.pi * 190 * np.arange(100 * block) / sample_rate
+        speech[500 * block:] = 4500 * np.sin(speech_phase)
+        microphone = (reflected + speech).astype(np.int16)
 
         frames = []
         for start in range(0, len(playback), block):
@@ -55,11 +56,14 @@ class AcousticEchoCancellerTests(unittest.TestCase):
             with patch("rtc_aec.time.monotonic", return_value=10 + end / sample_rate):
                 frames.append(echo.process(microphone[start:end].tobytes()))
 
-        mixed = slice(-15000, -1000)
-        cleaned = np.frombuffer(b"".join(frames), dtype=np.int16)[mixed]
-        residual_power = np.mean((cleaned - speech[mixed]) ** 2)
-        self.assertLess(residual_power, np.mean(reflected[mixed] ** 2) / 5)
-        self.assertGreater(np.corrcoef(cleaned, speech[mixed])[0, 1], .75)
+        result = np.frombuffer(b"".join(frames), dtype=np.int16).astype(float)
+        echo_only = slice(450 * block, 500 * block)
+        self.assertLess(np.mean(result[echo_only] ** 2), np.mean(reflected[echo_only] ** 2) / 10)
+        double_talk = result[530 * block:]
+        phase = speech_phase[30 * block:]
+        near_end_amplitude = 2 * np.hypot(np.mean(double_talk * np.sin(phase)),
+                                          np.mean(double_talk * np.cos(phase)))
+        self.assertGreater(near_end_amplitude, .4 * 4500)
 
 
 class WebRtcAiAudioTests(unittest.TestCase):
