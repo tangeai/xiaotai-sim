@@ -94,7 +94,11 @@ class DeviceController(QObject):
                            volume=100, contacts=[], contactKind="", contactsReady=False,
                            roomFeedback="", voiceNote="", canReplay=False, preview="",
                            running=False, stopping=False, aiCaption="", ringing="", callerName="",
-                           callFeedback="", callFeedbackDetail="")
+                           callFeedback="", callFeedbackDetail="",
+                           recorderState="idle", recorderServiceEnabled=False,
+                           recorderServiceChecked=False, recorderServiceReason="",
+                           recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
+                           recorderFeedback="", recorderLevels=[])
         self._logs = deque(maxlen=4000)
         self._full_log = None
         self._log_open_attempted = False
@@ -221,6 +225,10 @@ class DeviceController(QObject):
                   roomFeedback="", preview="", audio="", video="", running=True, stopping=False,
                   hasVideo=False,
                   callFeedback="", callFeedbackDetail="",
+                  recorderState="idle", recorderServiceEnabled=False,
+                  recorderServiceChecked=False, recorderServiceReason="",
+                  recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
+                  recorderFeedback="", recorderLevels=[],
                   status=self.tr("等待绑定" if rebinding else "正在启动"))
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert(WORKER_ENV, "1")
@@ -289,6 +297,10 @@ class DeviceController(QObject):
         else:
             self._set(running=False, stopping=False, online=False, owner="", pending="", page="home",
                       binding="", code="", remaining=-1, preview="",
+                      recorderState="idle", recorderServiceEnabled=False,
+                      recorderServiceChecked=False, recorderServiceReason="",
+                      recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
+                      recorderFeedback="", recorderLevels=[],
                       status=self.tr("启动或运行失败" if exit_code else "设备已停止"))
 
     def _restart_worker(self):
@@ -457,6 +469,32 @@ class DeviceController(QObject):
             self.home()
             self._set(page="room")
 
+    @Slot()
+    def showRecorder(self):
+        if self._state["online"]:
+            self.home()
+            self._set(page="recorder")
+            self.send("recognize state")
+
+    @Slot()
+    def refreshRecorderConfig(self):
+        self.send("recognize state")
+
+    @Slot()
+    def recorderStart(self):
+        if self._state["recorderState"] == "paused":
+            self.send("recognize resume")
+        else:
+            self.send("recognize start")
+
+    @Slot()
+    def recorderPause(self):
+        self.send("recognize pause")
+
+    @Slot()
+    def recorderStop(self):
+        self.send("recognize stop")
+
     @Slot(str)
     def roomOperation(self, command):
         self._set(roomFeedback=self.tr("正在处理…" if self.send(command) else "设备尚未连接。"))
@@ -486,7 +524,8 @@ class DeviceController(QObject):
         owner = self._state["owner"]
         self._ring_cancel.set()
         self.send("reject" if self._state["pending"] else "room-leave" if owner == "room" else
-                  "ai-stop" if owner == "ai" else "call-hangup")
+                  "ai-stop" if owner == "ai" else
+                  "recognize stop" if owner == "recognition" else "call-hangup")
 
     @Slot()
     def toggleMic(self):
@@ -610,7 +649,10 @@ class DeviceController(QObject):
             stage = "waiting" if code else data.get("binding_state", "fetching")
             self._expiry = data.get("binding_expires_at")
             self._set(online=False, owner="", pending="", code=code, binding=stage,
-                      remaining=-1, status=self.tr("正在连接" if stage == "complete" else "等待绑定"))
+                      remaining=-1, recorderState="idle", recorderServiceChecked=False,
+                      recorderServiceEnabled=False, recorderServiceReason="",
+                      recorderBytes=0, recorderDuration=0.0, recorderFeedback="", recorderLevels=[],
+                      status=self.tr("正在连接" if stage == "complete" else "等待绑定"))
             if data.get("rebind"):
                 self._restart_pending = True
             if code and not self.file_media:
@@ -645,6 +687,7 @@ class DeviceController(QObject):
                 self._talking = False
                 self._set_ringing("")
                 self._update_ai_caption(None)
+                self._set(recorderState="idle")
         if "session" in data and not state["binding"]:
             pending, owner = data["session"]
             if pending:
@@ -663,6 +706,29 @@ class DeviceController(QObject):
                 self._set(callFeedback=self.tr(title), callFeedbackDetail=self.tr(detail) if detail else "")
         if "ai_caption" in data and state["online"]:
             self._update_ai_caption(data["ai_caption"])
+        if "recorder" in data and isinstance(data["recorder"], dict):
+            rec = data["recorder"]
+            enabled = rec.get("service_enabled")
+            self._set(
+                recorderState=str(rec.get("status", "idle")),
+                recorderServiceChecked=enabled is not None,
+                recorderServiceEnabled=bool(enabled),
+                recorderServiceReason=str(rec.get("service_reason", "")),
+                recorderBytes=int(rec.get("recorded_bytes", 0)),
+                recorderMaxBytes=max(1, int(rec.get("max_bytes", 5 << 20))),
+                recorderDuration=float(rec.get("duration_sec", 0.0)),
+                recorderFeedback=str(rec.get("feedback", "")),
+                recorderLevels=list(rec.get("levels") or ()),
+            )
+        if data.get("recognition_config_changed") and state["online"]:
+            self.send("recognize state")
+        if "recognition_result" in data and isinstance(data["recognition_result"], dict):
+            res = data["recognition_result"]
+            summary = res.get("summary", "")
+            if summary:
+                self._set(recorderFeedback=self.tr("识别结果：{summary}", summary=summary))
+            elif res.get("status") == "failed":
+                self._set(recorderFeedback=self.tr("识别失败，请查看设备日志"))
         if not state["binding"] and ("online" in data or (state["online"] and "session" in data)):
             message = ("等待重新连接" if not state["online"] else
                        INCOMING_CALLS.get(state["pending"], "来电") if state["pending"] else

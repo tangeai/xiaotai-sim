@@ -250,9 +250,18 @@ class DeviceRtcRuntime:
             lambda: self.arbiter.current in (None, SessionKind.ROOM) and self.arbiter.pending is None)
         adapters[SessionKind.ROOM] = SessionAdapter(self.room.start_service, self.room.stop_service)
         from audio_recognition import AudioRecognition
+        from recognition_recorder import RecognitionRecorder
         self.recognition = AudioRecognition(config.recognition_server, config.mqtt_token,
                                             os.path.join(config.down_media_dir, config.device_id), device_id=config.device_id,
                                             capture=None if config.file_media else self._capture_recognition)
+        self.recognition_recorder = RecognitionRecorder(
+            self.recognition,
+            self._acquire_recognition_lease,
+            self._release_recognition_lease,
+            self._open_recognition_audio_source,
+            on_state=lambda state: emit(recorder=state),
+        )
+        self.recognition.recorder = self.recognition_recorder
         self.recognition_playback = None
         if not config.file_media and platform.system() == "Windows":
             from recognition_playback import RecognitionPlayback
@@ -309,6 +318,26 @@ class DeviceRtcRuntime:
         finally:
             self.arbiter.finish(SessionKind.RECOGNITION, lease.generation)
 
+    def _acquire_recognition_lease(self):
+        from session_arbiter import SessionConflict
+        try:
+            lease = self.arbiter.begin(SessionKind.RECOGNITION, lambda: None,
+                                       allow_room_preemption=False)
+        except SessionConflict:
+            raise ValueError("通话、多人对讲或来电处理中，请结束后再录音识别") from None
+        return lease, self._recognition_cancel
+
+    def _release_recognition_lease(self, lease):
+        self.arbiter.finish(SessionKind.RECOGNITION, lease.generation)
+
+    def _open_recognition_audio_source(self):
+        if self.config.file_media:
+            from recognition_capture import FilePcmSource
+            return FilePcmSource(self.config.up_audio_file, self.config.up_audio_format)
+        from audio_device import select_mic
+        from recognition_capture import MicPcmSource
+        return MicPcmSource(device=select_mic())
+
     def _capture_recognition(self, stop_event):
         from recognition_capture import capture_pcm
         from session_arbiter import SessionConflict
@@ -364,6 +393,11 @@ class DeviceRtcRuntime:
             self._shutdown = True
 
         first_error = None
+        if getattr(self, "recognition_recorder", None) is not None:
+            try:
+                self.recognition_recorder.shutdown()
+            except BaseException as exc:
+                first_error = exc
         if self.recognition_playback is not None:
             self.recognition_playback.close()
         try:

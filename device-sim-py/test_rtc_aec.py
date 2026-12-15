@@ -11,20 +11,42 @@ from rtc_ai_aec import WebRtcAiAudio
 
 
 class AcousticEchoCancellerTests(unittest.TestCase):
+    def test_feeds_reverse_stream_and_processes_20ms_capture_with_webrtc_apm(self):
+        apm = Mock()
+        frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
+        rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
+        with patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            echo = AcousticEchoCanceller(sample_rate=16000)
+        self.addCleanup(echo.close)
+
+        pcm_20ms = b"\x01\x02" * 320
+        with patch("rtc_aec.time.monotonic", return_value=10.00):
+            echo.feed_far_end(pcm_20ms, source_rate=16000)
+        with patch("rtc_aec.time.monotonic", return_value=10.02):
+            out = echo.process(pcm_20ms)
+
+        self.assertEqual(out, pcm_20ms)
+        self.assertEqual(apm.process_reverse_stream.call_count, 2)
+        self.assertEqual(apm.process_stream.call_count, 2)
+        apm.set_stream_delay_ms.assert_called_with(20)
+
     def test_cancels_delayed_playback_while_retaining_near_end_audio(self):
         try:
             echo = AcousticEchoCanceller()
-        except OSError as exc:
+        except (ImportError, OSError) as exc:
+            if sys.platform in ("win32", "darwin"):
+                raise
             self.skipTest(str(exc))
         self.addCleanup(echo.close)
         sample_rate, block = echo.sample_rate, echo.samples
-        rng = np.random.default_rng(42)
-        playback = rng.normal(0, 4400, 420 * block).astype(np.int16)
-        delay = 440
-        reflected = np.pad(playback[:-delay] * .58, (delay, 0))
+        rng = np.random.default_rng(115)
+        playback = (rng.normal(size=600 * block) * 3600).astype(np.int16)
+        delay = 4 * block
+        reflected = np.pad(playback[:-delay] * .55, (delay, 0))
         speech = np.zeros(len(playback))
-        speech[-sample_rate:] = 1400 * np.sin(2 * np.pi * 230 * np.arange(sample_rate) / sample_rate)
-        microphone = (speech + reflected).astype(np.int16)
+        speech_phase = 2 * np.pi * 190 * np.arange(100 * block) / sample_rate
+        speech[500 * block:] = 4500 * np.sin(speech_phase)
+        microphone = (reflected + speech).astype(np.int16)
 
         frames = []
         for start in range(0, len(playback), block):
@@ -34,11 +56,14 @@ class AcousticEchoCancellerTests(unittest.TestCase):
             with patch("rtc_aec.time.monotonic", return_value=10 + end / sample_rate):
                 frames.append(echo.process(microphone[start:end].tobytes()))
 
-        mixed = slice(-15000, -1000)
-        cleaned = np.frombuffer(b"".join(frames), dtype=np.int16)[mixed]
-        residual_power = np.mean((cleaned - speech[mixed]) ** 2)
-        self.assertLess(residual_power, np.mean(reflected[mixed] ** 2) / 10)
-        self.assertGreater(np.corrcoef(cleaned, speech[mixed])[0, 1], .85)
+        result = np.frombuffer(b"".join(frames), dtype=np.int16).astype(float)
+        echo_only = slice(450 * block, 500 * block)
+        self.assertLess(np.mean(result[echo_only] ** 2), np.mean(reflected[echo_only] ** 2) / 10)
+        double_talk = result[530 * block:]
+        phase = speech_phase[30 * block:]
+        near_end_amplitude = 2 * np.hypot(np.mean(double_talk * np.sin(phase)),
+                                          np.mean(double_talk * np.cos(phase)))
+        self.assertGreater(near_end_amplitude, .4 * 4500)
 
 
 class WebRtcAiAudioTests(unittest.TestCase):

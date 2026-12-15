@@ -210,7 +210,7 @@ class RecognitionTest(unittest.TestCase):
             response.__enter__.return_value = response
             response.status_code = 200
             response.raw.read1.side_effect = [json.dumps({"code": 200, "data": task}).encode(), b"", wav(), b""]
-            with patch.object(client, 'status', return_value=task), patch('audio_recognition.requests.request', return_value=response) as request:
+            with patch('audio_recognition.requests.request', return_value=response) as request:
                 files = client.download('task1')
             self.assertEqual(Path(files[0]).read_bytes(), wav())
             self.assertEqual(request.call_args.args[1], 'http://localhost:9006/v1/recognition/requests/task1/audio/item1')
@@ -281,7 +281,8 @@ class RecognitionTest(unittest.TestCase):
     def test_invalid_task_path_rejected(self):
         client = AudioRecognition('http://localhost:9006', '', '.')
         with self.assertRaises(ValueError):
-            client.status('../secret')
+            client.download('../secret')
+        self.assertFalse(hasattr(client, 'status'))
 
 
 if __name__ == '__main__':
