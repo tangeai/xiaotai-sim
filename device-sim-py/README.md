@@ -21,9 +21,7 @@ python device_sim_main.py --mic-device 1 --speaker-device 3 --camera-index 0
 
 设备编号以本机列表为准，摄像头编号默认是 `0`。`--with-mic` 或 `--with-camera` 可单独开启一类外设，另一类继续使用文件。通用硬件音频的上下行必须采用同一 A-law 格式，支持 `alaw_8khz` 和 `alaw_16khz`。
 
-Windows 和 macOS 的 AI 对讲默认使用 WebRTC AEC3。桌面包内置 LiveKit 的音频处理库，从源码运行时随 Python 依赖安装。出现「WebRTC AEC3 已启用」表示音频处理库加载成功。[LiveKit 音频处理接口](https://docs.livekit.io/reference/python/livekit/rtc/apm.html)
-
-其他电脑外设会话可使用 SpeexDSP。AI 对讲在 AEC3 无法加载时也会尝试 SpeexDSP。桌面包内置该库。从源码运行时见[可选媒体依赖](#可选媒体依赖)。
+Windows 和 macOS 的电脑外设会话（AI 对讲、实时流对讲、微信 VoIP、设备互呼、多人对讲）统一使用 WebRTC AEC3。桌面包内置 LiveKit 的音频处理库，从源码运行时随 Python 依赖安装。出现「WebRTC AEC3 已启用」表示音频处理库加载成功。[LiveKit 音频处理接口](https://docs.livekit.io/reference/python/livekit/rtc/apm.html)
 
 | 摄像头使用场景 | 上行视频 |
 |---|---|
@@ -126,15 +124,21 @@ pacman -S mingw-w64-ucrt-x86_64-opencore-amr mingw-w64-ucrt-x86_64-vo-amrwbenc m
 
 AI、微信 VoIP、设备互呼和多人对讲占用同一套会话资源。前台业务开始后会暂停实时查看，恢复空闲后可从浏览器继续查看。
 
-### AI 音频识别
+### AI 音频识别与 AI 录音笔
 
-先在设备页为该设备开启 AI 识别并选择已发布的识别类型，再运行以下设备命令。
+先在设备页为该设备开启 AI 识别并选择已发布的识别类型，再使用桌面窗口的「AI 录音笔」（或设备菜单中的「AI 录音笔」）点击「开始」「暂停 / 继续」「停止」进行录音，停止后自动上报语音识别。单次上传上限为 5 MiB（同时受设备配置限制），达到上限后会自动停止并上报识别；服务未开启时不会启动录音。
+
+也可直接运行以下设备命令。
 
 ```text
 recognize config
+recognize start
+recognize pause
+recognize resume
+recognize stop
+recognize cancel
 recognize "sample.wav"
 recognize pcm 16000 1 "sample.pcm"
-recognize status <任务号>
 recognize audio <任务号>
 ```
 

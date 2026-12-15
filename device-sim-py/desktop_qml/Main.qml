@@ -227,6 +227,15 @@ ApplicationWindow {
                         }
                     }
 
+                    PanelButton {
+                        objectName: "recorderButton"
+                        visible: !window.state.binding
+                        enabled: window.state.online
+                        Layout.fillWidth: true
+                        text: window.device.text("AI 录音笔")
+                        onClicked: window.device.showRecorder()
+                    }
+
                     Rectangle {
                         visible: !window.state.binding
                         Layout.fillWidth: true

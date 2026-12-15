@@ -77,7 +77,8 @@ Rectangle {
                                   stage.screenState.online && stage.screenState.callFeedback ? 6 :
                                   stage.screenState.page === "menu" ? 2 :
                                   stage.screenState.page === "contacts" ? 3 :
-                                  stage.screenState.page === "room" ? 4 : 0
+                                  stage.screenState.page === "room" ? 4 :
+                                  stage.screenState.page === "recorder" ? 7 : 0
 
                     Item {
                         ColumnLayout {
@@ -278,6 +279,7 @@ Rectangle {
                             columns: 2
                             uniformCellWidths: true
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 对话"); onClicked: stage.device.primary() }
+                            ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 录音笔"); objectName: "recorderMenuButton"; onClicked: stage.device.showRecorder() }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("多人对讲"); onClicked: stage.device.showRoom() }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("呼叫设备"); onClicked: stage.device.showContacts("call") }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("呼叫微信"); onClicked: stage.device.showContacts("wxcall") }
@@ -546,6 +548,252 @@ Rectangle {
                                     text: stage.device.text("确定")
                                     onClicked: stage.device.dismissCallFeedback()
                                 }
+                            }
+                        }
+                    }
+                    ColumnLayout {
+                        id: recorderPage
+                        objectName: "recorderScreen"
+                        readonly property string recState: stage.screenState.recorderState || "idle"
+                        readonly property bool checked: !!stage.screenState.recorderServiceChecked
+                        readonly property bool serviceEnabled: !!stage.screenState.recorderServiceEnabled
+                        readonly property int recBytes: stage.screenState.recorderBytes || 0
+                        readonly property int maxBytes: Math.max(1, stage.screenState.recorderMaxBytes || 5242880)
+                        readonly property real recDuration: stage.screenState.recorderDuration || 0
+                        readonly property var levels: stage.screenState.recorderLevels || []
+                        readonly property real capacityRatio: Math.min(1.0, recBytes / maxBytes)
+                        spacing: 8
+
+                        function formatDuration(sec) {
+                            var total = Math.max(0, Math.floor(sec));
+                            var m = Math.floor(total / 60);
+                            var s = total % 60;
+                            return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+                        }
+                        function formatMb(bytes) {
+                            return (bytes / 1048576.0).toFixed(2) + " MB";
+                        }
+                        function barLevel(index, totalBars) {
+                            var list = recorderPage.levels;
+                            if (!list || list.length === 0)
+                                return 0.0;
+                            var offset = totalBars - list.length;
+                            if (index < offset)
+                                return 0.0;
+                            var v = Number(list[index - offset]);
+                            return isNaN(v) ? 0.0 : Math.max(0.0, Math.min(1.0, v));
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                Layout.fillWidth: true
+                                text: stage.device.text("AI 录音笔")
+                                color: "#e4faed"
+                                font.pixelSize: 18
+                            }
+                            ActionButton {
+                                objectName: "recorderRefreshButton"
+                                visible: !recorderPage.serviceEnabled && recorderPage.recState === "idle"
+                                enabled: stage.screenState.online
+                                text: stage.device.text("刷新")
+                                onClicked: stage.device.refreshRecorderConfig()
+                            }
+                            ActionButton {
+                                text: stage.device.text("返回")
+                                onClicked: stage.device.home()
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Rectangle {
+                                id: recDot
+                                width: 9
+                                height: 9
+                                radius: 5
+                                color: recorderPage.recState === "recording" ? "#f27c7c" :
+                                       recorderPage.recState === "paused" ? "#f4ca88" :
+                                       recorderPage.recState === "uploading" ? "#89c9f5" :
+                                       recorderPage.serviceEnabled ? "#9ed9b6" : "#809185"
+                                SequentialAnimation on opacity {
+                                    running: recorderPage.recState === "recording"
+                                    loops: Animation.Infinite
+                                    NumberAnimation { from: 1.0; to: 0.25; duration: 550 }
+                                    NumberAnimation { from: 0.25; to: 1.0; duration: 550 }
+                                    onRunningChanged: if (!running) recDot.opacity = 1.0
+                                }
+                            }
+                            Label {
+                                objectName: "recorderStatusLabel"
+                                Layout.fillWidth: true
+                                text: stage.device.text(
+                                    recorderPage.recState === "recording" ? "录音中" :
+                                    recorderPage.recState === "paused" ? "已暂停" :
+                                    recorderPage.recState === "uploading" ? "正在上传识别…" :
+                                    recorderPage.recState === "starting" ? "正在启动录音…" :
+                                    !recorderPage.checked ? "正在检查服务状态…" :
+                                    recorderPage.serviceEnabled ? "服务已开启，可开始录音" : "AI 录音笔服务未开启"
+                                )
+                                color: "#d7eee0"
+                                font.pixelSize: 13
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+
+                        Label {
+                            objectName: "recorderDurationLabel"
+                            Layout.fillWidth: true
+                            text: recorderPage.formatDuration(recorderPage.recDuration)
+                            horizontalAlignment: Text.AlignHCenter
+                            font.pixelSize: 36
+                            font.weight: Font.DemiBold
+                            font.features: { "tnum": 1 }
+                            color: "#e4faed"
+                        }
+
+                        Rectangle {
+                            id: waveformDeck
+                            objectName: "recorderWaveformDeck"
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.minimumHeight: 82
+                            radius: 14
+                            color: "#091712"
+                            border.color: recorderPage.recState === "recording" ? "#3b6b58" : "#224034"
+                            clip: true
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                anchors.margins: 10
+                                spacing: 6
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Label {
+                                        text: recorderPage.recState === "recording" ? "● REC" :
+                                              recorderPage.recState === "paused" ? "❚❚ PAUSED" :
+                                              recorderPage.recState === "uploading" ? "▲ UPLOAD" : "READY"
+                                        font.pixelSize: 11
+                                        font.weight: Font.DemiBold
+                                        font.letterSpacing: 1
+                                        color: recorderPage.recState === "recording" ? "#f27c7c" :
+                                               recorderPage.recState === "paused" ? "#f4ca88" :
+                                               recorderPage.recState === "uploading" ? "#89c9f5" : "#7fa593"
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Label {
+                                        objectName: "recorderSizeLabel"
+                                        text: recorderPage.formatMb(recorderPage.recBytes) + " / " + recorderPage.formatMb(recorderPage.maxBytes)
+                                        font.pixelSize: 11
+                                        font.features: { "tnum": 1 }
+                                        color: recorderPage.capacityRatio >= 0.9 ? "#f27c7c" : "#97baa8"
+                                    }
+                                }
+
+                                Item {
+                                    id: waveArea
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+
+                                    Rectangle {
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        height: 1
+                                        color: "#1f3c30"
+                                    }
+
+                                    Row {
+                                        id: waveBars
+                                        anchors.centerIn: parent
+                                        spacing: 3
+                                        readonly property int barCount: 32
+                                        readonly property real barWidth: Math.max(2, (waveArea.width - (barCount - 1) * spacing) / barCount)
+
+                                        Repeater {
+                                            model: waveBars.barCount
+                                            Rectangle {
+                                                required property int index
+                                                readonly property real level: recorderPage.barLevel(index, waveBars.barCount)
+                                                readonly property real maxBarHeight: Math.max(12, waveArea.height - 6)
+                                                width: waveBars.barWidth
+                                                height: Math.max(4, Math.round(4 + level * (maxBarHeight - 4)))
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                radius: width / 2
+                                                color: recorderPage.recState === "paused" ? "#e6be78" :
+                                                       recorderPage.recState === "uploading" ? "#7bc4f0" :
+                                                       recorderPage.recState === "recording" ? (level > 0.78 ? "#ff927a" : "#7ef0b5") :
+                                                       level > 0 ? "#4e8a6f" : "#213f33"
+                                                Behavior on height { NumberAnimation { duration: 70 } }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    objectName: "recorderProgressBar"
+                                    Layout.fillWidth: true
+                                    height: 4
+                                    radius: 2
+                                    color: "#1a3329"
+                                    Rectangle {
+                                        width: Math.round(parent.width * recorderPage.capacityRatio)
+                                        height: parent.height
+                                        radius: 2
+                                        color: recorderPage.capacityRatio >= 0.95 ? "#f27c7c" :
+                                               recorderPage.capacityRatio >= 0.8 ? "#f4ca88" : "#6be2a8"
+                                        Behavior on width { NumberAnimation { duration: 90 } }
+                                    }
+                                }
+                            }
+                        }
+
+                        Label {
+                            objectName: "recorderFeedback"
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 38
+                            text: stage.screenState.recorderFeedback || stage.screenState.recorderServiceReason || ""
+                            textFormat: Text.PlainText
+                            color: "#c2dfd0"
+                            font.pixelSize: 12
+                            wrapMode: Text.WordWrap
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            ActionButton {
+                                objectName: "recorderStartButton"
+                                Layout.fillWidth: true
+                                implicitHeight: 42
+                                highlighted: recorderPage.recState === "idle" || recorderPage.recState === "paused"
+                                enabled: stage.screenState.online && recorderPage.serviceEnabled
+                                         && (recorderPage.recState === "idle" || recorderPage.recState === "paused")
+                                text: stage.device.text(recorderPage.recState === "paused" ? "继续" : "开始")
+                                onClicked: stage.device.recorderStart()
+                            }
+                            ActionButton {
+                                objectName: "recorderPauseButton"
+                                Layout.fillWidth: true
+                                implicitHeight: 42
+                                enabled: stage.screenState.online && recorderPage.recState === "recording"
+                                text: stage.device.text("暂停")
+                                onClicked: stage.device.recorderPause()
+                            }
+                            ActionButton {
+                                objectName: "recorderStopButton"
+                                Layout.fillWidth: true
+                                implicitHeight: 42
+                                enabled: stage.screenState.online
+                                         && (recorderPage.recState === "recording" || recorderPage.recState === "paused")
+                                text: stage.device.text("停止")
+                                onClicked: stage.device.recorderStop()
                             }
                         }
                     }

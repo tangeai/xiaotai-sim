@@ -474,7 +474,7 @@ def main():
             try:
                 silence = bytes(aec.frame_bytes)
                 if aec.process(silence) != silence:
-                    parser.error("随附的 SpeexDSP AEC 静音检查失败")
+                    parser.error("随附的 WebRTC AEC3 通用会话静音检查失败")
             finally:
                 aec.close()
         if getattr(sys, "frozen", False) and sys.platform == "darwin":

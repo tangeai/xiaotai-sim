@@ -5,6 +5,7 @@ boundaries and a 48 kHz granule clock here, independent of capture sample rate.
 No encoder pre-skip is known for a received live stream, so it is zero. Gaps in
 network reception are omitted, matching the simulator's other raw recordings.
 """
+import io
 import secrets
 import struct
 
@@ -111,3 +112,44 @@ class OpusRecording:
         struct.pack_into("<I", page, 22, crc)
         self._file.write(page)
         self._sequence += 1
+
+
+def ogg_page_size(packet_len: int) -> int:
+    return 27 + (packet_len // 255 + 1) + packet_len
+
+
+class OggOpusBuffer(OpusRecording):
+    """In-memory Ogg/Opus writer with exact byte-size projection for bounded uploads."""
+
+    def __init__(self, sample_rate: int = 16000):
+        if sample_rate not in (8000, 16000):
+            raise ValueError("Opus 录音仅支持 8/16 kHz 单声道")
+        self._serial = secrets.randbits(32)
+        self._sequence = 0
+        self._granule = 0
+        self._pending = None
+        self._file = io.BytesIO()
+        self._page(b"OpusHead" + struct.pack("<BBHIhB", 1, 1, 0, sample_rate, 0, 0), 2)
+        vendor = b"ThingConnect"
+        self._page(b"OpusTags" + struct.pack("<I", len(vendor)) + vendor + struct.pack("<I", 0))
+
+    @property
+    def total_bytes(self) -> int:
+        if self._file is None:
+            return 0
+        pending_size = ogg_page_size(len(self._pending)) if self._pending is not None else 0
+        return self._file.tell() + pending_size
+
+    def projected_bytes(self, packet_len: int) -> int:
+        return self.total_bytes + ogg_page_size(packet_len)
+
+    def finish(self) -> bytes:
+        if self._file is None:
+            return b""
+        if self._pending is not None:
+            self._page(self._pending, 4)
+            self._pending = None
+        data = self._file.getvalue()
+        self._file.close()
+        self._file = None
+        return data
