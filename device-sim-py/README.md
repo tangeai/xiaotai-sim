@@ -251,3 +251,5 @@ brew install python@3.12 speexdsp opus &&
 脚本通过包内启动检查后，把 ZIP 和 SHA-256 校验文件写入 `dist/`。可在打包命令后加 `--output-dir <目录>` 更改输出位置。ZIP 根目录的 `VERSION.txt` 记录模拟器版本、目标平台和源码提交。打开方式见[下载并运行桌面版](../README.md#下载并运行桌面版)。
 
 也可以在 GitHub Actions 手动运行 **Desktop packages**，一次构建两个平台。发布时选择 `main`，填写与模拟器版本一致的 `release_tag`，并可填写 `release_notes`。GitHub Actions 校验两个平台的包和校验值后发布 Release。macOS 包同时附上 FFmpeg 源码和构建说明。[打包工作流](../.github/workflows/desktop-packages.yaml) · [正式发布包](https://github.com/tangeai/xiaotai-sim/releases)
+
+Release 发布后，**Sync desktop release to OSS** 校验最新 Release 的两个 ZIP，并在 OSS 上覆盖同名对象，供网站继续使用原下载链接。配置保存在仅允许 `main` 部署的 GitHub Environment `desktop-oss` 中。使用 `OSS_BUCKET`、`OSS_REGION` 和 `OSS_PREFIX` 指定目标，通过 Secrets `OSS_ACCESS_KEY_ID` 和 `OSS_ACCESS_KEY_SECRET` 提供可覆盖这两个公开对象的 RAM 凭证。需要重新同步时，在 `main` 手动运行该工作流。[OSS 同步工作流](../.github/workflows/sync-desktop-oss.yaml)
