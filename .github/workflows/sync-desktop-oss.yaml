@@ -1,0 +1,75 @@
+name: Sync desktop release to OSS
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: desktop-oss
+    concurrency: desktop-oss-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_REPO: ${{ github.repository }}
+      OSS_BUCKET: ${{ vars.OSS_BUCKET }}
+      OSS_REGION: ${{ vars.OSS_REGION }}
+      OSS_PREFIX: ${{ vars.OSS_PREFIX }}
+    steps:
+      - name: Download and verify the latest desktop release
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          : "${OSS_BUCKET:?}" "${OSS_REGION:?}" "${OSS_PREFIX:?}"
+          tag="$(gh release view --json tagName --jq .tagName)"
+          mkdir desktop-assets
+          cd desktop-assets
+          gh release download "$tag" \
+            --pattern XiaoTai-Sim-Windows-x64.zip --pattern XiaoTai-Sim-Windows-x64.zip.sha256 \
+            --pattern XiaoTai-Sim-macOS-arm64.zip --pattern XiaoTai-Sim-macOS-arm64.zip.sha256
+          sed -i 's/\r$//' *.zip.sha256
+          sha256sum --check XiaoTai-Sim-Windows-x64.zip.sha256 XiaoTai-Sim-macOS-arm64.zip.sha256
+          printf 'DESKTOP_RELEASE_TAG=%s\n' "$tag" >> "$GITHUB_ENV"
+      - name: Install ossutil 2.4.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=ossutil-2.4.1-linux-amd64.zip
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://gosspublic.alicdn.com/ossutil/v2/2.4.1/$archive" --output "$archive"
+          printf '%s  %s\n' 57ee4c56796a40144acd6b0b96b53b4ba75e5cec09c01d8d0313c09a5524022f "$archive" |
+            sha256sum --check
+          unzip -q "$archive"
+      - name: Replace both OSS downloads
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          : "${OSS_ACCESS_KEY_ID:?}" "${OSS_ACCESS_KEY_SECRET:?}"
+          latest_tag="$(gh release view --json tagName --jq .tagName)"
+          if [[ "$latest_tag" != "$DESKTOP_RELEASE_TAG" ]]; then
+            echo "A newer release is available. Its workflow will sync the downloads."
+            exit 0
+          fi
+          ossutil="$RUNNER_TEMP/ossutil-2.4.1-linux-amd64/ossutil"
+          prefix="${OSS_PREFIX%/}"
+          for asset in XiaoTai-Sim-Windows-x64.zip XiaoTai-Sim-macOS-arm64.zip; do
+            "$ossutil" cp "desktop-assets/$asset" "oss://$OSS_BUCKET/$prefix/$asset" \
+              --force --acl public-read --content-type application/zip
+          done
+          for asset in XiaoTai-Sim-Windows-x64.zip XiaoTai-Sim-macOS-arm64.zip; do
+            bytes="$(stat --format %s "desktop-assets/$asset")"
+            headers="$(curl --fail --silent --show-error --head --retry 3 --max-time 30 \
+              "https://$OSS_BUCKET.oss-$OSS_REGION.aliyuncs.com/$prefix/$asset")"
+            remote_bytes="$(awk 'tolower($1) == "content-length:" { sub(/\r$/, "", $2); print $2 }' <<< "$headers")"
+            test "$bytes" = "$remote_bytes"
+          done
