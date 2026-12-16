@@ -11,7 +11,7 @@ jobs:
   sync:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     environment: desktop-oss
     concurrency: desktop-oss-latest
     defaults:
@@ -63,8 +63,10 @@ jobs:
           ossutil="$RUNNER_TEMP/ossutil-2.4.1-linux-amd64/ossutil"
           prefix="${OSS_PREFIX%/}"
           for asset in XiaoTai-Sim-Windows-x64.zip XiaoTai-Sim-macOS-arm64.zip; do
+            echo "Uploading $asset from $DESKTOP_RELEASE_TAG"
             "$ossutil" cp "desktop-assets/$asset" "oss://$OSS_BUCKET/$prefix/$asset" \
-              --force --acl public-read --content-type application/zip
+              --force --acl public-read --content-type application/zip \
+              --bigfile-threshold 1Mi --part-size 1Mi --parallel 12 --read-timeout 60 --no-progress
           done
           for asset in XiaoTai-Sim-Windows-x64.zip XiaoTai-Sim-macOS-arm64.zip; do
             bytes="$(stat --format %s "desktop-assets/$asset")"
