@@ -5,6 +5,10 @@ from pathlib import Path
 import sys
 
 
+def xiaotai_source_root() -> Path:
+    return Path(__file__).resolve().parents[2] / "xiaotai"
+
+
 def user_data_dir() -> Path:
     if not getattr(sys, "frozen", False):
         return Path(__file__).resolve().parent

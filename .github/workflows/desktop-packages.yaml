@@ -12,6 +12,8 @@ on:
       - 'scripts/desktop-macos-entitlements.plist'
       - 'device-sim-py/requirements*.txt'
       - 'device-sim-py/sim_version.py'
+      - 'device-sim-py/lua_*.py'
+      - 'device-sim-py/lua_preview_native.c'
   workflow_dispatch:
     inputs:
       release_tag:

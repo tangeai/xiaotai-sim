@@ -52,9 +52,11 @@ Rectangle {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    visible: (stage.screenState.page === "home" && !stage.screenState.ringing
-                              && !stage.screenState.callFeedback)
-                             || !!stage.screenState.binding
+                    visible: !stage.screenState.luaRunning && (
+                        (stage.screenState.page === "home" && !stage.screenState.ringing
+                         && !stage.screenState.callFeedback)
+                        || !!stage.screenState.binding
+                    )
                     Label {
                         text: stage.device.text("◉ 小钛")
                         font.pixelSize: 14
@@ -72,7 +74,8 @@ Rectangle {
                 StackLayout {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    currentIndex: stage.screenState.binding ? 1 :
+                    currentIndex: stage.screenState.luaRunning ? 8 :
+                                  stage.screenState.binding ? 1 :
                                   stage.screenState.ringing ? 5 :
                                   stage.screenState.online && stage.screenState.callFeedback ? 6 :
                                   stage.screenState.page === "menu" ? 2 :
@@ -794,6 +797,203 @@ Rectangle {
                                          && (recorderPage.recState === "recording" || recorderPage.recState === "paused")
                                 text: stage.device.text("停止")
                                 onClicked: stage.device.recorderStop()
+                            }
+                        }
+                    }
+
+                    Item {
+                        id: luaPage
+                        objectName: "luaPage"
+                        readonly property bool incomingVisit: stage.screenState.ringing === "incoming"
+                                                              || stage.screenState.pending === "call"
+                                                              || stage.screenState.pending === "voip"
+                        readonly property bool outgoingVisit: stage.screenState.ringing === "outgoing"
+                        readonly property bool activeCall: stage.screenState.owner === "call"
+                                                           || stage.screenState.owner === "voip"
+                        readonly property bool aiActive: stage.screenState.owner === "ai"
+                                                         || stage.screenState.aiState > 0
+
+                        ColumnLayout {
+                            anchors.fill: parent
+                            spacing: 6
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Label {
+                                    objectName: "luaAppTitle"
+                                    Layout.fillWidth: true
+                                    text: stage.screenState.luaAppName || stage.device.text("应用")
+                                    color: "#b6e5ca"
+                                    font.pixelSize: 13
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                }
+                                Label {
+                                    visible: luaPage.incomingVisit || luaPage.outgoingVisit
+                                             || luaPage.activeCall || luaPage.aiActive
+                                    text: luaPage.incomingVisit ? stage.device.text("来访待审批") :
+                                          luaPage.outgoingVisit ? stage.device.text("正在呼叫") :
+                                          luaPage.activeCall ? stage.device.text("通话中") :
+                                          stage.device.text("AI 对话")
+                                    color: luaPage.incomingVisit ? "#f7ca71" : "#9ed9b6"
+                                    font.pixelSize: 12
+                                }
+                                ActionButton {
+                                    objectName: "luaExitButton"
+                                    text: stage.device.text("退出应用")
+                                    onClicked: stage.device.closeLuaApp()
+                                }
+                            }
+
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+
+                                Rectangle {
+                                    id: luaViewport
+                                    objectName: "luaCanvas"
+                                    anchors.centerIn: parent
+                                    readonly property real fitScale: Math.min(parent.width / 304, parent.height / 192)
+                                    width: Math.max(1, Math.floor(304 * fitScale))
+                                    height: Math.max(1, Math.floor(192 * fitScale))
+                                    color: "#000000"
+                                    radius: 8
+                                    clip: true
+
+                                    Image {
+                                        id: luaImage
+                                        objectName: "luaFrameImage"
+                                        anchors.fill: parent
+                                        source: stage.screenState.luaFrame
+                                        fillMode: Image.Stretch
+                                        cache: false
+                                        smooth: false
+                                    }
+
+                                    Label {
+                                        anchors.centerIn: parent
+                                        visible: stage.screenState.luaLoading
+                                        text: stage.device.text("正在加载应用…")
+                                        color: "#b6e5ca"
+                                        font.pixelSize: 13
+                                    }
+
+                                    MouseArea {
+                                        id: luaTouchArea
+                                        objectName: "luaTouchArea"
+                                        anchors.fill: parent
+                                        acceptedButtons: Qt.LeftButton
+                                        enabled: !stage.screenState.luaLoading
+                                        function mapX(px) {
+                                            return Math.max(0, Math.min(303, Math.floor(px * 304 / Math.max(1, width))))
+                                        }
+                                        function mapY(py) {
+                                            return Math.max(0, Math.min(191, Math.floor(py * 192 / Math.max(1, height))))
+                                        }
+                                        onPressed: (mouse) => stage.device.luaPointer(1, mapX(mouse.x), mapY(mouse.y))
+                                        onPositionChanged: (mouse) => {
+                                            if (pressed)
+                                                stage.device.luaPointer(2, mapX(mouse.x), mapY(mouse.y))
+                                        }
+                                        onReleased: (mouse) => stage.device.luaPointer(3, mapX(mouse.x), mapY(mouse.y))
+                                        onCanceled: stage.device.luaPointer(4, -1, -1)
+                                    }
+                                }
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                visible: stage.screenState.online && luaPage.aiActive
+                                         && stage.screenState.aiCaption.length > 0
+                                text: stage.screenState.aiCaption
+                                textFormat: Text.PlainText
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                                font.pixelSize: 13
+                                color: "#e4faed"
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                visible: stage.screenState.online
+                                spacing: 6
+
+                                ActionButton {
+                                    objectName: "luaAcceptButton"
+                                    visible: luaPage.incomingVisit
+                                    Layout.fillWidth: true
+                                    text: stage.device.text("同意")
+                                    onClicked: stage.device.luaAction(1, "")
+                                }
+                                ActionButton {
+                                    objectName: "luaRejectButton"
+                                    visible: luaPage.incomingVisit
+                                    Layout.fillWidth: true
+                                    text: stage.device.text("拒绝")
+                                    onClicked: stage.device.luaAction(2, "")
+                                }
+                                ActionButton {
+                                    objectName: "luaCancelButton"
+                                    visible: luaPage.outgoingVisit
+                                    Layout.fillWidth: true
+                                    text: stage.device.text("取消呼叫")
+                                    onClicked: stage.device.luaAction(7, "")
+                                }
+                                ActionButton {
+                                    objectName: "luaLeaveButton"
+                                    visible: luaPage.activeCall && !luaPage.outgoingVisit
+                                    Layout.fillWidth: true
+                                    text: stage.device.text("挂断")
+                                    onClicked: stage.device.luaAction(5, "")
+                                }
+                                ActionButton {
+                                    objectName: "luaMicButton"
+                                    visible: luaPage.activeCall && !luaPage.outgoingVisit
+                                    Layout.fillWidth: true
+                                    text: stage.device.text(stage.screenState.muted ? "开麦" : "静音")
+                                    onClicked: stage.device.luaToggleMic()
+                                }
+                                ActionButton {
+                                    objectName: "luaAiButton"
+                                    visible: !luaPage.incomingVisit && !luaPage.outgoingVisit && !luaPage.activeCall
+                                    Layout.fillWidth: true
+                                    text: stage.device.text(luaPage.aiActive ? "结束 AI" : "AI 对话")
+                                    onClicked: stage.device.luaToggleAi()
+                                }
+                                ActionButton {
+                                    objectName: "luaInviteButton"
+                                    visible: !luaPage.incomingVisit && !luaPage.outgoingVisit
+                                             && !luaPage.activeCall && !luaPage.aiActive
+                                    Layout.fillWidth: true
+                                    text: stage.device.text("呼叫设备")
+                                    onClicked: {
+                                        stage.device.luaRefreshContacts()
+                                        luaContactMenu.open()
+                                    }
+
+                                    Menu {
+                                        id: luaContactMenu
+                                        y: -height
+                                        Repeater {
+                                            model: stage.screenState.deviceContacts
+                                            MenuItem {
+                                                required property var modelData
+                                                text: modelData.name || modelData.target
+                                                enabled: !modelData.offline
+                                                onTriggered: stage.device.luaAction(6, modelData.target)
+                                            }
+                                        }
+                                        MenuItem {
+                                            visible: !stage.screenState.deviceContacts
+                                                     || stage.screenState.deviceContacts.length === 0
+                                            enabled: false
+                                            text: stage.device.text("暂无可呼叫设备")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

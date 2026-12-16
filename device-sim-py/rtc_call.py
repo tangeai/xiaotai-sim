@@ -21,6 +21,7 @@ import sys
 import threading
 
 import tirtc_sdk as sdk
+from desktop_events import emit
 from sdk_callback_guard import SdkCallbackGuard
 from tirtc_runtime import ServiceKind, process_tirtc_runtime
 from tirtc_sdk import (
@@ -41,6 +42,34 @@ import rtc_call_media as _media
 AUDIO_FORMATS          = _media.AUDIO_FORMATS
 configure_media        = _media.configure
 configure_hardware_audio = _media.configure_hardware_audio
+
+AQUA_SCRIPT_COMMAND = 0x18001
+AQUA_SCRIPT_WIRE_SIZE = 14
+
+
+def _process_script_wire_after_callback(hconn_val: int, raw: bytes) -> None:
+    if len(raw) != AQUA_SCRIPT_WIRE_SIZE or raw[:4] != b"XAM1":
+        return
+    with _state_lock:
+        if _session_state != "IN_CALL" or _active_hconn != hconn_val:
+            return
+    app_id = raw[4:10].decode("ascii", errors="ignore").rstrip("\x00")
+    value = int.from_bytes(raw[10:14], "little", signed=True)
+    emit(lua_wire={"app_id": app_id, "value": value})
+
+
+def send_script_message(app_id: str, value: int) -> bool:
+    """Send a 14-byte XAM1 Lua app word over the active device call."""
+    with _state_lock:
+        hconn_val = _active_hconn if _session_state == "IN_CALL" else None
+    if hconn_val is None:
+        return False
+    encoded_id = app_id.encode("ascii", errors="ignore")[:6].ljust(6, b"\x00")
+    payload = b"XAM1" + encoded_id + int(value).to_bytes(4, "little", signed=True)
+    buf = ctypes.create_string_buffer(payload, AQUA_SCRIPT_WIRE_SIZE)
+    return sdk.TiRtcSendCommand(
+        ctypes.c_void_p(hconn_val), AQUA_SCRIPT_COMMAND, buf, AQUA_SCRIPT_WIRE_SIZE
+    ) == 0
 
 
 # ── 日志 ──────────────────────────────────────────────────────────────────────
@@ -427,6 +456,14 @@ def _build_callbacks() -> TIRTCCALLBACKS:
                 ctypes.cast(hconn, ctypes.c_void_p).value,
                 raw,
                 name="call-command",
+            )
+        elif cmdw == AQUA_SCRIPT_COMMAND and data and length == AQUA_SCRIPT_WIRE_SIZE:
+            raw = ctypes.string_at(data, AQUA_SCRIPT_WIRE_SIZE)
+            _callback_guard.defer(
+                _process_script_wire_after_callback,
+                ctypes.cast(hconn, ctypes.c_void_p).value,
+                raw,
+                name="call-lua-wire",
             )
 
     def on_request_key_frame(hconn, stream_id):

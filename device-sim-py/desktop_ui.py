@@ -19,12 +19,14 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QImage
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickImageProvider
 
-from app_paths import user_data_dir
+from app_paths import user_data_dir, xiaotai_source_root
 from desktop_events import PREFIX, WORKER_ENV
 from desktop_i18n import desktop_language, translator
 from desktop_video import FRAME_ENV
 from device_credentials import apply_serial_identity, parse_credentials_command
 from endpoint_settings import handle_endpoint_command
+import lua_runtime as lr
+from lua_screen_host import LuaFrameProvider, LuaScreenHost
 from session_router import TerminalController
 
 
@@ -98,7 +100,11 @@ class DeviceController(QObject):
                            recorderState="idle", recorderServiceEnabled=False,
                            recorderServiceChecked=False, recorderServiceReason="",
                            recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
-                           recorderFeedback="", recorderLevels=[])
+                           recorderFeedback="", recorderLevels=[],
+                           luaRunning=False, luaLoading=False, luaAppName="",
+                           luaFrame="", luaError="",
+                           callRole="", callConnected=False, aiState=0,
+                           deviceContacts=[])
         self._logs = deque(maxlen=4000)
         self._full_log = None
         self._log_open_attempted = False
@@ -128,6 +134,16 @@ class DeviceController(QObject):
         self._process.readyReadStandardOutput.connect(self._read_worker)
         self._process.finished.connect(self._worker_finished)
         self._process.errorOccurred.connect(self._worker_error)
+        self.lua_provider = LuaFrameProvider()
+        self._lua_host = LuaScreenHost(
+            frame_provider=self.lua_provider,
+            on_state=self._set,
+            on_log=self._append,
+            on_execute_action=self._execute_lua_action,
+            on_send_wire=self._send_lua_wire,
+            on_refresh_contacts=self.luaRefreshContacts,
+            parent=self,
+        )
         self._log_timer = QTimer(self, singleShot=True, interval=50)
         self._log_timer.timeout.connect(self.logChanged.emit)
         self._stop_timer = QTimer(self, singleShot=True, interval=5000)
@@ -151,6 +167,10 @@ class DeviceController(QObject):
     @Property(bool, notify=logChanged)
     def hasFullLog(self):
         return self._log_path is not None
+
+    @Property(bool, constant=True)
+    def supportsLuaApps(self):
+        return True
 
     @Property(QUrl, constant=True)
     def appIcon(self):
@@ -405,12 +425,126 @@ class DeviceController(QObject):
         if self._process.state() != QProcess.ProcessState.NotRunning:
             self._process.kill()
             self._process.waitForFinished(5000)
+        self._lua_host.dispose()
         self._close_log()
         self._video_dir.cleanup()
 
     @Slot()
     def openDevices(self):
         QDesktopServices.openUrl(QUrl("https://xiaotai.chat/devices"))
+
+    def _lua_root(self):
+        return Path(self._settings.value("lua/sourceRoot", str(xiaotai_source_root()), type=str))
+
+    def _sync_lua_device_state(self):
+        st = self._state
+        ai_state = st["aiState"]
+        if st["owner"] == "ai" and ai_state == 0:
+            ai_state = lr.AI_STATE_ACTIVE
+        self._lua_host.update_device_state(
+            online=st["online"],
+            owner=st["owner"],
+            pending=st["pending"],
+            ringing=st["ringing"],
+            call_role=st["callRole"],
+            call_connected=st["callConnected"],
+            ai_state=ai_state,
+            muted=st["muted"],
+            has_video=st["hasVideo"],
+            contacts=st["deviceContacts"],
+        )
+
+    def _send_lua_wire(self, app_id, value):
+        self.send(f"lua-send {app_id} {int(value)}")
+
+    def _execute_lua_action(self, action, target=""):
+        if not self._state["online"]:
+            return False
+        if action == lr.ACTION_ACCEPT:
+            self._ring_cancel.set()
+            return self.send("call-answer")
+        if action == lr.ACTION_REJECT:
+            self._ring_cancel.set()
+            return self.send("reject")
+        if action in (lr.ACTION_CANCEL, lr.ACTION_LEAVE):
+            self._ring_cancel.set()
+            return self.send("call-hangup")
+        if action == lr.ACTION_MUTE:
+            return self.send("mic off")
+        if action == lr.ACTION_UNMUTE:
+            return self.send("mic on")
+        if action == lr.ACTION_INVITE:
+            if not target or any(ch.isspace() for ch in target):
+                return False
+            self.dismissCallFeedback()
+            return self.send(f"call {target} audio")
+        if action == lr.ACTION_AI_START:
+            if self._state["muted"]:
+                self._append(self.tr("麦克风已关闭，请先开启麦克风。"))
+                return False
+            return self.send("ai-start")
+        if action == lr.ACTION_AI_STOP:
+            return self.send("ai-stop")
+        if action == lr.ACTION_TONE:
+            return True
+        return False
+
+    @Slot(QUrl)
+    def setLuaRoot(self, url):
+        if url.isLocalFile():
+            self._settings.setValue("lua/sourceRoot", url.toLocalFile())
+
+    @Slot()
+    def openAquarium(self):
+        if self._closing:
+            return
+        self._sync_lua_device_state()
+        self._lua_host.open_aquarium(xiaotai_root=self._lua_root())
+
+    @Slot(QUrl)
+    def openLuaApp(self, url):
+        if url.isLocalFile():
+            self._open_lua(Path(url.toLocalFile()))
+
+    def _open_lua(self, path):
+        if self._closing:
+            return
+        self._sync_lua_device_state()
+        self._lua_host.open_app(path, xiaotai_root=self._lua_root())
+
+    @Slot()
+    def closeLuaApp(self):
+        self._lua_host.close_app()
+
+    @Slot()
+    def dismissLuaError(self):
+        self._set(luaError="")
+
+    @Slot(int, int, int)
+    def luaPointer(self, gesture, x, y):
+        self._lua_host.pointer_event(gesture, x, y)
+
+    @Slot(int)
+    def luaKey(self, key):
+        self._lua_host.key_event(key)
+
+    @Slot(int, str)
+    def luaAction(self, action, target=""):
+        self._lua_host.request_action(action, target)
+
+    @Slot()
+    def luaToggleAi(self):
+        ai_active = self._state["owner"] == "ai" or self._state["aiState"] > 0
+        self._lua_host.request_action(lr.ACTION_AI_STOP if ai_active else lr.ACTION_AI_START)
+
+    @Slot()
+    def luaToggleMic(self):
+        self._lua_host.request_action(lr.ACTION_UNMUTE if self._state["muted"] else lr.ACTION_MUTE)
+
+    @Slot()
+    def luaRefreshContacts(self):
+        if self._state["online"]:
+            self.send("lua-contacts")
 
     @Slot(str, QUrl)
     def useMedia(self, kind, url):
@@ -599,7 +733,8 @@ class DeviceController(QObject):
         if not phase:
             return
         self.dismissCallFeedback()
-        self.home()
+        if not self._state["luaRunning"]:
+            self.home()
         self._ring_cancel = cancel = threading.Event()
         speaker = self._ring_speaker
         path = ASSETS / f"kids_watch_{phase}_tiny.wav"
@@ -636,9 +771,11 @@ class DeviceController(QObject):
                 text = self.tr(action, room_code=result["room_code"])
             self._set(roomFeedback=text)
             self._append(text)
-        if ("contacts" in data and state["online"] and state["page"] == "contacts"
-                and data.get("contacts_kind") == state["contactKind"]):
-            self._set(contacts=data["contacts"], contactsReady=True)
+        if "contacts" in data and state["online"]:
+            if data.get("contacts_kind") == "call":
+                self._set(deviceContacts=data["contacts"])
+            if state["page"] == "contacts" and data.get("contacts_kind") == state["contactKind"]:
+                self._set(contacts=data["contacts"], contactsReady=True)
         if data.get("rebind") or "binding_state" in data or "binding" in data:
             self.home()
             self._set_ringing("")
@@ -690,11 +827,21 @@ class DeviceController(QObject):
                 self._set(recorderState="idle")
         if "session" in data and not state["binding"]:
             pending, owner = data["session"]
-            if pending:
+            if pending and not state["luaRunning"]:
                 self.home()
             if state["owner"] == "ai" and owner != "ai":
                 self._update_ai_caption(None)
-            self._set(pending=pending, owner=owner)
+            self._set(
+                pending=pending,
+                owner=owner,
+                callRole=str(data.get("call_role", state["callRole"] if owner == "call" else "")),
+                callConnected=bool(data.get("call_connected", owner == "call" and not data.get("ringing"))),
+                aiState=int(data.get("ai_state", lr.AI_STATE_ACTIVE if owner == "ai" else 0)),
+            )
+        if "lua_wire" in data and isinstance(data["lua_wire"], dict):
+            wire = data["lua_wire"]
+            if "value" in wire:
+                self._lua_host.receive_wire(str(wire.get("app_id", "")), int(wire["value"]))
         if "ringtone_speaker" in data:
             self._ring_speaker = data["ringtone_speaker"]
         if "ringing" in data and state["online"]:
@@ -735,6 +882,7 @@ class DeviceController(QObject):
                        SESSIONS.get(state["owner"], "安静待机"))
             self._set(status=self.tr(message))
         self._set(**{key: data[key] for key in ("muted", "volume") if key in data})
+        self._sync_lua_device_state()
 
     def _update_countdown(self):
         if self._expiry is None:
@@ -775,6 +923,7 @@ def _open_window(controller):
     QGuiApplication.setWindowIcon(QIcon(str(APP_ICON)))
     engine = QQmlApplicationEngine()
     engine.addImageProvider("preview", PreviewProvider(controller.video_path))
+    engine.addImageProvider("lua", controller.lua_provider)
     engine.setInitialProperties({"device": controller})
     engine.load(QUrl.fromLocalFile(str(Path(__file__).with_name("desktop_qml") / "Main.qml")))
     if not engine.rootObjects():
@@ -804,12 +953,25 @@ def launch(args):
 
 
 def smoke_test():
-    """Load and render the bundled Qt Quick UI without starting a device."""
+    """Load and render the bundled Qt Quick UI and Lua runtime without starting a device."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("QT_QUICK_BACKEND", "software")
     app = QGuiApplication([sys.argv[0]])
     controller = DeviceController([], "en")
     try:
+        bundled_host = lr.bundled_host_library()
+        bundled_aquarium = lr.bundled_aquarium_assets()
+        if bundled_host is not None and bundled_aquarium is not None:
+            host = lr.LuaHost(bundled_host)
+            business, spk1 = bundled_aquarium
+            lua_app = host.open_scene2d(business, spk1)
+            try:
+                lua_app.step(0)
+                pixels = lua_app.rgb565_bytes()
+                if len(pixels) != lr.WIDTH * lr.HEIGHT * 2 or not any(pixels):
+                    raise DesktopUnavailable("Bundled pixel-art Lua aquarium did not render a frame")
+            finally:
+                lua_app.close()
         engine = _open_window(controller)
         try:
             app.processEvents()

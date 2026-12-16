@@ -596,6 +596,18 @@ class TerminalController:
         if name == "room-sync" and self.room is not None:
             self.room.sync()
             return
+        if name == "lua-send" and len(parts) == 3:
+            try:
+                value = int(parts[2])
+            except ValueError:
+                return
+            if -0x80000000 <= value <= 0x7fffffff:
+                self.call.send_script_message(parts[1][:6], value)
+            return
+        if name == "lua-contacts":
+            contacts = self.call.do_list_contacts() or []
+            emit_contacts("call", contacts)
+            return
         product_commands = {
             "ai-start": ["aicall"], "call-answer": ["accept"],
             "room-talk-start": ["room", "ptt", "down"], "room-talk-stop": ["room", "ptt", "up"],

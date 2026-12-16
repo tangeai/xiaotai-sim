@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from app_paths import user_data_dir
+from app_paths import user_data_dir, xiaotai_source_root
 from sdk_version import DEFAULT_SDK_VERSION
 from desktop_events import WORKER_ENV, emit
 from endpoint_settings import load_endpoint
@@ -47,6 +47,25 @@ if not _is_supported_python():
         f"[device] 当前 Python {sys.version.split()[0]} 不受支持；"
         "请使用 Python 3.10–3.14。"
     )
+
+if (__name__ == "__main__" and len(sys.argv) > 1
+        and sys.argv[1].split("=", 1)[0] == "--lua-script"):
+    parser = argparse.ArgumentParser(description="用 xiaotai 脚本宿主运行 Lua 应用")
+    parser.add_argument("--lua-script", required=True, type=Path, metavar="FILE",
+                        help="Lua 源文件或 xiaotai Lua 应用包")
+    parser.add_argument("--xiaotai-root", type=Path,
+                        default=xiaotai_source_root(),
+                        help="xiaotai 源码位置，默认与 xiaotai-sim 同级")
+    parser.add_argument("--local-visit", action="store_true", help="打开房主和访客两台本地模拟设备")
+    parser.add_argument("--checkpoint-render", type=Path, metavar="FILE",
+                        help="检查点应用的渲染入口，--lua-script 指向业务入口")
+    preview_args = parser.parse_args()
+    try:
+        from lua_preview import launch
+    except (ImportError, OSError) as exc:
+        parser.error(f"请安装 requirements.txt 中的预览依赖：{exc}")
+    sys.exit(launch(preview_args.lua_script, preview_args.xiaotai_root,
+                    preview_args.local_visit, preview_args.checkpoint_render))
 
 # Start the window before native SDK and media imports. Worker startup errors
 # (including a missing binary) are then visible inside the window.
@@ -331,6 +350,9 @@ def main():
 
   # 已绑定设备重启：直接换 token 并长连
   python3 device_sim_main.py --device-id DEV000001 --device-key key-test-000001
+
+  # 离线预览 Lua 应用（从源码运行）
+  python3 device_sim_main.py --lua-script /path/to/aquarium.lua
 
 启动后默认实时推流；VoIP、AI 或设备通话建立时自动暂停，结束后恢复。
         """,
@@ -719,13 +741,21 @@ def main():
                     owner, pending, _ = runtime.arbiter.status()
                     session = (pending.value if pending else "", owner.value if owner else "")
                     phase, name = "", ""
+                    call_role, call_connected = "", False
+                    ai_state = 0
                     kind = pending or owner
                     if kind and kind.value in ("call", "voip"):
                         call = runtime.call if kind.value == "call" else runtime.voip
                         phase, name = call.desktop_call_status(bool(pending))
-                    snapshot = (session, phase, name)
+                    if owner and owner.value == "call":
+                        call_role, call_connected = runtime.call.desktop_lua_call_info()
+                    elif owner and owner.value == "ai":
+                        raw_ai = _ai_mod.get_state()
+                        ai_state = 2 if raw_ai == "IN_CALL" else 1 if raw_ai == "CONNECTING" else 0
+                    snapshot = (session, phase, name, call_role, call_connected, ai_state)
                     if previous != snapshot:
-                        emit(session=session, ringing=phase, caller_name=name)
+                        emit(session=session, ringing=phase, caller_name=name,
+                             call_role=call_role, call_connected=call_connected, ai_state=ai_state)
                         previous = snapshot
                     stop_event.wait(0.2)
             threading.Thread(target=report_session, daemon=True, name="desktop-status").start()
