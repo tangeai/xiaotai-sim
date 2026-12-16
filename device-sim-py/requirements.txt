@@ -19,3 +19,6 @@ Pillow>=9
 
 # PySide6 bindings and Qt Quick Controls for the desktop window.
 PySide6-Essentials>=6.10,<7
+
+# Build the Lua host from the xiaotai source checkout on Windows.
+ziglang==0.15.2; sys_platform == "win32"

@@ -217,6 +217,15 @@ class CallState:
             ringing = self._role == "caller" and self._cancel_timer is not None and not self._peer_answered
             return ("outgoing", "") if ringing else ("", "")
 
+    def desktop_lua_call_info(self) -> tuple[str, bool]:
+        """Return (role, connected) for Lua host state ('guest' | 'host' | '', bool)."""
+        with self._lock:
+            role = "guest" if self._role == "caller" else "host" if self._role == "callee" else ""
+        return role, rtc_call.get_state() == "IN_CALL"
+
+    def send_script_message(self, app_id: str, value: int) -> bool:
+        return rtc_call.send_script_message(app_id, value)
+
     def has_room(self) -> bool:
         """本地是否持有服务端房间，包括进程重启后由 room 命令恢复的状态。"""
         with self._lock:

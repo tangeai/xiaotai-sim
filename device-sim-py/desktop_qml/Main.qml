@@ -227,13 +227,80 @@ ApplicationWindow {
                         }
                     }
 
-                    PanelButton {
-                        objectName: "recorderButton"
-                        visible: !window.state.binding
-                        enabled: window.state.online
+                    RowLayout {
+                        visible: !window.state.binding || window.device.supportsLuaApps
                         Layout.fillWidth: true
-                        text: window.device.text("AI 录音笔")
-                        onClicked: window.device.showRecorder()
+                        spacing: 6
+
+                        PanelButton {
+                            objectName: "recorderButton"
+                            visible: !window.state.binding
+                            enabled: window.state.online
+                            Layout.fillWidth: true
+                            text: window.device.text("AI 录音笔")
+                            onClicked: window.device.showRecorder()
+                        }
+                        PanelButton {
+                            objectName: "appsButton"
+                            visible: window.device.supportsLuaApps
+                            Layout.fillWidth: true
+                            text: window.device.text("应用") + " ▾"
+                            onClicked: appsMenu.open()
+
+                            Menu {
+                                id: appsMenu
+                                y: parent.height
+
+                                MenuItem {
+                                    objectName: "aquariumMenuItem"
+                                    text: window.device.text("鱼缸")
+                                    onTriggered: window.device.openAquarium()
+                                }
+                                MenuItem {
+                                    objectName: "openLuaMenuItem"
+                                    text: window.device.text("打开 Lua 应用…")
+                                    onTriggered: luaDialog.open()
+                                }
+                                MenuSeparator {
+                                    visible: window.state.luaRunning
+                                }
+                                MenuItem {
+                                    objectName: "closeLuaMenuItem"
+                                    visible: window.state.luaRunning
+                                    text: window.device.text("退出应用")
+                                    onTriggered: window.device.closeLuaApp()
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        objectName: "luaErrorBanner"
+                        visible: !!window.state.luaError
+                        Layout.fillWidth: true
+                        radius: 8
+                        color: "#fff1ef"
+                        border.color: "#f2b8b0"
+                        implicitHeight: luaErrorRow.implicitHeight + 12
+
+                        RowLayout {
+                            id: luaErrorRow
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            spacing: 6
+                            Label {
+                                objectName: "luaErrorText"
+                                Layout.fillWidth: true
+                                text: window.state.luaError
+                                color: "#8c2d23"
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+                            PanelButton {
+                                text: window.device.text("关闭")
+                                onClicked: window.device.dismissLuaError()
+                            }
+                        }
                     }
 
                     Rectangle {
@@ -475,6 +542,13 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    FileDialog {
+        id: luaDialog
+        title: window.device.text("打开 Lua 应用…")
+        nameFilters: [window.device.text("Lua 应用 (*.lua *.xsa *.luaapp)")]
+        onAccepted: window.device.openLuaApp(selectedFile)
     }
 
     FileDialog {

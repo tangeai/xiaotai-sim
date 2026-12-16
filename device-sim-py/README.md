@@ -6,6 +6,25 @@
 
 [下载桌面版](../README.md#下载并运行桌面版) · [从源码运行](../README.md#快速开始) · [绑定设备](../README.md#绑定设备并查看实时画面) · [媒体配置](#媒体配置) · [场景操作](#按验证场景使用) · [故障排查](#故障排查)
 
+## 运行 xiaotai Lua 应用
+
+桌面发行包自带预编译的 Lua 宿主运行时与内置鱼缸应用，无需源码仓库或 C 编译器。在桌面窗口右侧打开「应用 → 鱼缸」或「应用 → 打开 Lua 应用…」即可在左侧设备屏幕中运行兼容的 `.lua`、`.xsa` 和 `.luaapp` 应用；未绑定时也可打开鱼缸。退出应用或加载失败后，左侧屏幕自动恢复当前设备状态画面。
+
+从源码运行且未放置预编译运行时时，将 `xiaotai` 与 `xiaotai-sim` 放在同级目录，首次打开应用会自动编译并缓存 `xiaotai` 的 Lua 核心与宿主。Windows 使用 `requirements.txt` 安装的 Zig C 编译器，Linux / macOS 使用系统的 `cc`，可通过 `CC` 指定编译器。
+
+模拟器复用 `xiaotai` 的同一套 C 宿主核心，向 Lua 脚本提供一致的 `host.*` 契约：
+
+- 304×192 逻辑画布绘图（`host.rect` / `host.text` / `host.sprite` 及批量图元）、触摸手势与 4 字存档（源码按路径、应用包按应用 ID 持久化）。
+- 在线状态下接入模拟器的设备能力：AI 对讲（`host.ai.state` / `host.request`）、设备联系人（`host.rtc.contacts`）、设备互呼与来访审批/拒绝/取消/退访/静音（`host.rtc.state` / `host.request`），以及通话中的 `XAM1` 业务消息同步（`host.send` / `host.input`）。
+
+鱼缸里点击投喂，点击左上角切换水景。内置鱼缸直接复用 `xiaotai` 的像素风 Scene2D 渲染器与 `SPK1` 贴图包（`aquarium_checkpoint.lua` + `aquarium_sprite_pack.py`），与硬件像素风画面一致。脚本契约与限额见 [xiaotai 鱼缸脚本应用开发](https://github.com/tangeai/xiaotai/blob/main/docs/product/aquarium/18-unified-script-host.md)。
+
+也可从命令行启动独立的双实例预览窗口（适合离线调试本地到访）：
+
+```bash
+python device_sim_main.py --lua-script ../../xiaotai/product/lua_apps/blocks.lua
+```
+
 ## 媒体配置
 
 以下命令在 `device-sim-py/` 目录用已安装依赖的虚拟环境执行。完整参数见 `python device_sim_main.py --help`。

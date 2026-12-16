@@ -25,6 +25,8 @@ NAME = "XiaoTai-Sim"
 PACKAGING_GUIDE = "https://github.com/tangeai/xiaotai-sim/blob/main/device-sim-py/README.md#打包桌面程序"
 BUILD_REQUIREMENTS = ROOT / "device-sim-py" / "requirements-desktop-build.txt"
 FFMPEG_COMMIT = "1c28c14f778a167936fe5e026e07b17223db39e5"
+XIAOTAI_REPO = "https://github.com/tangeai/xiaotai.git"
+XIAOTAI_COMMIT = "b7e5ad1976d3cd94998a61b47883a5f734b2861b"
 SPEEXDSP_VERSION = "1.2.1-2"
 SPEEXDSP_URL = (
     "https://mirror.msys2.org/mingw/ucrt64/"
@@ -144,7 +146,41 @@ def mac_audio_library(formula: str, library: str) -> tuple[Path, Path]:
     raise ValueError(f"Missing COPYING or LICENSE in {prefix}. Try brew reinstall {formula}.")
 
 
-def package_version(platform_label: str) -> str:
+def prepare_lua_runtime(work: Path, explicit_root: Path | None) -> tuple[Path, Path, Path, str]:
+    import lua_runtime as lr
+
+    env_root = os.environ.get("XIAOTAI_SOURCE_ROOT")
+    candidates = [p for p in (explicit_root, Path(env_root) if env_root else None, ROOT.parent / "xiaotai") if p]
+    source = next((p.resolve() for p in candidates if (p / "product" / "src" / "xiaotai_lua_app.c").is_file()), None)
+    if source is None:
+        source = work / "xiaotai"
+        if not source.exists():
+            subprocess.run(["git", "init", str(source)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", XIAOTAI_REPO], cwd=source, check=True)
+        subprocess.run(["git", "fetch", "--depth", "1", "origin", XIAOTAI_COMMIT], cwd=source, check=True)
+        subprocess.run(["git", "checkout", "--detach", XIAOTAI_COMMIT], cwd=source, check=True)
+
+    revision = "未知"
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+        dirty = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"], cwd=source, text=True,
+        ).strip()
+        revision = f"{commit}（含未提交改动）" if dirty else commit
+    except (OSError, subprocess.CalledProcessError):
+        pass
+
+    business, spk1 = lr.prepare_aquarium_assets(source, work / "lua-assets")
+    staged_business = work / "aquarium_business.lua"
+    staged_spk1 = work / "aquarium.spk1"
+    shutil.copyfile(business, staged_business)
+    shutil.copyfile(spk1, staged_spk1)
+    host_lib = work / f"lua-host{lr.shared_library_extension()}"
+    lr.compile_host_library(source, host_lib)
+    return host_lib, staged_business, staged_spk1, revision
+
+
+def package_version(platform_label: str, lua_revision: str = "") -> str:
     revision = "未知"
     try:
         prefix, _, commit = subprocess.check_output(
@@ -161,12 +197,15 @@ def package_version(platform_label: str) -> str:
                 revision += "（含未提交改动）"
     except (OSError, subprocess.CalledProcessError):
         pass
-    return (
-        f"小钛设备模拟器（{NAME}）\n"
-        f"版本：{DEVICE_SIM_VERSION}\n"
-        f"平台：{platform_label}\n"
-        f"源码提交：{revision}\n"
-    )
+    lines = [
+        f"小钛设备模拟器（{NAME}）",
+        f"版本：{DEVICE_SIM_VERSION}",
+        f"平台：{platform_label}",
+        f"源码提交：{revision}",
+    ]
+    if lua_revision:
+        lines.append(f"Lua 宿主来源：{XIAOTAI_REPO} @ {lua_revision}")
+    return "\n".join(lines) + "\n"
 
 
 def archive_desktop(app: Path, zip_path: Path, version_text: str, is_windows: bool) -> None:
@@ -232,6 +271,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument("--xiaotai-root", type=Path, help="path to a local xiaotai checkout for building the Lua host")
     parser.add_argument("--verify-macos-app", type=Path, help="check the signature and permissions of an extracted macOS app")
     args = parser.parse_args()
     if args.verify_macos_app is not None:
@@ -261,13 +301,17 @@ def main():
     ).returncode:
         parser.error(f"Install Xcode Command Line Tools with xcode-select --install. See {PACKAGING_GUIDE}")
 
-    version_text = package_version(platform_label)
     artifacts = args.output_dir.resolve()
     artifacts.mkdir(parents=True, exist_ok=True)
     work = ROOT / "build" / "desktop-package" / target
     work.mkdir(parents=True, exist_ok=True)
     dist = work / "bundle"
+    lua_host, lua_business, lua_spk1, lua_revision = prepare_lua_runtime(work, args.xiaotai_root)
+    version_text = package_version(platform_label, lua_revision=lua_revision)
     env = os.environ.copy()
+    env["XIAOTAI_PACKAGE_LUA_HOST"] = str(lua_host)
+    env["XIAOTAI_PACKAGE_LUA_AQUARIUM_BUSINESS"] = str(lua_business)
+    env["XIAOTAI_PACKAGE_LUA_AQUARIUM_SPK1"] = str(lua_spk1)
     if is_windows:
         try:
             speex, speex_license = windows_speexdsp(work)

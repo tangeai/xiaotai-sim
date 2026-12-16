@@ -21,10 +21,13 @@ sdk_lib = Path(platform_dir) / DEFAULT_SDK_VERSION / "lib"
 libraries = ("libTiRTC.dll", "webrtc.dll") if is_windows else ("libTiRTC.dylib", "libtgrtc.dylib")
 binaries = [(str(root / "sdk" / sdk_lib / library), sdk_lib.as_posix()) for library in libraries]
 binaries.append((os.environ["XIAOTAI_PACKAGE_SPEEXDSP"], "aec"))
+binaries.append((os.environ["XIAOTAI_PACKAGE_LUA_HOST"], "lua"))
 binaries += collect_dynamic_libs("livekit.rtc")
 datas = [(str(root / "assets" / asset), "assets")
          for asset in ("audio.g711a", "video.h264", "ai.pcm", "ca-certificates.crt", "wx_xiaotai.png")]
 datas.append((app_icon, "assets"))
+datas.append((os.environ["XIAOTAI_PACKAGE_LUA_AQUARIUM_BUSINESS"], "lua"))
+datas.append((os.environ["XIAOTAI_PACKAGE_LUA_AQUARIUM_SPK1"], "lua"))
 datas += [(str(root / filename), ".") for filename in ("LICENSE", "THIRD_PARTY_NOTICES.md")]
 datas += [(str(qml), "desktop_qml") for qml in (source / "desktop_qml").glob("*.qml")]
 datas += [(str(ring), "assets") for ring in (root / "assets").glob("kids_watch_*_tiny.wav")]
@@ -53,6 +56,8 @@ a = Analysis(
     datas=datas,
     # PyAV loads Pillow at runtime when converting the received frame to a preview image.
     hiddenimports=["av", "av.video.reformatter", "PIL.Image", "sounddevice", "soxr", "livekit.rtc.resources"],
+    # ziglang is only needed at build time / Windows source-mode compilation, never in the frozen bundle.
+    excludes=["ziglang"],
 )
 pyz = PYZ(a.pure)
 gui = EXE(pyz, a.scripts, [], exclude_binaries=True, name=name, console=False, upx=False,
