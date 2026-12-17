@@ -421,11 +421,10 @@ class SpeakerPlayback:
         self._next_diagnostic = 0
 
     def _open_output(self, device: int, rate: int) -> "sd.RawOutputStream | None":
-        frames = rate * AUDIO_PKT_MS // 1000
         try:
             return sd.RawOutputStream(
                 samplerate=rate, channels=CHANNELS, dtype=DTYPE,
-                blocksize=frames, device=device, latency="low",
+                blocksize=0, device=device, latency="low",
             )
         except sd.PortAudioError:
             return None
@@ -443,20 +442,19 @@ class SpeakerPlayback:
             if not s and HAS_SOXR:
                 native = int(sd.query_devices(dev)["default_samplerate"])
                 self._native_rate = native
-                frames = native * AUDIO_PKT_MS // 1000
                 s = sd.RawOutputStream(
                     samplerate=native, channels=CHANNELS, dtype=DTYPE,
-                    blocksize=frames, device=dev, latency="low",
+                    blocksize=0, device=dev, latency="low",
                 )
                 self._resampler = soxr.ResampleStream(
-                    SAMPLE_RATE, native, CHANNELS, dtype='int16', quality='HQ',
+                    SAMPLE_RATE, native, CHANNELS, dtype='int16', quality='QQ',
                 )
                 self._current_source_rate = SAMPLE_RATE
             elif not s:
                 raise RuntimeError(f"无法打开扬声器设备 [{dev}]")
 
         self._stream = s
-        native_frames = self._native_rate * AUDIO_PKT_MS // 1000
+        native_frames = self._native_rate * 20 // 1000
         silence = b'\x00' * native_frames * 2
 
         with self._stream:
@@ -471,14 +469,14 @@ class SpeakerPlayback:
                     break
                 data, source_rate = item
 
-                # 动态重采样：当 source_rate 变化时重建 ResampleStream
+                # 动态重采样：当 source_rate 变化时重建 ResampleStream（QQ 为实时逐帧低延迟模式）
                 if source_rate != self._native_rate:
                     if (self._resampler is None
                             or self._current_source_rate != source_rate):
                         if HAS_SOXR:
                             self._resampler = soxr.ResampleStream(
                                 source_rate, self._native_rate, CHANNELS,
-                                dtype='int16', quality='HQ',
+                                dtype='int16', quality='QQ',
                             )
                             self._current_source_rate = source_rate
                         else:

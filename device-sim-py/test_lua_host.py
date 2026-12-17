@@ -77,6 +77,113 @@ class LuaWireProtocolTests(unittest.TestCase):
             rtc_call._process_script_wire_after_callback(0x1234, payload)
             self.assertEqual(emitted, [{"lua_wire": {"app_id": "aquarm", "value": 0x40123456}}])
 
+    def test_lua_contacts_command_emits_call_contacts(self):
+        import threading
+        import session_router
+
+        call = Mock()
+        contacts = [{"device_id": "DEV002", "remark": "m5", "online": True, "type": "device"}]
+        call.do_list_contacts.return_value = contacts
+        controller = session_router.TerminalController(Mock(), Mock(), Mock(), call)
+
+        emitted = []
+        with patch.object(session_router, "emit_contacts", side_effect=lambda kind, items: emitted.append((kind, items))):
+            controller.execute("lua-contacts", threading.Event())
+
+        call.do_list_contacts.assert_called_once_with()
+        self.assertEqual(emitted, [("call", contacts)])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("PySide6"),
+    "PySide6 is required for LuaScreenHost tests",
+)
+class LuaScreenHostCallRoleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtGui import QGuiApplication
+
+        cls._env = patch.dict("os.environ", {"QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"})
+        cls._env.start()
+        cls.app = QGuiApplication.instance() or QGuiApplication([])
+        cls.app.setQuitOnLastWindowClosed(False)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._env.stop()
+
+    def test_standard_device_call_sets_role_without_legacy_guest_flag(self):
+        from lua_screen_host import LuaFrameProvider, LuaScreenHost
+
+        step_calls = []
+
+        class FakeFrame:
+            send = 0
+            message = -1
+            request_ticket = 0
+            request_action = 0
+            rect_count = 0
+            text_count = 0
+            rects = ()
+            texts = ()
+
+        class FakeApp:
+            app_id = "aquarm"
+            is_scene2d = False
+            saved = [0, 0, 0, 0]
+
+            def step(self, elapsed_ms, event=None, **kwargs):
+                step_calls.append(kwargs)
+                return FakeFrame()
+
+            def close(self):
+                pass
+
+        host = LuaScreenHost(
+            frame_provider=LuaFrameProvider(),
+            on_state=lambda **_: None,
+            on_log=lambda _: None,
+            on_execute_action=lambda _a, _t: True,
+            on_send_wire=lambda _id, _val: None,
+            on_refresh_contacts=lambda: None,
+        )
+        self.addCleanup(host.dispose)
+        host._app = FakeApp()
+
+        # Caller (guest role) in active device call: guest must stay False so aquarium
+        # uses standard_call_role=STANDARD_ROLE_GUEST instead of waiting for legacy kind=1.
+        host.update_device_state(
+            online=True, owner="call", pending="", ringing="",
+            call_role="guest", call_connected=True, ai_state=0,
+            muted=False, has_video=False, contacts=[],
+        )
+        host._step_once(33)
+        self.assertFalse(step_calls[-1]["guest"])
+        self.assertEqual(step_calls[-1]["standard_call_role"], lr.STANDARD_ROLE_GUEST)
+        self.assertGreater(step_calls[-1]["generation"], 0)
+        self.assertTrue(step_calls[-1]["can_send"])
+
+        # Callee (host role) in active device call
+        host.update_device_state(
+            online=True, owner="call", pending="", ringing="",
+            call_role="host", call_connected=True, ai_state=0,
+            muted=False, has_video=False, contacts=[],
+        )
+        host._step_once(66)
+        self.assertFalse(step_calls[-1]["guest"])
+        self.assertEqual(step_calls[-1]["standard_call_role"], lr.STANDARD_ROLE_HOST)
+
+        # Connecting (not yet IN_CALL): standard_call_role stays NONE
+        host.update_device_state(
+            online=True, owner="call", pending="", ringing="",
+            call_role="guest", call_connected=False, ai_state=0,
+            muted=False, has_video=False, contacts=[],
+        )
+        host._step_once(99)
+        self.assertFalse(step_calls[-1]["guest"])
+        self.assertEqual(step_calls[-1]["standard_call_role"], lr.STANDARD_ROLE_NONE)
+        self.assertEqual(step_calls[-1]["generation"], 0)
+
 
 @unittest.skipUnless(HAS_XIAOTAI, "xiaotai source checkout is required to compile Lua host")
 class LuaRuntimeContractTests(unittest.TestCase):

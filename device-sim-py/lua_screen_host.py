@@ -505,10 +505,14 @@ class LuaScreenHost(QObject):
                       and (now_ns - self._wire_received_ns) <= 1_000_000_000)
         remote_word = self._wire_value if wire_fresh else -1
         can_send = call_wire_online and now_ns >= self._next_send_ns
-        guest = call_wire_online and st["call_role"] == "guest"
-        standard_role = (lr.STANDARD_ROLE_GUEST if st["call_role"] == "guest"
-                         else lr.STANDARD_ROLE_HOST if st["call_role"] == "host"
-                         else lr.STANDARD_ROLE_NONE)
+        standard_role = (
+            lr.STANDARD_ROLE_GUEST if call_wire_online and st["call_role"] == "guest"
+            else lr.STANDARD_ROLE_HOST if call_wire_online and st["call_role"] == "host"
+            else lr.STANDARD_ROLE_NONE
+        )
+        # Standard device calls use standard_call_role (HOST/GUEST) with guest=False;
+        # guest=True is only for legacy role==0 visits that wait for a kind==1 scene word.
+        guest = False
 
         consent_entry = self._pending_consent
         self._pending_consent = None
