@@ -317,6 +317,72 @@ class RtcCallMediaTests(unittest.TestCase):
                     )
                 )
 
+    def test_mic_worker_preserves_full_20ms_frame_with_10ms_aec(self):
+        import sys
+        from types import SimpleNamespace
+        import numpy as np
+
+        fmt_cfg = rtc_call_media.AUDIO_FORMATS["alaw_8khz"]
+        # 20ms at 8kHz = 160 int16 samples = 320 bytes; make second half distinct from silence.
+        samples = np.full(160, 4000, dtype=np.int16)
+        pcm_20ms = samples.tobytes()
+
+        class FakeMic:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, frames):
+                self.read_calls = getattr(self, "read_calls", 0) + 1
+                if self.read_calls > 1:
+                    rtc_call_media._stream_stop.set()
+                return pcm_20ms, False
+
+        processed_sizes = []
+
+        class FakeAec10ms:
+            frame_bytes = 160  # 10ms at 8kHz, like AcousticEchoCanceller(8000)
+
+            def process(self, pcm):
+                processed_sizes.append(len(pcm))
+                return pcm
+
+        sent_payloads = []
+
+        def fake_send(_hconn, fi_ptr, buf):
+            sent_payloads.append(bytes(buf)[:fi_ptr._obj.length])
+            rtc_call_media._stream_stop.set()
+            return 0
+
+        fake_sd = SimpleNamespace(
+            PortAudioError=RuntimeError,
+            default=SimpleNamespace(device=(0, 0)),
+            query_devices=lambda _dev: {"name": "FakeMic"},
+        )
+        fake_soxr = SimpleNamespace(ResampleStream=mock.Mock())
+        fake_audio_device = SimpleNamespace(open_input_stream=lambda _dev, rate: (FakeMic(), rate))
+
+        rtc_call_media.set_hconn(0x1234)
+        rtc_call_media._audio_enabled = True
+        rtc_call_media._echo_gate = FakeAec10ms()
+        rtc_call_media._hw_mic_device = 0
+
+        with mock.patch.dict(sys.modules, {
+                "sounddevice": fake_sd,
+                "soxr": fake_soxr,
+                "audio_device": fake_audio_device,
+            }), mock.patch.object(rtc_call_media.sdk, "TiRtcSendAudioStream", side_effect=fake_send):
+            rtc_call_media._mic_worker(fmt_cfg)
+
+        self.assertEqual(processed_sizes, [320])
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertEqual(len(sent_payloads[0]), 160)
+        # Second 10ms half (bytes 80..160) must NOT be padded with A-law silence (0xD5).
+        self.assertEqual(sent_payloads[0][:80], sent_payloads[0][80:])
+        self.assertNotEqual(sent_payloads[0][80:], b"\xd5" * 80)
+
 
 if __name__ == "__main__":
     unittest.main()

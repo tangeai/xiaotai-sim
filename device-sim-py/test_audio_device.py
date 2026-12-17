@@ -67,6 +67,15 @@ class SpeakerPlaybackTests(unittest.TestCase):
 
         self.assertTrue(speaker._queue.empty())
 
+    def test_resampler_emits_every_20ms_frame_without_burst_starvation(self):
+        import numpy as np
+        import soxr
+
+        r = soxr.ResampleStream(8000, 16000, 1, dtype="int16", quality="QQ")
+        chunk_lens = [len(r.resample_chunk(np.zeros(160, dtype=np.int16))) for _ in range(5)]
+        self.assertTrue(all(length > 0 for length in chunk_lens))
+        self.assertEqual(chunk_lens[1:], [320, 320, 320, 320])
+
 
 class MicResamplingContinuityTests(unittest.TestCase):
     def test_usb_48k_stream_preserves_samples_across_reads(self):

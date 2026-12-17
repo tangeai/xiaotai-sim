@@ -272,9 +272,12 @@ class DeviceController(QObject):
             lines.append(trailing)
         for raw in lines:
             line = raw.rstrip(b"\r").decode("utf-8", errors="replace")
-            if line.startswith(PREFIX):
+            idx = line.find(PREFIX)
+            if idx >= 0:
+                if idx > 0:
+                    self._append(ANSI.sub("", line[:idx]))
                 try:
-                    message = json.loads(line[len(PREFIX):])
+                    message = json.loads(line[idx + len(PREFIX):])
                     if not isinstance(message, dict):
                         raise ValueError("Expected an object")
                     self._event(message)

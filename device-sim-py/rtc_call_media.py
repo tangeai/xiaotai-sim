@@ -568,12 +568,14 @@ def _mic_worker(fmt_cfg) -> None:
 
         import soxr as _soxr
         resampler = (_soxr.ResampleStream(actual_rate, target_rate, 1,
-                                          dtype='int16', quality='HQ')
+                                          dtype='int16', quality='QQ')
                      if actual_rate != target_rate else None)
 
         audio_ts_ms = 0
         subscription_deadline = time.monotonic() + 2
         frames = actual_rate * AUDIO_PKT_MS // 1000
+        target_pcm_bytes = target_rate * 2 * AUDIO_PKT_MS // 1000
+        pcm_pending = bytearray()
         with mic:
             while not _stream_stop.is_set():
                 audio_enabled, _, _, _ = _subscription_state()
@@ -596,48 +598,46 @@ def _mic_worker(fmt_cfg) -> None:
                     pcm = resampler.resample_chunk(pcm)
                     if len(pcm) == 0:
                         continue
+                pcm_pending.extend(pcm.tobytes())
 
-                echo = _echo_gate
-                if echo is not None:
-                    pcm_bytes = pcm.tobytes()
-                    fb = echo.frame_bytes
-                    if len(pcm_bytes) < fb:
-                        pcm_bytes = pcm_bytes + b'\x00' * (fb - len(pcm_bytes))
-                    elif len(pcm_bytes) > fb:
-                        pcm_bytes = pcm_bytes[:fb]
-                    cleaned = echo.process(pcm_bytes)
-                    pcm = np.frombuffer(cleaned, dtype=np.int16)
+                while len(pcm_pending) >= target_pcm_bytes and not _stream_stop.is_set():
+                    pcm_bytes = bytes(pcm_pending[:target_pcm_bytes])
+                    del pcm_pending[:target_pcm_bytes]
 
-                if encode_mode == "alaw":
-                    if alaw_encode is None:
-                        break
-                    raw = alaw_encode(pcm.tobytes())
-                else:
-                    raw = pcm.tobytes()
+                    echo = _echo_gate
+                    if echo is not None:
+                        pcm_bytes = echo.process(pcm_bytes)
 
-                if len(raw) < pkt_bytes:
-                    raw = raw + pad_byte * (pkt_bytes - len(raw))
-                elif len(raw) > pkt_bytes:
-                    raw = raw[:pkt_bytes]
+                    if encode_mode == "alaw":
+                        if alaw_encode is None:
+                            return
+                        raw = alaw_encode(pcm_bytes)
+                    else:
+                        raw = pcm_bytes
 
-                fi = TIRTCFRAMEINFO()
-                fi.stream_id = AUDIO_STREAM_ID
-                fi.media     = fmt_cfg.media
-                fi.flags     = fmt_cfg.flags
-                fi.reserved  = 0
-                fi.ts        = int(audio_ts_ms) & 0xFFFFFFFF
-                fi.length    = len(raw)
+                    if len(raw) < pkt_bytes:
+                        raw = raw + pad_byte * (pkt_bytes - len(raw))
+                    elif len(raw) > pkt_bytes:
+                        raw = raw[:pkt_bytes]
 
-                if _hconn is None:
-                    break
-                buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
-                rc = sdk.TiRtcSendAudioStream(_hconn, ctypes.byref(fi), buf)
-                if audio_ts_ms == 0:
-                    _info(f"麦克风上行首帧 stream={AUDIO_STREAM_ID} bytes={len(raw)} rc={rc}")
-                if rc in CONN_FATAL_ERRORS:
-                    _log("连接已关闭，退出麦克风采集")
-                    break
-                audio_ts_ms += AUDIO_PKT_MS
+                    fi = TIRTCFRAMEINFO()
+                    fi.stream_id = AUDIO_STREAM_ID
+                    fi.media     = fmt_cfg.media
+                    fi.flags     = fmt_cfg.flags
+                    fi.reserved  = 0
+                    fi.ts        = int(audio_ts_ms) & 0xFFFFFFFF
+                    fi.length    = len(raw)
+
+                    if _hconn is None:
+                        return
+                    buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+                    rc = sdk.TiRtcSendAudioStream(_hconn, ctypes.byref(fi), buf)
+                    if audio_ts_ms == 0:
+                        _info(f"麦克风上行首帧 stream={AUDIO_STREAM_ID} bytes={len(raw)} rc={rc}")
+                    if rc in CONN_FATAL_ERRORS:
+                        _log("连接已关闭，退出麦克风采集")
+                        return
+                    audio_ts_ms += AUDIO_PKT_MS
 
     except _sd.PortAudioError as e:
         _err(f"麦克风打开失败: {e}")
