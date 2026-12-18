@@ -192,3 +192,4 @@ jobs:
   sync-oss:
     needs: publish
     uses: ./.github/workflows/sync-desktop-oss.yaml
+    secrets: inherit
