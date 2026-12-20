@@ -32,7 +32,7 @@ MAX_QUESTION_CHARS = 500
 VALID_TRIGGERS = ("manual", "voice", "scheduled", "motion")
 TERMINAL_TASK_STATUSES = frozenset({"succeeded", "partial_failed", "failed", "cancelled", "discarded", "unknown"})
 DEFAULT_POLL_INTERVAL_SEC = 1.5
-DEFAULT_WAIT_TIMEOUT_SEC = 160.0
+DEFAULT_WAIT_TIMEOUT_SEC = 200.0
 
 _QUALITY_STEPS = (88, 82, 75, 68, 60, 50, 40, 30)
 _RESIZE_QUALITY_STEPS = (75, 60, 45, 30)
@@ -514,6 +514,7 @@ class ImageRecognizer:
         release_lease: Callable | None = None,
         capture_frame: Callable | None = None,
         preview_dir: str | Path | None = None,
+        enable_preview: bool = True,
         on_state: Callable[[dict], None] | None = None,
         poll_interval: float = DEFAULT_POLL_INTERVAL_SEC,
         wait_timeout: float = DEFAULT_WAIT_TIMEOUT_SEC,
@@ -524,7 +525,9 @@ class ImageRecognizer:
         self._acquire_lease = acquire_lease
         self._release_lease = release_lease
         self._capture_frame = capture_frame
-        self._preview_dir = Path(preview_dir) if preview_dir else None
+        self._enable_preview = bool(enable_preview)
+        self._external_preview_dir = Path(preview_dir) if preview_dir else None
+        self._temp_preview_dir: tempfile.TemporaryDirectory | None = None
         self._on_state = on_state or (lambda _state: None)
         self._poll_interval = max(0.01, float(poll_interval))
         self._wait_timeout = max(0.2, float(wait_timeout))
@@ -534,6 +537,7 @@ class ImageRecognizer:
         self._shutdown = False
         self._worker: threading.Thread | None = None
         self._config_thread: threading.Thread | None = None
+        # Start past dark fade-in frames in bundled looping test video and step 15 frames per snap.
         self._frame_counter = 15
         self._preview_seq = 0
 
@@ -604,26 +608,58 @@ class ImageRecognizer:
             return "image-general"
         return ids[0] if ids else ""
 
+    def _resolve_preview_dir(self) -> Path | None:
+        if not self._enable_preview and self._external_preview_dir is None:
+            return None
+        if self._external_preview_dir is not None:
+            return self._external_preview_dir
+        with self._lock:
+            if self._shutdown:
+                return None
+            if self._temp_preview_dir is None:
+                self._temp_preview_dir = tempfile.TemporaryDirectory(prefix="xiaotai-img-preview-")
+            return Path(self._temp_preview_dir.name)
+
+    def _cleanup_preview(self) -> None:
+        with self._lock:
+            temp_dir, self._temp_preview_dir = self._temp_preview_dir, None
+            preview_path, self._preview_path = self._preview_path, ""
+        if temp_dir is not None:
+            try:
+                temp_dir.cleanup()
+            except OSError:
+                pass
+        elif preview_path:
+            try:
+                Path(preview_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _save_preview(self, jpeg_bytes: bytes) -> tuple[str, int]:
-        if self._preview_dir is None:
+        target_dir = self._resolve_preview_dir()
+        if target_dir is None:
             return "", 0
+        temp_path = None
         try:
-            self._preview_dir.mkdir(parents=True, exist_ok=True)
-            destination = self._preview_dir / "last_snapshot.jpg"
-            with tempfile.NamedTemporaryFile(dir=self._preview_dir, delete=False, suffix=".tmp") as tmp:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            destination = target_dir / "last_snapshot.jpg"
+            with tempfile.NamedTemporaryFile(dir=target_dir, delete=False, suffix=".tmp") as tmp:
                 temp_path = Path(tmp.name)
-                try:
-                    tmp.write(jpeg_bytes)
-                    tmp.flush()
-                except BaseException:
-                    temp_path.unlink(missing_ok=True)
-                    raise
+                tmp.write(jpeg_bytes)
+                tmp.flush()
             os.replace(temp_path, destination)
+            temp_path = None
             with self._lock:
                 self._preview_seq += 1
                 return str(destination), self._preview_seq
         except OSError:
             return "", 0
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def refresh_config(self) -> None:
         """Negotiate image_batch_llm capabilities in background and publish state."""
@@ -726,6 +762,31 @@ class ImageRecognizer:
         self._fallback_text = parsed["fallback_text"]
         self._alarm_downgraded = parsed["alarm_downgraded"]
 
+    def _begin_locked(self, scheme_id: str) -> dict:
+        self._status = "capturing"
+        if scheme_id:
+            self._selected_scheme_id = scheme_id
+        self._request_id = ""
+        self._public_id = ""
+        self._task_status = ""
+        self._summary = ""
+        self._speech_text = ""
+        self._alarm = {"level": "", "type": "", "reason": "", "confidence": 0.0}
+        self._labels = []
+        self._fallback_text = ""
+        self._alarm_downgraded = False
+        self._feedback = "正在检查 AI 识图配置并采集画面…"
+        return self._snapshot_locked()
+
+    def _is_shutdown(self) -> bool:
+        with self._lock:
+            return self._shutdown
+
+    def _reset_on_shutdown(self) -> None:
+        with self._lock:
+            self._status = "idle"
+            self._waiting_request_id = ""
+
     def submit_async(
         self,
         *,
@@ -741,20 +802,7 @@ class ImageRecognizer:
             if self._status != "idle":
                 print("[recognition] 当前已有 AI 识图任务正在进行，请稍候", flush=True)
                 return False
-            self._status = "capturing"
-            if scheme_id:
-                self._selected_scheme_id = scheme_id
-            self._request_id = ""
-            self._public_id = ""
-            self._task_status = ""
-            self._summary = ""
-            self._speech_text = ""
-            self._alarm = {"level": "", "type": "", "reason": "", "confidence": 0.0}
-            self._labels = []
-            self._fallback_text = ""
-            self._alarm_downgraded = False
-            self._feedback = "正在检查 AI 识图配置并采集画面…"
-            snap = self._snapshot_locked()
+            snap = self._begin_locked(scheme_id)
             worker = threading.Thread(
                 target=self._run_capture_and_submit,
                 kwargs=dict(
@@ -785,20 +833,7 @@ class ImageRecognizer:
                 raise ValueError("设备正在关闭，无法提交识图任务")
             if self._status != "idle":
                 raise ValueError("当前已有 AI 识图任务正在进行，请稍候")
-            self._status = "capturing"
-            if scheme_id:
-                self._selected_scheme_id = scheme_id
-            self._request_id = ""
-            self._public_id = ""
-            self._task_status = ""
-            self._summary = ""
-            self._speech_text = ""
-            self._alarm = {"level": "", "type": "", "reason": "", "confidence": 0.0}
-            self._labels = []
-            self._fallback_text = ""
-            self._alarm_downgraded = False
-            self._feedback = "正在检查 AI 识图配置并采集画面…"
-            snap = self._snapshot_locked()
+            snap = self._begin_locked(scheme_id)
         self._publish(snap)
         return self._execute_pipeline(
             scheme_id=scheme_id,
@@ -921,12 +956,19 @@ class ImageRecognizer:
         self._publish(snap)
 
         # 2. Capture frame and compress to compliant JPEG.
+        if self._is_shutdown():
+            self._reset_on_shutdown()
+            return {}
         try:
             prepared = self._capture_with_limits(max_file_bytes, image_path=image_path)
         except Exception as exc:
             message = format_capture_error(exc)
             self._fail_to_idle(message)
             raise ValueError(message) from None
+
+        if self._is_shutdown():
+            self._reset_on_shutdown()
+            return {}
 
         preview_path, _seq = self._save_preview(prepared.data)
         image_info = f"{prepared.width}×{prepared.height} · {format_byte_size(prepared.size_bytes)}"
@@ -982,6 +1024,9 @@ class ImageRecognizer:
 
         parsed = extract_image_result(final_task)
         final_status = parsed["status"] or task_status
+        if self._is_shutdown() and final_status not in TERMINAL_TASK_STATUSES:
+            self._reset_on_shutdown()
+            return final_task
         if final_status == "succeeded":
             feedback = "AI 识图完成"
         elif final_status == "partial_failed":
@@ -1062,3 +1107,4 @@ class ImageRecognizer:
             worker.join(timeout=5.0)
         if cfg_thread is not None and cfg_thread is not threading.current_thread():
             cfg_thread.join(timeout=2.0)
+        self._cleanup_preview()

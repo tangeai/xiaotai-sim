@@ -173,13 +173,17 @@ WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，�
 ```text
 recognize image-state
 recognize image
-recognize image --scheme image-general --question "画面里有什么？"
+recognize image --scheme image-general --question "画面里有什么？" --trigger manual
 recognize image --file "photo.jpg" --question "这是什么物品？"
 recognize snap "帮我看看桌面上有什么"
 recognize task <任务号>
 ```
 
-上传前通过 `POST /v1/recognition/device/negotiate` 获取方案清单与图片上传限制，自动按单图字节和像素边界缩放压缩并剥离 EXIF，提交后同时监听 MQTT `recognition_result` 与轮询 `GET /v1/recognition/requests/<任务号>`。完整协议见 [AI 识图接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-recognition.md#场景三ai-识图image_batch_llm)。
+`--trigger` 支持 `manual`（默认）、`voice`、`scheduled`、`motion`。上传前通过 `POST /v1/recognition/device/negotiate` 获取方案清单与图片上传限制，自动按单图字节和像素边界缩放压缩并剥离 EXIF，提交后同时监听 MQTT `recognition_result` 与轮询 `GET /v1/recognition/requests/<任务号>`（默认等待 200 秒，超时后可用 `recognize task <任务号>` 补查）。
+
+- **临时预览图**：桌面预览缩略图仅保存在进程临时目录中，退出模拟器时自动删除，不会长期留存在 `received/` 目录。
+- **摄像头占用**：硬件摄像头拍照时短暂占用识别会话并在上传前立即释放；通话、来电或 AI 录音进行中请结束后再拍照识图。
+- **安全边界**：AI 识图与安全警告仅供参考，不能替代烟雾报警器等专业安防设备。当前仅 Python 模拟器实现 AI 识别，`device-sim-c` 暂不包含识别能力。完整协议见 [AI 识图接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-recognition.md#场景三ai-识图image_batch_llm)。
 
 ## 故障排查
 

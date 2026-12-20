@@ -270,7 +270,6 @@ class DeviceRtcRuntime:
             video_format=config.up_video_format,
             acquire_lease=self._acquire_image_recognition_lease,
             release_lease=self._release_recognition_lease,
-            preview_dir=os.path.join(rec_dir, "recognition"),
             on_state=lambda state: emit(image_recognition=state),
         )
         self.recognition.image_recognizer = self.image_recognizer
@@ -330,23 +329,22 @@ class DeviceRtcRuntime:
         finally:
             self.arbiter.finish(SessionKind.RECOGNITION, lease.generation)
 
-    def _acquire_recognition_lease(self):
+    def _acquire_recognition_session_lease(self, action_label: str):
         from session_arbiter import SessionConflict
         try:
             lease = self.arbiter.begin(SessionKind.RECOGNITION, lambda: None,
                                        allow_room_preemption=False)
         except SessionConflict:
-            raise ValueError("通话、多人对讲或来电处理中，请结束后再录音识别") from None
+            if self.arbiter.current == SessionKind.RECOGNITION:
+                raise ValueError(f"AI 录音或语音播放进行中，请结束后再{action_label}") from None
+            raise ValueError(f"通话、多人对讲或来电处理中，请结束后再{action_label}") from None
         return lease, self._recognition_cancel
 
+    def _acquire_recognition_lease(self):
+        return self._acquire_recognition_session_lease("录音识别")
+
     def _acquire_image_recognition_lease(self):
-        from session_arbiter import SessionConflict
-        try:
-            lease = self.arbiter.begin(SessionKind.RECOGNITION, lambda: None,
-                                       allow_room_preemption=False)
-        except SessionConflict:
-            raise ValueError("通话、多人对讲或来电处理中，请结束后再拍照识图") from None
-        return lease, self._recognition_cancel
+        return self._acquire_recognition_session_lease("拍照识图")
 
     def _release_recognition_lease(self, lease):
         self.arbiter.finish(SessionKind.RECOGNITION, lease.generation)

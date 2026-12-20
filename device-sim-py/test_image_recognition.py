@@ -766,6 +766,79 @@ class ImageRecognitionIntegrationTests(unittest.TestCase):
         self.assertEqual(recognizer.snapshot()["selected_scheme_id"], "image-general")
         self.assertEqual(len(self.fake_server.upload_records), 0)
 
+    def test_preview_uses_managed_temp_dir_and_cleans_up_on_shutdown_and_replace_error(self):
+        client = AudioRecognition(self.base_url, self.fake_server.token, self.tmp.name, device_id="DEV_TEST_01")
+        frame = Image.new("RGB", (64, 64), (10, 20, 30))
+        recognizer = ImageRecognizer(
+            client,
+            capture_frame=lambda max_bytes: encode_compliant_jpeg(frame, max_bytes=max_bytes),
+            poll_interval=0.02,
+            wait_timeout=5.0,
+        )
+        with redirect_stdout(io.StringIO()):
+            recognizer.submit_sync()
+        preview_path = Path(recognizer.snapshot()["preview_path"])
+        preview_dir = preview_path.parent
+        self.assertTrue(preview_path.exists())
+        self.assertIn("xiaotai-img-preview-", preview_dir.name)
+        self.assertNotIn(self.tmp.name, str(preview_path))
+
+        # Failed os.replace must not leave any .tmp orphan file behind.
+        with unittest.mock.patch("image_recognition.os.replace", side_effect=OSError("disk full")):
+            saved_path, saved_seq = recognizer._save_preview(b"\xff\xd8\xff\xd9")
+        self.assertEqual((saved_path, saved_seq), ("", 0))
+        self.assertEqual(list(preview_dir.glob("*.tmp")), [])
+
+        recognizer.shutdown()
+        self.assertFalse(preview_path.exists())
+        self.assertFalse(preview_dir.exists())
+
+    def test_shutdown_during_wait_exits_quietly_and_busy_rejects_duplicate(self):
+        self.fake_server.terminal_mode = "stay_processing"
+        client = AudioRecognition(self.base_url, self.fake_server.token, self.tmp.name, device_id="DEV_TEST_01")
+        frame = Image.new("RGB", (64, 64), (40, 50, 60))
+        recognizer = ImageRecognizer(
+            client,
+            capture_frame=lambda max_bytes: encode_compliant_jpeg(frame, max_bytes=max_bytes),
+            poll_interval=0.5,
+            wait_timeout=10.0,
+        )
+        self.addCleanup(recognizer.shutdown)
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertTrue(recognizer.submit_async())
+            deadline = time.monotonic() + 3.0
+            while recognizer.snapshot()["status"] != "waiting" and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(recognizer.snapshot()["status"], "waiting")
+            # Duplicate submit while busy must be rejected.
+            self.assertFalse(recognizer.submit_async())
+            recognizer.shutdown()
+
+        self.assertNotIn("等待结果超时", output.getvalue())
+        self.assertEqual(recognizer.snapshot()["status"], "idle")
+
+    def test_recognition_session_conflict_distinguishes_recorder_from_calls(self):
+        from session_arbiter import SessionConflict
+        from session_coordinator import SessionKind
+        from device_rtc_runtime import DeviceRtcRuntime
+
+        dummy = object.__new__(DeviceRtcRuntime)
+        dummy._recognition_cancel = threading.Event()
+        dummy.arbiter = MagicMock()
+        dummy.arbiter.begin.side_effect = SessionConflict("busy")
+
+        dummy.arbiter.current = SessionKind.RECOGNITION
+        with self.assertRaises(ValueError) as ctx:
+            dummy._acquire_image_recognition_lease()
+        self.assertIn("AI 录音或语音播放", str(ctx.exception))
+
+        dummy.arbiter.current = SessionKind.CALL
+        with self.assertRaises(ValueError) as ctx:
+            dummy._acquire_image_recognition_lease()
+        self.assertIn("通话", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

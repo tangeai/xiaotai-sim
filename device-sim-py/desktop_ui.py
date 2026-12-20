@@ -74,6 +74,22 @@ def _worker_command(args):
             str(Path(__file__).with_name("device_sim_main.py")), *args]
 
 
+def _default_image_rec_state():
+    return dict(
+        imageRecState="idle", imageRecServiceChecked=False,
+        imageRecServiceEnabled=False, imageRecServiceReason="",
+        imageRecSchemes=[], imageRecSchemeId="",
+        imageRecMaxBytes=4 << 20, imageRecRequestId="",
+        imageRecPublicId="", imageRecTaskStatus="",
+        imageRecSummary="", imageRecSpeechText="",
+        imageRecAlarmLevel="", imageRecAlarmType="",
+        imageRecAlarmReason="", imageRecAlarmConfidence=0.0,
+        imageRecAlarmDowngraded=False, imageRecLabels=[],
+        imageRecFallbackText="", imageRecImageInfo="",
+        imageRecPreview="", imageRecFeedback="",
+    )
+
+
 class DeviceController(QObject):
     changed = Signal()
     logChanged = Signal()
@@ -101,17 +117,7 @@ class DeviceController(QObject):
                            recorderServiceChecked=False, recorderServiceReason="",
                            recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
                            recorderFeedback="", recorderLevels=[],
-                           imageRecState="idle", imageRecServiceChecked=False,
-                           imageRecServiceEnabled=False, imageRecServiceReason="",
-                           imageRecSchemes=[], imageRecSchemeId="",
-                           imageRecMaxBytes=4 << 20, imageRecRequestId="",
-                           imageRecPublicId="", imageRecTaskStatus="",
-                           imageRecSummary="", imageRecSpeechText="",
-                           imageRecAlarmLevel="", imageRecAlarmType="",
-                           imageRecAlarmReason="", imageRecAlarmConfidence=0.0,
-                           imageRecAlarmDowngraded=False, imageRecLabels=[],
-                           imageRecFallbackText="", imageRecImageInfo="",
-                           imageRecPreview="", imageRecFeedback="",
+                           **_default_image_rec_state(),
                            luaRunning=False, luaLoading=False, luaAppName="",
                            luaFrame="", luaError="",
                            callRole="", callConnected=False, aiState=0,
@@ -260,17 +266,7 @@ class DeviceController(QObject):
                   recorderServiceChecked=False, recorderServiceReason="",
                   recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
                   recorderFeedback="", recorderLevels=[],
-                  imageRecState="idle", imageRecServiceChecked=False,
-                  imageRecServiceEnabled=False, imageRecServiceReason="",
-                  imageRecSchemes=[], imageRecSchemeId="",
-                  imageRecMaxBytes=4 << 20, imageRecRequestId="",
-                  imageRecPublicId="", imageRecTaskStatus="",
-                  imageRecSummary="", imageRecSpeechText="",
-                  imageRecAlarmLevel="", imageRecAlarmType="",
-                  imageRecAlarmReason="", imageRecAlarmConfidence=0.0,
-                  imageRecAlarmDowngraded=False, imageRecLabels=[],
-                  imageRecFallbackText="", imageRecImageInfo="",
-                  imageRecPreview="", imageRecFeedback="",
+                  **_default_image_rec_state(),
                   status=self.tr("等待绑定" if rebinding else "正在启动"))
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert(WORKER_ENV, "1")
@@ -346,17 +342,7 @@ class DeviceController(QObject):
                       recorderServiceChecked=False, recorderServiceReason="",
                       recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
                       recorderFeedback="", recorderLevels=[],
-                      imageRecState="idle", imageRecServiceChecked=False,
-                      imageRecServiceEnabled=False, imageRecServiceReason="",
-                      imageRecSchemes=[], imageRecSchemeId="",
-                      imageRecMaxBytes=4 << 20, imageRecRequestId="",
-                      imageRecPublicId="", imageRecTaskStatus="",
-                      imageRecSummary="", imageRecSpeechText="",
-                      imageRecAlarmLevel="", imageRecAlarmType="",
-                      imageRecAlarmReason="", imageRecAlarmConfidence=0.0,
-                      imageRecAlarmDowngraded=False, imageRecLabels=[],
-                      imageRecFallbackText="", imageRecImageInfo="",
-                      imageRecPreview="", imageRecFeedback="",
+                      **_default_image_rec_state(),
                       status=self.tr("启动或运行失败" if exit_code else "设备已停止"))
 
     def _restart_worker(self):
@@ -862,16 +848,7 @@ class DeviceController(QObject):
                       remaining=-1, recorderState="idle", recorderServiceChecked=False,
                       recorderServiceEnabled=False, recorderServiceReason="",
                       recorderBytes=0, recorderDuration=0.0, recorderFeedback="", recorderLevels=[],
-                      imageRecState="idle", imageRecServiceChecked=False,
-                      imageRecServiceEnabled=False, imageRecServiceReason="",
-                      imageRecSchemes=[], imageRecSchemeId="",
-                      imageRecRequestId="", imageRecPublicId="", imageRecTaskStatus="",
-                      imageRecSummary="", imageRecSpeechText="",
-                      imageRecAlarmLevel="", imageRecAlarmType="",
-                      imageRecAlarmReason="", imageRecAlarmConfidence=0.0,
-                      imageRecAlarmDowngraded=False, imageRecLabels=[],
-                      imageRecFallbackText="", imageRecImageInfo="",
-                      imageRecPreview="", imageRecFeedback="",
+                      **_default_image_rec_state(),
                       status=self.tr("正在连接" if stage == "complete" else "等待绑定"))
             if data.get("rebind"):
                 self._restart_pending = True
