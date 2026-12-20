@@ -83,7 +83,8 @@ Rectangle {
                                   stage.screenState.page === "contacts" ? 3 :
                                   stage.screenState.page === "room" ? 4 :
                                   stage.screenState.page === "recorder" ? 7 :
-                                  stage.screenState.page === "image_recognition" ? 9 : 0
+                                  stage.screenState.page === "image_recognition" ? 9 :
+                                  stage.screenState.page === "audio_recognition" ? 10 : 0
 
                     Item {
                         ColumnLayout {
@@ -285,6 +286,7 @@ Rectangle {
                             uniformCellWidths: true
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 对话"); onClicked: stage.device.primary() }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 录音笔"); objectName: "recorderMenuButton"; onClicked: stage.device.showRecorder() }
+                            ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 音频识别"); objectName: "audioRecMenuButton"; onClicked: stage.device.showAudioRecognition() }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 识图"); objectName: "imageRecMenuButton"; onClicked: stage.device.showImageRecognition() }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("多人对讲"); onClicked: stage.device.showRoom() }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("呼叫设备"); onClicked: stage.device.showContacts("call") }
@@ -1304,6 +1306,394 @@ Rectangle {
                             }
                         }
                     }
+
+                    ColumnLayout {
+                        id: audioRecPage
+                        objectName: "audioRecognitionScreen"
+                        property string inputMode: "file" // "file" | "mic"
+                        readonly property string audState: stage.screenState.audioRecState || "idle"
+                        readonly property bool busy: audState !== "idle"
+                        readonly property bool recording: audState === "recording"
+                        readonly property bool checked: !!stage.screenState.audioRecServiceChecked
+                        readonly property bool serviceEnabled: !!stage.screenState.audioRecServiceEnabled
+                        readonly property var options: stage.screenState.audioRecOptions || []
+                        readonly property string selectedOptionId: stage.screenState.audioRecOptionId || ""
+                        readonly property var currentOption: optionById(selectedOptionId)
+                        readonly property bool optionEnabled: currentOption ? !!currentOption.effective_enabled : serviceEnabled
+                        spacing: 4
+
+                        function optionIndex(targetId) {
+                            for (var i = 0; i < options.length; i++) {
+                                if (options[i].option_id === targetId)
+                                    return i;
+                            }
+                            return options.length > 0 ? 0 : -1;
+                        }
+                        function optionById(targetId) {
+                            var idx = optionIndex(targetId);
+                            return idx >= 0 ? options[idx] : null;
+                        }
+                        function formatSec(sec) {
+                            var total = Math.max(0, Math.floor(sec || 0));
+                            var m = Math.floor(total / 60);
+                            var s = total % 60;
+                            return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                Layout.fillWidth: true
+                                text: stage.device.text("AI 音频识别")
+                                color: "#e4faed"
+                                font.pixelSize: 17
+                            }
+                            ActionButton {
+                                objectName: "audioRecRefreshButton"
+                                visible: !audioRecPage.busy
+                                enabled: stage.screenState.online
+                                implicitHeight: 28
+                                text: stage.device.text("刷新")
+                                onClicked: stage.device.refreshAudioRecognitionConfig()
+                            }
+                            ActionButton {
+                                implicitHeight: 28
+                                text: stage.device.text("返回")
+                                onClicked: stage.device.home()
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Rectangle {
+                                width: 8
+                                height: 8
+                                radius: 4
+                                color: audioRecPage.recording ? "#f27c7c" :
+                                       audioRecPage.busy ? "#89c9f5" :
+                                       audioRecPage.serviceEnabled ? "#9ed9b6" : "#809185"
+                            }
+                            Label {
+                                objectName: "audioRecStatusLabel"
+                                Layout.fillWidth: true
+                                text: stage.device.text(
+                                    audioRecPage.audState === "recording" ? "正在麦克风录音…" :
+                                    audioRecPage.audState === "preparing" ? "正在校验与准备音频…" :
+                                    audioRecPage.audState === "uploading" ? "正在上传音频…" :
+                                    audioRecPage.audState === "waiting" ? "等待 AI 音频识别结果…" :
+                                    !audioRecPage.checked ? "正在检查服务状态…" :
+                                    audioRecPage.serviceEnabled ? "服务已开启，可上传或录音识别" : "AI 音频识别服务未开启"
+                                )
+                                color: "#d7eee0"
+                                font.pixelSize: 11
+                                elide: Text.ElideRight
+                            }
+                            Label {
+                                objectName: "audioRecQuotaLabel"
+                                visible: !!stage.screenState.audioRecQuotaText
+                                text: stage.screenState.audioRecQuotaText
+                                textFormat: Text.PlainText
+                                color: "#8eb19f"
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: audioRecPage.options.length > 0
+                            spacing: 2
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Label {
+                                    text: stage.device.text("方案")
+                                    color: "#a4c5b4"
+                                    font.pixelSize: 12
+                                }
+                                ComboBox {
+                                    id: audioSchemeCombo
+                                    objectName: "audioSchemeCombo"
+                                    Layout.fillWidth: true
+                                    implicitHeight: 28
+                                    enabled: !audioRecPage.busy && audioRecPage.options.length > 0
+                                    model: audioRecPage.options
+                                    textRole: "name"
+                                    valueRole: "option_id"
+                                    currentIndex: audioRecPage.optionIndex(audioRecPage.selectedOptionId)
+                                    onActivated: (idx) => {
+                                        if (idx >= 0 && idx < audioRecPage.options.length)
+                                            stage.device.selectAudioOption(audioRecPage.options[idx].option_id);
+                                    }
+                                }
+                            }
+                            Label {
+                                objectName: "audioRecLimitsLabel"
+                                Layout.fillWidth: true
+                                visible: !!audioRecPage.currentOption
+                                text: audioRecPage.currentOption
+                                      ? ((audioRecPage.currentOption.effective_enabled
+                                          ? stage.device.text("已生效") : stage.device.text("未生效"))
+                                         + " · " + (audioRecPage.currentOption.limits_label || ""))
+                                      : ""
+                                textFormat: Text.PlainText
+                                color: audioRecPage.optionEnabled ? "#9ed9b6" : "#f4ca88"
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            ActionButton {
+                                objectName: "audioModeFileButton"
+                                Layout.fillWidth: true
+                                implicitHeight: 26
+                                enabled: !audioRecPage.busy
+                                highlighted: audioRecPage.inputMode === "file"
+                                text: stage.device.text("本地音频文件")
+                                onClicked: audioRecPage.inputMode = "file"
+                            }
+                            ActionButton {
+                                objectName: "audioModeMicButton"
+                                Layout.fillWidth: true
+                                implicitHeight: 26
+                                enabled: !audioRecPage.busy
+                                highlighted: audioRecPage.inputMode === "mic"
+                                text: stage.device.text("麦克风录音")
+                                onClicked: audioRecPage.inputMode = "mic"
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            visible: audioRecPage.inputMode === "file"
+                            spacing: 6
+                            Label {
+                                objectName: "audioSelectedFileLabel"
+                                Layout.fillWidth: true
+                                text: stage.screenState.audioRecSelectedFileName
+                                      || stage.device.text("未选择音频文件（支持 WAV/Ogg/PCM/MP3 等）")
+                                textFormat: Text.PlainText
+                                color: stage.screenState.audioRecSelectedFileName ? "#e4faed" : "#8eb19f"
+                                font.pixelSize: 11
+                                elide: Text.ElideMiddle
+                            }
+                            ActionButton {
+                                objectName: "chooseAudioFileButton"
+                                implicitHeight: 26
+                                enabled: !audioRecPage.busy
+                                text: stage.device.text("选择文件")
+                                onClicked: audioFileDialog.open()
+                            }
+                        }
+
+                        Label {
+                            objectName: "audioRecMicNoteLabel"
+                            Layout.fillWidth: true
+                            visible: audioRecPage.inputMode === "mic"
+                            text: audioRecPage.recording
+                                  ? (stage.device.text("已录时长：") + audioRecPage.formatSec(stage.screenState.audioRecRecordingSec))
+                                  : (stage.screenState.audioRecMicSupported
+                                     ? stage.device.text("本机麦克风已就绪，点击下方按钮开始录音")
+                                     : (stage.screenState.audioRecMicReason || stage.device.text("当前平台不支持本机麦克风录音，请切换至本地音频文件")))
+                            textFormat: Text.PlainText
+                            color: audioRecPage.recording ? "#f27c7c" :
+                                   stage.screenState.audioRecMicSupported ? "#b6e5ca" : "#f4ca88"
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.minimumHeight: 60
+                            radius: 12
+                            color: "#091712"
+                            border.color: audioRecPage.busy ? "#3b6b58" : "#224034"
+                            clip: true
+
+                            ScrollView {
+                                anchors.fill: parent
+                                anchors.margins: 8
+                                contentWidth: availableWidth
+                                clip: true
+
+                                ColumnLayout {
+                                    width: parent.width
+                                    spacing: 4
+
+                                    Label {
+                                        objectName: "audioRecTaskIdLabel"
+                                        Layout.fillWidth: true
+                                        visible: !!stage.screenState.audioRecRequestId
+                                        text: stage.device.text("任务：{id}").replace("{id}", stage.screenState.audioRecRequestId)
+                                        textFormat: Text.PlainText
+                                        color: "#9ed9b6"
+                                        font.pixelSize: 11
+                                        elide: Text.ElideMiddle
+                                    }
+                                    Label {
+                                        objectName: "audioRecTaskStatusLabel"
+                                        Layout.fillWidth: true
+                                        visible: !!stage.screenState.audioRecTaskStatus || !!stage.screenState.audioRecAudioInfo
+                                        text: (stage.screenState.audioRecTaskStatus
+                                               ? stage.device.text("状态：{status}").replace("{status}", stage.screenState.audioRecTaskStatus)
+                                               : "")
+                                              + (stage.screenState.audioRecAudioInfo
+                                                 ? (stage.screenState.audioRecTaskStatus ? " · " : "") + stage.screenState.audioRecAudioInfo
+                                                 : "")
+                                        textFormat: Text.PlainText
+                                        color: "#a4c5b4"
+                                        font.pixelSize: 11
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Rectangle {
+                                        objectName: "audioRecAlarmBanner"
+                                        visible: !!stage.screenState.audioRecAlarmActive
+                                        Layout.fillWidth: true
+                                        radius: 8
+                                        color: "#4a371b"
+                                        border.color: "#d9a24c"
+                                        implicitHeight: audioAlarmLabel.implicitHeight + 8
+
+                                        Label {
+                                            id: audioAlarmLabel
+                                            objectName: "audioRecAlarmLabel"
+                                            anchors.fill: parent
+                                            anchors.margins: 4
+                                            text: stage.screenState.audioRecAlarmText || stage.device.text("触发声音异常告警")
+                                            textFormat: Text.PlainText
+                                            color: "#f7ecec"
+                                            font.pixelSize: 11
+                                            wrapMode: Text.WordWrap
+                                        }
+                                    }
+
+                                    Label {
+                                        objectName: "audioRecSummaryLabel"
+                                        Layout.fillWidth: true
+                                        visible: !!stage.screenState.audioRecSummary
+                                        text: stage.screenState.audioRecSummary
+                                        textFormat: Text.PlainText
+                                        color: "#eef9f1"
+                                        font.pixelSize: 13
+                                        font.weight: Font.DemiBold
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Label {
+                                        objectName: "audioRecStageLabel"
+                                        Layout.fillWidth: true
+                                        visible: !!stage.screenState.audioRecAsrStatus || !!stage.screenState.audioRecSummaryStatus
+                                        text: (stage.screenState.audioRecAsrStatus
+                                               ? stage.device.text("转写：{status}（{count} 句）")
+                                                   .replace("{status}", stage.screenState.audioRecAsrStatus)
+                                                   .replace("{count}", stage.screenState.audioRecSegmentCount || 0)
+                                               : "")
+                                              + (stage.screenState.audioRecSummaryStatus
+                                                 ? (stage.screenState.audioRecAsrStatus ? " · " : "")
+                                                   + stage.device.text("总结：{status}").replace("{status}", stage.screenState.audioRecSummaryStatus)
+                                                 : "")
+                                        textFormat: Text.PlainText
+                                        color: "#b6e5ca"
+                                        font.pixelSize: 11
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Label {
+                                        objectName: "audioRecSpeechLabel"
+                                        Layout.fillWidth: true
+                                        visible: !!stage.screenState.audioRecSpeechHint
+                                        text: stage.screenState.audioRecSpeechHint
+                                        textFormat: Text.PlainText
+                                        color: "#b6e5ca"
+                                        font.pixelSize: 11
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Label {
+                                        objectName: "audioRecLabelsText"
+                                        Layout.fillWidth: true
+                                        visible: (stage.screenState.audioRecLabels || []).length > 0
+                                        text: stage.device.text("标签：{labels}").replace("{labels}", (stage.screenState.audioRecLabels || []).join("、"))
+                                        textFormat: Text.PlainText
+                                        color: "#8eb19f"
+                                        font.pixelSize: 11
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Label {
+                                        objectName: "audioRecFeedback"
+                                        Layout.fillWidth: true
+                                        visible: !!text
+                                        text: stage.screenState.audioRecFeedback
+                                              || (audioRecPage.currentOption && !audioRecPage.currentOption.effective_enabled ? audioRecPage.currentOption.reason : "")
+                                              || stage.screenState.audioRecServiceReason
+                                              || ""
+                                        textFormat: Text.PlainText
+                                        color: "#a4c5b4"
+                                        font.pixelSize: 11
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            ActionButton {
+                                objectName: "submitAudioRecButton"
+                                visible: audioRecPage.inputMode === "file"
+                                Layout.fillWidth: true
+                                implicitHeight: 34
+                                highlighted: true
+                                enabled: stage.screenState.online && audioRecPage.optionEnabled && !audioRecPage.busy
+                                text: stage.device.text(audioRecPage.busy ? "正在识别…" : "开始识别")
+                                onClicked: {
+                                    if (!stage.screenState.audioRecSelectedFile) {
+                                        audioFileDialog.open();
+                                    } else {
+                                        stage.device.submitAudioFileRecognition(
+                                            audioRecPage.selectedOptionId,
+                                            stage.screenState.audioRecSelectedFile
+                                        );
+                                    }
+                                }
+                            }
+                            ActionButton {
+                                objectName: "micAudioRecButton"
+                                visible: audioRecPage.inputMode === "mic"
+                                Layout.fillWidth: true
+                                implicitHeight: 34
+                                highlighted: true
+                                enabled: stage.screenState.online && audioRecPage.optionEnabled
+                                         && (audioRecPage.recording
+                                             || (!audioRecPage.busy && stage.screenState.audioRecMicSupported))
+                                text: stage.device.text(
+                                    audioRecPage.recording ? "停止并识别" :
+                                    audioRecPage.busy ? "正在识别…" : "开始录音"
+                                )
+                                onClicked: {
+                                    if (audioRecPage.recording)
+                                        stage.device.stopAudioMicRecognition();
+                                    else
+                                        stage.device.startAudioMicRecognition(audioRecPage.selectedOptionId);
+                                }
+                            }
+                            ActionButton {
+                                objectName: "cancelAudioMicButton"
+                                visible: audioRecPage.inputMode === "mic" && audioRecPage.recording
+                                implicitHeight: 34
+                                text: stage.device.text("取消")
+                                onClicked: stage.device.cancelAudioMicRecognition()
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1317,6 +1707,13 @@ Rectangle {
             font.pixelSize: 11
             font.letterSpacing: 4
         }
+    }
+
+    FileDialog {
+        id: audioFileDialog
+        title: stage.device.text("选择要识别的音频文件")
+        nameFilters: [stage.device.text("音频文件 (*.wav *.ogg *.opus *.pcm *.mp3 *.m4a *.flac)")]
+        onAccepted: stage.device.selectAudioFile(selectedFile)
     }
 
     FileDialog {

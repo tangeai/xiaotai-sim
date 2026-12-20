@@ -145,12 +145,19 @@ AI、微信 VoIP、设备互呼和多人对讲占用同一套会话资源。前�
 
 ### AI 音频识别与 AI 录音笔
 
-先在设备页为该设备开启 AI 识别并选择已发布的识别类型，再使用桌面窗口的「AI 录音笔」（或设备菜单中的「AI 录音笔」）点击「开始」「暂停 / 继续」「停止」进行录音，停止后自动上报语音识别。单次上传上限为 5 MiB（同时受设备配置限制），达到上限后会自动停止并上报识别；服务未开启时不会启动录音。
+先在设备页为该设备开启 AI 识别并选择已发布的音频类型（声音检测 `audio_direct` 或 AI 会议纪要 `audio_asr_llm`）：
 
-也可直接运行以下设备命令。
+- **AI 音频识别页（统一入口）**：点击桌面窗口右侧「AI 音频识别」（或设备菜单中的「AI 音频识别」），查看当前设备全部音频方案的生效状态、格式/大小/时长上限与月额度，可切换「本地音频文件」或「麦克风录音」（Windows / macOS 外设模式支持麦克风；Linux 与 `--file-media` 请选本地文件）后点击「开始识别」。本地文件若不符合目标流水线的采样率/封装要求，会自动调用本机 WAV 重采样、PyAV 或 `ffmpeg` 转码后上传，受理后自动显示任务号并通过 MQTT 与轮询等待并展示文字摘要、异常提醒、语音状态及会议纪要转写/总结进度。
+- **AI 录音笔页**：点击「AI 录音笔」使用「开始」「暂停 / 继续」「停止」进行长录音，停止后自动上报识别（单次上传上限 5 MiB）。
+
+也可直接运行以下设备命令：
 
 ```text
 recognize config
+recognize audio state
+recognize audio submit --file "sample.wav"
+recognize audio submit --scheme meeting_01 --file "meeting.ogg"
+recognize task <任务号>
 recognize start
 recognize pause
 recognize resume

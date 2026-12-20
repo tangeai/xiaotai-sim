@@ -227,24 +227,38 @@ ApplicationWindow {
                         }
                     }
 
-                    RowLayout {
+                    GridLayout {
                         visible: !window.state.binding || window.device.supportsLuaApps
                         Layout.fillWidth: true
-                        spacing: 6
+                        columns: 2
+                        uniformCellWidths: true
+                        columnSpacing: 6
+                        rowSpacing: 4
 
                         PanelButton {
                             objectName: "recorderButton"
                             visible: !window.state.binding
                             enabled: window.state.online
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             text: window.device.text("AI 录音笔")
                             onClicked: window.device.showRecorder()
+                        }
+                        PanelButton {
+                            objectName: "audioRecognitionButton"
+                            visible: !window.state.binding
+                            enabled: window.state.online
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: window.device.text("AI 音频识别")
+                            onClicked: window.device.showAudioRecognition()
                         }
                         PanelButton {
                             objectName: "imageRecognitionButton"
                             visible: !window.state.binding
                             enabled: window.state.online
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             text: window.device.text("AI 识图")
                             onClicked: window.device.showImageRecognition()
                         }
@@ -252,6 +266,7 @@ ApplicationWindow {
                             objectName: "appsButton"
                             visible: window.device.supportsLuaApps
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             text: window.device.text("应用") + " ▾"
                             onClicked: appsMenu.open()
 

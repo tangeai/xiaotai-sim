@@ -74,6 +74,24 @@ def _worker_command(args):
             str(Path(__file__).with_name("device_sim_main.py")), *args]
 
 
+def _default_audio_rec_state():
+    return dict(
+        audioRecState="idle", audioRecServiceChecked=False,
+        audioRecServiceEnabled=False, audioRecServiceReason="",
+        audioRecQuotaText="", audioRecOptions=[], audioRecOptionId="",
+        audioRecMicSupported=False, audioRecMicReason="",
+        audioRecRecordingSec=0.0, audioRecAudioInfo="",
+        audioRecSelectedFile="", audioRecSelectedFileName="",
+        audioRecRequestId="", audioRecPublicId="", audioRecPipeline="",
+        audioRecTaskStatus="", audioRecSummary="",
+        audioRecAlarmActive=False, audioRecAlarmText="",
+        audioRecSpeechStatus="", audioRecSpeechHint="",
+        audioRecAsrStatus="", audioRecSegmentCount=0,
+        audioRecSummaryStatus="", audioRecLabels=[],
+        audioRecFeedback="",
+    )
+
+
 def _default_image_rec_state():
     return dict(
         imageRecState="idle", imageRecServiceChecked=False,
@@ -117,6 +135,7 @@ class DeviceController(QObject):
                            recorderServiceChecked=False, recorderServiceReason="",
                            recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
                            recorderFeedback="", recorderLevels=[],
+                           **_default_audio_rec_state(),
                            **_default_image_rec_state(),
                            luaRunning=False, luaLoading=False, luaAppName="",
                            luaFrame="", luaError="",
@@ -266,6 +285,7 @@ class DeviceController(QObject):
                   recorderServiceChecked=False, recorderServiceReason="",
                   recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
                   recorderFeedback="", recorderLevels=[],
+                  **_default_audio_rec_state(),
                   **_default_image_rec_state(),
                   status=self.tr("等待绑定" if rebinding else "正在启动"))
         environment = QProcessEnvironment.systemEnvironment()
@@ -342,6 +362,7 @@ class DeviceController(QObject):
                       recorderServiceChecked=False, recorderServiceReason="",
                       recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
                       recorderFeedback="", recorderLevels=[],
+                      **_default_audio_rec_state(),
                       **_default_image_rec_state(),
                       status=self.tr("启动或运行失败" if exit_code else "设备已停止"))
 
@@ -652,6 +673,54 @@ class DeviceController(QObject):
         self.send("recognize stop")
 
     @Slot()
+    def showAudioRecognition(self):
+        if self._state["online"]:
+            self.home()
+            self._set(page="audio_recognition")
+            self.send("recognize audio-state")
+
+    @Slot()
+    def refreshAudioRecognitionConfig(self):
+        self.send("recognize audio-state")
+
+    @Slot(str)
+    def selectAudioOption(self, option_id):
+        self._set(audioRecOptionId=str(option_id or ""))
+
+    @Slot(QUrl)
+    def selectAudioFile(self, file_url):
+        path = file_url.toLocalFile() if isinstance(file_url, QUrl) else str(file_url or "")
+        if not path:
+            return
+        self._set(audioRecSelectedFile=path, audioRecSelectedFileName=Path(path).name)
+
+    @Slot(str, str)
+    def submitAudioFileRecognition(self, option_id, file_path):
+        path = str(file_path or self._state["audioRecSelectedFile"] or "").strip()
+        payload = {
+            "mode": "file",
+            "option_id": str(option_id or self._state["audioRecOptionId"] or ""),
+            "file": path,
+        }
+        self.send("recognize audio-json " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+    @Slot(str)
+    def startAudioMicRecognition(self, option_id):
+        payload = {
+            "mode": "mic_start",
+            "option_id": str(option_id or self._state["audioRecOptionId"] or ""),
+        }
+        self.send("recognize audio-json " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+    @Slot()
+    def stopAudioMicRecognition(self):
+        self.send('recognize audio-json {"mode":"mic_stop"}')
+
+    @Slot()
+    def cancelAudioMicRecognition(self):
+        self.send('recognize audio-json {"mode":"mic_cancel"}')
+
+    @Slot()
     def showImageRecognition(self):
         if self._state["online"]:
             self.home()
@@ -848,6 +917,7 @@ class DeviceController(QObject):
                       remaining=-1, recorderState="idle", recorderServiceChecked=False,
                       recorderServiceEnabled=False, recorderServiceReason="",
                       recorderBytes=0, recorderDuration=0.0, recorderFeedback="", recorderLevels=[],
+                      **_default_audio_rec_state(),
                       **_default_image_rec_state(),
                       status=self.tr("正在连接" if stage == "complete" else "等待绑定"))
             if data.get("rebind"):
@@ -884,7 +954,7 @@ class DeviceController(QObject):
                 self._talking = False
                 self._set_ringing("")
                 self._update_ai_caption(None)
-                self._set(recorderState="idle", imageRecState="idle")
+                self._set(recorderState="idle", imageRecState="idle", audioRecState="idle")
         if "session" in data and not state["binding"]:
             pending, owner = data["session"]
             if pending and not state["luaRunning"]:
@@ -926,6 +996,42 @@ class DeviceController(QObject):
                 recorderDuration=float(rec.get("duration_sec", 0.0)),
                 recorderFeedback=str(rec.get("feedback", "")),
                 recorderLevels=list(rec.get("levels") or ()),
+            )
+        if "audio_recognition" in data and isinstance(data["audio_recognition"], dict):
+            aud = data["audio_recognition"]
+            enabled = aud.get("service_enabled")
+            options = [o for o in (aud.get("options") or ()) if isinstance(o, dict)]
+            selected_opt = str(aud.get("selected_option_id") or "")
+            if not selected_opt and state["audioRecOptionId"]:
+                ids = {o.get("option_id") for o in options}
+                if state["audioRecOptionId"] in ids:
+                    selected_opt = state["audioRecOptionId"]
+            self._set(
+                audioRecState=str(aud.get("status", "idle")),
+                audioRecServiceChecked=enabled is not None,
+                audioRecServiceEnabled=bool(enabled),
+                audioRecServiceReason=str(aud.get("service_reason", "")),
+                audioRecQuotaText=str(aud.get("quota_text", "")),
+                audioRecOptions=options,
+                audioRecOptionId=selected_opt,
+                audioRecMicSupported=bool(aud.get("mic_supported", False)),
+                audioRecMicReason=str(aud.get("mic_reason", "")),
+                audioRecRecordingSec=float(aud.get("recording_sec") or 0.0),
+                audioRecAudioInfo=str(aud.get("audio_info", "")),
+                audioRecRequestId=str(aud.get("request_id", "")),
+                audioRecPublicId=str(aud.get("public_id", "")),
+                audioRecPipeline=str(aud.get("pipeline", "")),
+                audioRecTaskStatus=str(aud.get("task_status", "")),
+                audioRecSummary=str(aud.get("summary", "")),
+                audioRecAlarmActive=bool(aud.get("alarm_active", False)),
+                audioRecAlarmText=str(aud.get("alarm_text", "")),
+                audioRecSpeechStatus=str(aud.get("speech_status", "")),
+                audioRecSpeechHint=str(aud.get("speech_hint", "")),
+                audioRecAsrStatus=str(aud.get("asr_status", "")),
+                audioRecSegmentCount=int(aud.get("segment_count") or 0),
+                audioRecSummaryStatus=str(aud.get("summary_status", "")),
+                audioRecLabels=list(aud.get("labels") or ()),
+                audioRecFeedback=str(aud.get("feedback", "")),
             )
         if "image_recognition" in data and isinstance(data["image_recognition"], dict):
             img = data["image_recognition"]
@@ -969,6 +1075,7 @@ class DeviceController(QObject):
             )
         if data.get("recognition_config_changed") and state["online"]:
             self.send("recognize state")
+            self.send("recognize audio-state")
             self.send("recognize image-state")
         if "recognition_result" in data and isinstance(data["recognition_result"], dict):
             res = data["recognition_result"]

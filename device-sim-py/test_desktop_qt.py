@@ -590,3 +590,115 @@ class QtDesktopTests(unittest.TestCase):
             finally:
                 del window, engine
                 device.dispose()
+
+    def test_audio_recognition_button_and_result_display(self):
+        from PySide6.QtCore import QObject, QPointF, QProcess, Qt, QUrl
+        from PySide6.QtTest import QTest
+
+        from desktop_ui import DeviceController, _open_window
+
+        device = DeviceController(["--file-media"], "zh")
+        engine = _open_window(device)
+        window = engine.rootObjects()[0]
+
+        def control(name):
+            item = window.findChild(QObject, name)
+            self.assertIsNotNone(item, name)
+            return item
+
+        def center(item):
+            return item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+
+        with patch("desktop_ui._worker_command",
+                   return_value=[sys.executable, "-u", "-c", WORKER, "online"]):
+            try:
+                device.start()
+                self.wait_until(lambda: device.state["online"])
+
+                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(control("audioRecognitionButton")))
+                self.wait_until(lambda: device.state["page"] == "audio_recognition")
+                self.wait_until(lambda: "recognize audio-state" in device.logs)
+
+                device._event({
+                    "audio_recognition": {
+                        "status": "idle",
+                        "service_enabled": True,
+                        "service_reason": "",
+                        "quota_text": "本月次数 3/100 · 会议时长 120/36000s",
+                        "options": [
+                            {
+                                "option_id": "audio_direct",
+                                "pipeline": "audio_direct",
+                                "scheme_id": "",
+                                "name": "声音检测（哭声检测）",
+                                "effective_enabled": True,
+                                "reason": "",
+                                "limits_label": "WAV/PCM · ≤ 5.00 MB · 1–60s",
+                            },
+                            {
+                                "option_id": "audio_asr_llm:meeting_01",
+                                "pipeline": "audio_asr_llm",
+                                "scheme_id": "meeting_01",
+                                "name": "AI 会议纪要",
+                                "effective_enabled": True,
+                                "reason": "",
+                                "limits_label": "Ogg Opus ≤ 8.00 MB / WAV ≤ 24.00 MB",
+                            },
+                        ],
+                        "selected_option_id": "audio_direct",
+                        "mic_supported": False,
+                        "mic_reason": "当前为模拟文件模式",
+                    }
+                })
+                submit_btn = control("submitAudioRecButton")
+                self.wait_until(lambda: submit_btn.property("enabled"))
+                self.assertIn("3/100", control("audioRecQuotaLabel").property("text"))
+
+                sample_path = str(self.data_dir / "sample.wav")
+                device.selectAudioFile(QUrl.fromLocalFile(sample_path))
+                self.wait_until(lambda: control("audioSelectedFileLabel").property("text") == "sample.wav")
+                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(submit_btn))
+                self.wait_until(lambda: "recognize audio-json " in device.logs and "sample.wav" in device.logs)
+
+                device._event({
+                    "audio_recognition": {
+                        "status": "idle",
+                        "service_enabled": True,
+                        "service_reason": "",
+                        "quota_text": "本月次数 4/100 · 会议时长 120/36000s",
+                        "options": [
+                            {
+                                "option_id": "audio_direct",
+                                "pipeline": "audio_direct",
+                                "scheme_id": "",
+                                "name": "声音检测（哭声检测）",
+                                "effective_enabled": True,
+                                "reason": "",
+                                "limits_label": "WAV/PCM · ≤ 5.00 MB · 1–60s",
+                            }
+                        ],
+                        "selected_option_id": "audio_direct",
+                        "request_id": "sim_aud_qt_01",
+                        "public_id": "pub_aud_qt_01",
+                        "pipeline": "audio_direct",
+                        "task_status": "succeeded",
+                        "audio_info": "WAV · 2.0s · 64.0 KB",
+                        "summary": "检测到持续婴儿哭声，建议及时查看",
+                        "alarm_active": True,
+                        "alarm_text": "触发声音异常提醒：婴儿哭声检测",
+                        "speech_status": "ready",
+                        "speech_hint": "合成语音已就绪（可执行 recognize audio sim_aud_qt_01 下载）",
+                        "labels": ["哭声"],
+                        "feedback": "AI 音频识别完成",
+                    }
+                })
+                self.wait_until(lambda: "婴儿哭声" in control("audioRecSummaryLabel").property("text"))
+                self.assertTrue(control("audioRecAlarmBanner").property("visible"))
+                self.assertIn("sim_aud_qt_01", control("audioRecTaskIdLabel").property("text"))
+                self.assertIn("合成语音已就绪", control("audioRecSpeechLabel").property("text"))
+
+                window.close()
+                self.wait_until(lambda: device._process.state() == QProcess.ProcessState.NotRunning)
+            finally:
+                del window, engine
+                device.dispose()
