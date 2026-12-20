@@ -21,10 +21,13 @@ MAX_UPLOAD_BYTES = 5 << 20
 
 
 class AudioRecognition:
-    def __init__(self, server, token, output_dir, device_id="", capture=None, audio_ready=None, recorder=None):
+    def __init__(self, server, token, output_dir, device_id="", capture=None, audio_ready=None, recorder=None,
+                 image_recognizer=None, audio_recognizer=None):
         self.audio_ready = audio_ready
         self.capture = capture
         self.recorder = recorder
+        self.image_recognizer = image_recognizer
+        self.audio_recognizer = audio_recognizer
         self.device_id = device_id
         self._revisions = OrderedDict()
         self.server = server.rstrip("/")
@@ -60,7 +63,12 @@ class AudioRecognition:
         if len(self._revisions) > 256:
             self._revisions.popitem(last=False)
         print("[recognition] 异步识别结果 " + json.dumps(task, ensure_ascii=False, indent=2), flush=True)
+        if self.image_recognizer is not None:
+            self.image_recognizer.on_task_update(task)
+        if self.audio_recognizer is not None:
+            self.audio_recognizer.on_task_update(task)
         summaries = []
+        speech_texts = []
         for item in task["results"]:
             if not isinstance(item, dict):
                 continue
@@ -69,10 +77,16 @@ class AudioRecognition:
                 summary = item_result.get("summary") or item_result.get("text")
                 if isinstance(summary, str) and summary.strip():
                     summaries.append(summary.strip())
+                speech_text = item_result.get("speech_text")
+                if isinstance(speech_text, str) and speech_text.strip():
+                    speech_texts.append(speech_text.strip())
         emit_desktop_event(recognition_result={
             "request_id": request_id,
+            "public_id": str(task.get("public_id", "")),
+            "pipeline": str(task.get("pipeline", "")),
             "status": str(task.get("status", "")),
             "summary": "；".join(summaries)[:512],
+            "speech_text": "；".join(speech_texts)[:512],
         })
         if any(isinstance(item, dict) and isinstance(item.get("speech"), dict)
                and item["speech"].get("status") == "ready" for item in task["results"]):
@@ -109,11 +123,11 @@ class AudioRecognition:
                     6006: "设备已解绑或重置，请重新绑定后使用",
                     40300: "无权访问该设备",
                     40901: "识别未开启或配置已变更，请检查设备设置",
-                    41500: "不支持的音频容器或编码格式",
-                    42200: "音频文件损坏或无法解码",
-                    429: "本月识别额度或录音时长已用完",
+                    41500: "不支持的音频或图片格式",
+                    42200: "音频或图片文件损坏、截断或像素尺寸超限",
+                    429: "本月识别次数、录音时长或识图张数额度已用完",
                     50300: "私有对象存储未启用或模型 Key 尚未配置",
-                    40000: "音频或请求参数不符合要求",
+                    40000: "媒体或请求参数不符合要求",
                     50000: "识别服务内部错误或繁忙，请稍后重试",
                 }
                 raise ValueError(messages.get(code, "识别请求失败") + f"（code={code}）")
@@ -221,6 +235,234 @@ class AudioRecognition:
 
     def fetch_config(self):
         return self._json("GET", "/config")
+
+    def fetch_task(self, request_id):
+        return self._json("GET", "/requests/" + self._id(request_id))
+
+    def negotiate(self, pipelines, *, audio_formats=None, image_formats=None):
+        payload = {"pipelines": list(pipelines)}
+        if audio_formats:
+            payload["audio_formats"] = list(audio_formats)
+        if image_formats:
+            payload["image_formats"] = list(image_formats)
+        return self._json("POST", "/device/negotiate", json=payload)
+
+    def negotiate_image(self):
+        return self.negotiate(
+            ["image_batch_llm"],
+            image_formats=[
+                {"container": "jpeg"},
+                {"container": "png"},
+                {"container": "webp"},
+            ],
+        )
+
+    def negotiate_audio(self):
+        return self.negotiate(
+            ["audio_direct", "audio_asr_llm"],
+            audio_formats=[
+                {"codec": "opus", "container": "ogg", "sample_rate_hz": 16000, "channels": 1},
+                {"codec": "pcm_s16le", "container": "wav", "sample_rate_hz": 16000, "channels": 1},
+            ],
+        )
+
+    def upload_prepared_audio(self, config_revision, prepared, *, scheme_id="", request_id=None):
+        """Upload a PreparedAudio payload for audio_direct or audio_asr_llm."""
+        req_id = self._id(request_id) if request_id else ("sim_aud_" + uuid.uuid4().hex[:24])
+        fields = {
+            "request_id": req_id,
+            "config_revision": str(int(config_revision)),
+            "media_type": "audio",
+            "audio_format": prepared.audio_format,
+        }
+        if prepared.pipeline == "audio_asr_llm":
+            if not scheme_id:
+                raise ValueError("AI 会议纪要必须指定 scheme_id")
+            fields["scheme_id"] = scheme_id
+            fields["container"] = prepared.container
+            fields["sample_rate"] = str(int(prepared.sample_rate))
+            fields["channels"] = str(int(prepared.channels))
+            timeout = (5, 300)
+        else:
+            if prepared.audio_format == "pcm_s16le":
+                fields["sample_rate"] = str(int(prepared.sample_rate))
+                fields["channels"] = str(int(prepared.channels))
+            timeout = (5, 30)
+        print(f"[recognition] AI 音频识别任务号 {req_id}（{prepared.pipeline}，{prepared.size_bytes} 字节）", flush=True)
+        return self._json(
+            "POST",
+            "/requests",
+            data=fields,
+            files={"files": (prepared.filename, prepared.data, prepared.mime_type)},
+            timeout=timeout,
+        )
+
+    @staticmethod
+    def image_pipeline(payload):
+        """Return (effective_enabled, config_revision, schemes, limits) from negotiate or /config."""
+        from image_recognition import (
+            DEFAULT_IMAGE_BATCH_BYTES,
+            DEFAULT_IMAGE_BATCH_FILES,
+            DEFAULT_IMAGE_FILE_BYTES,
+            HARD_MAX_IMAGE_BATCH_FILES,
+            HARD_MAX_IMAGE_FILE_BYTES,
+        )
+
+        if not isinstance(payload, dict):
+            return False, 0, [], {}
+        revision = payload.get("config_revision")
+        if not isinstance(revision, int):
+            policy = payload.get("policy")
+            revision = policy.get("revision", 0) if isinstance(policy, dict) else 0
+        pipelines = payload.get("pipelines")
+        img = pipelines.get("image_batch_llm") if isinstance(pipelines, dict) else None
+        if not isinstance(img, dict):
+            return False, revision, [], {}
+
+        schemes = []
+        for s in img.get("schemes") or ():
+            if isinstance(s, dict) and s.get("scheme_id"):
+                schemes.append({
+                    "scheme_id": str(s["scheme_id"]),
+                    "scheme_version": int(s.get("scheme_version") or 1),
+                    "name": str(s.get("name") or s["scheme_id"]),
+                })
+
+        accepted = [a for a in (img.get("accepted_images") or ()) if isinstance(a, dict)]
+        containers = [str(a.get("container", "")).lower() for a in accepted if a.get("container")]
+        jpeg_spec = next((a for a in accepted if str(a.get("container", "")).lower() == "jpeg"), None)
+        chosen = jpeg_spec or (accepted[0] if accepted else {})
+        max_file_bytes = chosen.get("max_file_bytes")
+        if not isinstance(max_file_bytes, int) or max_file_bytes <= 0:
+            max_file_bytes = DEFAULT_IMAGE_FILE_BYTES
+        max_batch_files = chosen.get("max_batch_files")
+        if not isinstance(max_batch_files, int) or max_batch_files <= 0:
+            max_batch_files = DEFAULT_IMAGE_BATCH_FILES
+        max_batch_bytes = chosen.get("max_batch_bytes")
+        if not isinstance(max_batch_bytes, int) or max_batch_bytes <= 0:
+            max_batch_bytes = DEFAULT_IMAGE_BATCH_BYTES
+
+        limits = {
+            "max_file_bytes": min(max_file_bytes, HARD_MAX_IMAGE_FILE_BYTES),
+            "max_batch_files": min(max_batch_files, HARD_MAX_IMAGE_BATCH_FILES),
+            "max_batch_bytes": min(max_batch_bytes, DEFAULT_IMAGE_BATCH_BYTES),
+            "containers": containers or ["jpeg"],
+            "accepts_jpeg": (not containers) or ("jpeg" in containers),
+        }
+        return bool(img.get("effective_enabled")), int(revision or 0), schemes, limits
+
+    @classmethod
+    def require_image_available(cls, config_state, negotiate_state=None, *, negotiate_error=None):
+        """Return (config_revision, schemes, limits) for image_batch_llm or raise actionable ValueError."""
+        for source in (negotiate_state, config_state):
+            enabled, revision, schemes, limits = cls.image_pipeline(source)
+            if enabled:
+                return revision, schemes, limits
+
+        policy = (config_state or {}).get("policy") or {}
+        if policy.get("enabled") is False:
+            raise ValueError("设备 AI 识别开关未开启，请在设备设置中开启并保存")
+        if policy.get("allowed") is False:
+            raise ValueError("管理员已禁止此设备使用 AI 识别，请联系管理员")
+        schemes = (config_state or {}).get("schemes") or []
+        image_schemes = [
+            s for s in schemes
+            if isinstance(s, dict) and s.get("pipeline") == "image_batch_llm" and s.get("enabled")
+        ]
+        if not image_schemes:
+            raise ValueError("设备尚未选择可用的 AI 识图方案，请在设备设置中开启并选择 AI 识图方案")
+        usage = (config_state or {}).get("usage") or {}
+        monthly_limit = policy.get("monthly_limit")
+        used = usage.get("used")
+        if isinstance(monthly_limit, int) and isinstance(used, int) and used >= monthly_limit:
+            raise ValueError("设备本月 AI 识别次数额度已用完，请联系管理员调整额度")
+        img_limit = policy.get("monthly_image_limit")
+        img_used = usage.get("image_count")
+        if isinstance(img_limit, int) and isinstance(img_used, int) and img_used >= img_limit:
+            raise ValueError("设备本月 AI 识图张数额度已用完，请联系管理员调整额度")
+        if negotiate_error is not None:
+            raise ValueError(str(negotiate_error))
+        raise ValueError("设备已开启 AI 识图，但服务尚不可用；请管理员检查私有对象存储和视觉模型 Key 是否已配置并发布")
+
+    def upload_images(
+        self,
+        config_revision,
+        images,
+        *,
+        scheme_id="",
+        question="",
+        trigger="manual",
+        request_id=None,
+        limits=None,
+    ):
+        """Upload one or more prepared images to POST /v1/recognition/requests (media_type=image)."""
+        from image_recognition import (
+            DEFAULT_IMAGE_BATCH_BYTES,
+            DEFAULT_IMAGE_BATCH_FILES,
+            DEFAULT_IMAGE_FILE_BYTES,
+            HARD_MAX_IMAGE_BATCH_FILES,
+            HARD_MAX_IMAGE_FILE_BYTES,
+            MAX_QUESTION_CHARS,
+            PreparedImage,
+            VALID_TRIGGERS,
+        )
+
+        if not images:
+            raise ValueError("至少需要上传 1 张图片")
+        limits = limits or {}
+        max_batch_files = min(int(limits.get("max_batch_files", DEFAULT_IMAGE_BATCH_FILES)), HARD_MAX_IMAGE_BATCH_FILES)
+        max_file_bytes = min(int(limits.get("max_file_bytes", DEFAULT_IMAGE_FILE_BYTES)), HARD_MAX_IMAGE_FILE_BYTES)
+        max_batch_bytes = min(int(limits.get("max_batch_bytes", DEFAULT_IMAGE_BATCH_BYTES)), DEFAULT_IMAGE_BATCH_BYTES)
+
+        if len(images) > max_batch_files:
+            raise ValueError(f"单次最多上传 {max_batch_files} 张图片")
+
+        question = (question or "").strip()
+        if len(question) > MAX_QUESTION_CHARS:
+            raise ValueError(f"提问内容不能超过 {MAX_QUESTION_CHARS} 个字符")
+        trigger = (trigger or "manual").strip() or "manual"
+        if trigger not in VALID_TRIGGERS:
+            raise ValueError("trigger 仅支持 manual/voice/scheduled/motion")
+
+        file_parts = []
+        total_bytes = 0
+        for index, item in enumerate(images, start=1):
+            if isinstance(item, PreparedImage):
+                fname, payload, mime = item.filename, item.data, item.mime_type
+            elif isinstance(item, tuple) and len(item) == 3:
+                fname, payload, mime = item
+            else:
+                raise ValueError("图片上传项格式无效")
+            if not payload:
+                raise ValueError(f"第 {index} 张图片为空")
+            if len(payload) > max_file_bytes:
+                raise ValueError(f"第 {index} 张图片超过单图大小上限")
+            total_bytes += len(payload)
+            file_parts.append(("files", (fname or f"snapshot_{index}.jpg", payload, mime or "image/jpeg")))
+
+        if total_bytes > max_batch_bytes:
+            raise ValueError("图片批次总大小超过上传上限")
+
+        req_id = self._id(request_id) if request_id else ("sim_img_" + uuid.uuid4().hex[:24])
+        fields = {
+            "request_id": req_id,
+            "config_revision": str(int(config_revision)),
+            "media_type": "image",
+            "trigger": trigger,
+        }
+        if scheme_id and scheme_id.strip():
+            fields["scheme_id"] = scheme_id.strip()
+        if question:
+            fields["question"] = question
+
+        print(f"[recognition] AI 识图任务号 {req_id}（{len(file_parts)} 张，{total_bytes} 字节）", flush=True)
+        return self._json(
+            "POST",
+            "/requests",
+            data=fields,
+            files=file_parts,
+            timeout=(5, 120),
+        )
 
     def upload_pcm(self, state, data, sample_rate=16000, channels=1, pipeline=None, scheme_id=""):
         if pipeline == "audio_asr_llm":
@@ -456,6 +698,83 @@ class AudioRecognition:
                 elif action == "state":
                     self.recorder.refresh_config()
                 return
+            if action == "audio-state":
+                if argument:
+                    raise ValueError("用法：recognize audio-state")
+                if self.audio_recognizer is None:
+                    raise ValueError("AI 音频识别未就绪")
+                self.audio_recognizer.refresh_config()
+                return
+            if action == "audio-json":
+                if self.audio_recognizer is None:
+                    raise ValueError("AI 音频识别未就绪")
+                try:
+                    payload = json.loads(argument)
+                except ValueError:
+                    raise ValueError("AI 音频识别请求参数格式无效") from None
+                if not isinstance(payload, dict):
+                    raise ValueError("AI 音频识别请求参数必须为 JSON 对象")
+                mode = str(payload.get("mode") or "file")
+                opt = str(payload.get("option_id") or payload.get("scheme_id") or "")
+                if mode == "mic_start":
+                    self.audio_recognizer.start_mic_recording(option_id=opt)
+                elif mode == "mic_stop":
+                    self.audio_recognizer.stop_mic_and_submit()
+                elif mode == "mic_cancel":
+                    self.audio_recognizer.cancel_mic()
+                else:
+                    self.audio_recognizer.submit_file_async(
+                        file_path=str(payload.get("file") or ""),
+                        option_id=opt,
+                    )
+                return
+            if action == "image-state":
+                if argument:
+                    raise ValueError("用法：recognize image-state")
+                if self.image_recognizer is None:
+                    raise ValueError("AI 识图未就绪")
+                self.image_recognizer.refresh_config()
+                return
+            if action == "image-json":
+                if self.image_recognizer is None:
+                    raise ValueError("AI 识图未就绪")
+                try:
+                    payload = json.loads(argument)
+                except ValueError:
+                    raise ValueError("AI 识图请求参数格式无效") from None
+                if not isinstance(payload, dict):
+                    raise ValueError("AI 识图请求参数必须为 JSON 对象")
+                self.image_recognizer.submit_async(
+                    scheme_id=str(payload.get("scheme_id") or ""),
+                    question=str(payload.get("question") or ""),
+                    trigger=str(payload.get("trigger") or "manual"),
+                    image_path=str(payload.get("file") or ""),
+                )
+                return
+            if action in ("image", "snap"):
+                if self.image_recognizer is None:
+                    raise ValueError("AI 识图未就绪")
+                parsed = self._parse_image_command(argument)
+                self.image_recognizer.submit_async(
+                    scheme_id=parsed["scheme_id"],
+                    question=parsed["question"],
+                    trigger=parsed["trigger"],
+                    image_path=parsed["file"],
+                )
+                return
+            if action == "task":
+                if not argument:
+                    raise ValueError("用法：recognize task <任务号>")
+                result = self.fetch_task(argument)
+                if isinstance(result, dict):
+                    if result.get("pipeline") == "image_batch_llm":
+                        from image_recognition import extract_image_result, format_image_result_text
+                        print("[recognition] " + format_image_result_text(extract_image_result(result)), flush=True)
+                    elif result.get("pipeline") in ("audio_direct", "audio_asr_llm") or result.get("media_type") == "audio":
+                        from audio_recognition_runner import extract_audio_result, format_audio_result_text
+                        print("[recognition] " + format_audio_result_text(extract_audio_result(result)), flush=True)
+                print("[recognition] " + json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+                return
             if action == "record":
                 if argument:
                     raise ValueError("用法：recognize record（固定录制10秒）")
@@ -469,15 +788,123 @@ class AudioRecognition:
                 result = self.upload(parts[2].strip('"'), sample_rate=int(parts[0]),
                                      channels=int(parts[1]), audio_format="pcm_s16le")
             elif action == "audio":
+                if argument == "state":
+                    if self.audio_recognizer is None:
+                        raise ValueError("AI 音频识别未就绪")
+                    self.audio_recognizer.refresh_config()
+                    return
+                if argument.startswith("submit ") or any(flag in argument for flag in ("--file", "-f", "--scheme", "-s")):
+                    if self.audio_recognizer is None:
+                        raise ValueError("AI 音频识别未就绪")
+                    sub = argument[len("submit "):].strip() if argument.startswith("submit ") else argument
+                    parsed = self._parse_audio_command(sub)
+                    self.audio_recognizer.submit_file_async(
+                        file_path=parsed["file"],
+                        option_id=parsed["scheme_id"],
+                    )
+                    return
                 result = self.download(argument)
                 if not result:
                     print("[recognition] 暂无就绪语音", flush=True)
             else:
                 filename = line.strip().strip('"')
                 if not filename:
-                    raise ValueError("用法：recognize start|pause|resume|stop|cancel|state | 文件.pcm/文件.wav | pcm 16000 1 文件路径 | config | audio 任务号")
+                    raise ValueError(
+                        "用法：recognize image [--scheme 方案] [--question 提问] [--file 图片] | "
+                        "start|pause|resume|stop|cancel|state | 文件.pcm/文件.wav | pcm 16000 1 文件路径 | "
+                        "config | task 任务号 | audio 任务号"
+                    )
                 result = self.upload(filename)
             print("[recognition] " + json.dumps(result, ensure_ascii=False, indent=2), flush=True)
         except (ValueError, OSError, KeyError, TypeError, requests.RequestException) as error:
             # Network exceptions can contain credentials/URLs; never dump them.
             print("[recognition] " + self.format_error(error), flush=True)
+
+    @staticmethod
+    def _parse_image_command(argument):
+        import shlex
+
+        scheme_id = ""
+        question_parts = []
+        trigger = "manual"
+        file_path = ""
+        if not argument:
+            return {"scheme_id": "", "question": "", "trigger": "manual", "file": ""}
+        try:
+            # posix=False preserves Windows backslashes (e.g. C:\Users\a\photo.jpg).
+            raw_tokens = shlex.split(argument, posix=False)
+        except ValueError:
+            raw_tokens = argument.split()
+        tokens = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in raw_tokens
+        ]
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("--scheme", "-s"):
+                if idx + 1 >= len(tokens):
+                    raise ValueError("用法：recognize image [--scheme 方案ID] [--question 提问] [--file 图片路径] [--trigger manual|voice|scheduled|motion]")
+                scheme_id = tokens[idx + 1]
+                idx += 2
+            elif tok in ("--question", "-q"):
+                if idx + 1 >= len(tokens):
+                    raise ValueError("用法：recognize image --question \"想问的问题\"")
+                question_parts.append(tokens[idx + 1])
+                idx += 2
+            elif tok in ("--file", "-f"):
+                if idx + 1 >= len(tokens):
+                    raise ValueError("用法：recognize image --file \"图片路径\"")
+                file_path = tokens[idx + 1]
+                idx += 2
+            elif tok in ("--trigger", "-t"):
+                if idx + 1 >= len(tokens):
+                    raise ValueError("用法：recognize image --trigger manual|voice|scheduled|motion")
+                trigger = tokens[idx + 1]
+                idx += 2
+            else:
+                question_parts.append(tok)
+                idx += 1
+        return {
+            "scheme_id": scheme_id.strip(),
+            "question": " ".join(question_parts).strip(),
+            "trigger": trigger.strip() or "manual",
+            "file": file_path.strip(),
+        }
+
+    @staticmethod
+    def _parse_audio_command(argument):
+        import shlex
+
+        scheme_id = ""
+        file_parts = []
+        if not argument:
+            raise ValueError('用法：recognize audio submit [--scheme 方案ID] --file "音频路径" | recognize audio state | recognize audio <任务号>')
+        try:
+            raw_tokens = shlex.split(argument, posix=False)
+        except ValueError:
+            raw_tokens = argument.split()
+        tokens = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in raw_tokens
+        ]
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("--scheme", "-s"):
+                if idx + 1 >= len(tokens):
+                    raise ValueError('用法：recognize audio submit [--scheme 方案ID] --file "音频路径"')
+                scheme_id = tokens[idx + 1]
+                idx += 2
+            elif tok in ("--file", "-f"):
+                if idx + 1 >= len(tokens):
+                    raise ValueError('用法：recognize audio submit [--scheme 方案ID] --file "音频路径"')
+                file_parts.append(tokens[idx + 1])
+                idx += 2
+            else:
+                file_parts.append(tok)
+                idx += 1
+        file_path = " ".join(file_parts).strip()
+        if not file_path:
+            raise ValueError('用法：recognize audio submit [--scheme 方案ID] --file "音频路径"')
+        return {"scheme_id": scheme_id.strip(), "file": file_path}

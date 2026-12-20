@@ -250,9 +250,12 @@ class DeviceRtcRuntime:
             lambda: self.arbiter.current in (None, SessionKind.ROOM) and self.arbiter.pending is None)
         adapters[SessionKind.ROOM] = SessionAdapter(self.room.start_service, self.room.stop_service)
         from audio_recognition import AudioRecognition
+        from audio_recognition_runner import AudioRecognizer
+        from image_recognition import ImageRecognizer
         from recognition_recorder import RecognitionRecorder
+        rec_dir = os.path.join(config.down_media_dir, config.device_id)
         self.recognition = AudioRecognition(config.recognition_server, config.mqtt_token,
-                                            os.path.join(config.down_media_dir, config.device_id), device_id=config.device_id,
+                                            rec_dir, device_id=config.device_id,
                                             capture=None if config.file_media else self._capture_recognition)
         self.recognition_recorder = RecognitionRecorder(
             self.recognition,
@@ -262,6 +265,23 @@ class DeviceRtcRuntime:
             on_state=lambda state: emit(recorder=state),
         )
         self.recognition.recorder = self.recognition_recorder
+        self.audio_recognizer = AudioRecognizer(
+            self.recognition,
+            file_media=config.file_media,
+            acquire_lease=self._acquire_recognition_lease,
+            release_lease=self._release_recognition_lease,
+            on_state=lambda state: emit(audio_recognition=state),
+        )
+        self.recognition.audio_recognizer = self.audio_recognizer
+        self.image_recognizer = ImageRecognizer(
+            self.recognition,
+            video_source=config.up_video_file,
+            video_format=config.up_video_format,
+            acquire_lease=self._acquire_image_recognition_lease,
+            release_lease=self._release_recognition_lease,
+            on_state=lambda state: emit(image_recognition=state),
+        )
+        self.recognition.image_recognizer = self.image_recognizer
         self.recognition_playback = None
         if not config.file_media and platform.system() == "Windows":
             from recognition_playback import RecognitionPlayback
@@ -318,14 +338,22 @@ class DeviceRtcRuntime:
         finally:
             self.arbiter.finish(SessionKind.RECOGNITION, lease.generation)
 
-    def _acquire_recognition_lease(self):
+    def _acquire_recognition_session_lease(self, action_label: str):
         from session_arbiter import SessionConflict
         try:
             lease = self.arbiter.begin(SessionKind.RECOGNITION, lambda: None,
                                        allow_room_preemption=False)
         except SessionConflict:
-            raise ValueError("通话、多人对讲或来电处理中，请结束后再录音识别") from None
+            if self.arbiter.current == SessionKind.RECOGNITION:
+                raise ValueError(f"AI 录音或语音播放进行中，请结束后再{action_label}") from None
+            raise ValueError(f"通话、多人对讲或来电处理中，请结束后再{action_label}") from None
         return lease, self._recognition_cancel
+
+    def _acquire_recognition_lease(self):
+        return self._acquire_recognition_session_lease("录音识别")
+
+    def _acquire_image_recognition_lease(self):
+        return self._acquire_recognition_session_lease("拍照识图")
 
     def _release_recognition_lease(self, lease):
         self.arbiter.finish(SessionKind.RECOGNITION, lease.generation)
@@ -393,11 +421,23 @@ class DeviceRtcRuntime:
             self._shutdown = True
 
         first_error = None
+        if getattr(self, "audio_recognizer", None) is not None:
+            try:
+                self.audio_recognizer.shutdown()
+            except BaseException as exc:
+                first_error = exc
+        if getattr(self, "image_recognizer", None) is not None:
+            try:
+                self.image_recognizer.shutdown()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
         if getattr(self, "recognition_recorder", None) is not None:
             try:
                 self.recognition_recorder.shutdown()
             except BaseException as exc:
-                first_error = exc
+                if first_error is None:
+                    first_error = exc
         if self.recognition_playback is not None:
             self.recognition_playback.close()
         try:

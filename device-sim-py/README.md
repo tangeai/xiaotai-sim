@@ -145,12 +145,19 @@ AI、微信 VoIP、设备互呼和多人对讲占用同一套会话资源。前�
 
 ### AI 音频识别与 AI 录音笔
 
-先在设备页为该设备开启 AI 识别并选择已发布的识别类型，再使用桌面窗口的「AI 录音笔」（或设备菜单中的「AI 录音笔」）点击「开始」「暂停 / 继续」「停止」进行录音，停止后自动上报语音识别。单次上传上限为 5 MiB（同时受设备配置限制），达到上限后会自动停止并上报识别；服务未开启时不会启动录音。
+先在设备页为该设备开启 AI 识别并选择已发布的音频类型（声音检测 `audio_direct` 或 AI 会议纪要 `audio_asr_llm`）：
 
-也可直接运行以下设备命令。
+- **AI 音频识别页（统一入口）**：点击桌面窗口右侧「AI 音频识别」（或设备菜单中的「AI 音频识别」），查看当前设备全部音频方案的生效状态、格式/大小/时长上限与月额度，可切换「本地音频文件」或「麦克风录音」（Windows / macOS 外设模式支持麦克风；Linux 与 `--file-media` 请选本地文件）后点击「开始识别」。本地文件若不符合目标流水线的采样率/封装要求，会自动调用本机 WAV 重采样、PyAV 或 `ffmpeg` 转码后上传，受理后自动显示任务号并通过 MQTT 与轮询等待并展示文字摘要、异常提醒、语音状态及会议纪要转写/总结进度。
+- **AI 录音笔页**：点击「AI 录音笔」使用「开始」「暂停 / 继续」「停止」进行长录音，停止后自动上报识别（单次上传上限 5 MiB）。
+
+也可直接运行以下设备命令：
 
 ```text
 recognize config
+recognize audio state
+recognize audio submit --file "sample.wav"
+recognize audio submit --scheme meeting_01 --file "meeting.ogg"
+recognize task <任务号>
 recognize start
 recognize pause
 recognize resume
@@ -162,6 +169,28 @@ recognize audio <任务号>
 ```
 
 WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，具体时长和大小以设备配置为准。Windows 外设模式可用 `recognize record` 录制约十秒。重复上传会创建新任务。下载的识别语音保存在 `received/<device_id>/recognition/`，可用 `--down-media-dir` 更改接收目录。[设备音频识别](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-recognition.md)
+
+### AI 识图
+
+先在管理后台配置 AI 识图的视觉模型 Key 与私有对象存储并启用识图方案，再在设备页开启 AI 识别并选择至少一个 AI 识图方案（默认预置「通用看图（默认）」）。
+
+- **桌面窗口**：点击右侧「AI 识图」（或设备菜单中的「AI 识图」），可选择识图方案并输入可选提问，点击「拍照识图」从当前摄像头或测试视频文件采集一帧压缩为合规 JPEG 后提交；也可点击「选图识图」上传本地图片。受理后自动显示任务号并等待/轮询异步结果，展示摘要（`summary`）、口语播报（`speech_text`）、标签与安全警告（`alarm`）。
+- **设备命令 / 终端模式**：
+
+```text
+recognize image-state
+recognize image
+recognize image --scheme image-general --question "画面里有什么？" --trigger manual
+recognize image --file "photo.jpg" --question "这是什么物品？"
+recognize snap "帮我看看桌面上有什么"
+recognize task <任务号>
+```
+
+`--trigger` 支持 `manual`（默认）、`voice`、`scheduled`、`motion`。上传前通过 `POST /v1/recognition/device/negotiate` 获取方案清单与图片上传限制，自动按单图字节和像素边界缩放压缩并剥离 EXIF，提交后同时监听 MQTT `recognition_result` 与轮询 `GET /v1/recognition/requests/<任务号>`（默认等待 200 秒，超时后可用 `recognize task <任务号>` 补查）。
+
+- **临时预览图**：桌面预览缩略图仅保存在进程临时目录中，退出模拟器时自动删除，不会长期留存在 `received/` 目录。
+- **摄像头占用**：硬件摄像头拍照时短暂占用识别会话并在上传前立即释放；通话、来电或 AI 录音进行中请结束后再拍照识图。
+- **安全边界**：AI 识图与安全警告仅供参考，不能替代烟雾报警器等专业安防设备。当前仅 Python 模拟器实现 AI 识别，`device-sim-c` 暂不包含识别能力。完整协议见 [AI 识图接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-recognition.md#场景三ai-识图image_batch_llm)。
 
 ## 故障排查
 

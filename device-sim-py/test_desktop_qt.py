@@ -211,9 +211,15 @@ class QtDesktopTests(unittest.TestCase):
             right_panel = window.findChild(QObject, "rightPanel")
             logs = window.findChild(QObject, "logSection")
             log_view = window.findChild(QObject, "logView")
-            for name in ("openDevicesButton", "primaryButton", "endButton", "roomButton", "wechatButton",
-                         "callButton", "menuButton", "audioControl", "videoControl", "applyVoipCodec",
-                         "commandField", "sendCommandButton"):
+            checked_names = [
+                "openDevicesButton", "primaryButton", "endButton", "roomButton", "wechatButton",
+                "callButton", "menuButton", "recorderButton", "audioRecognitionButton",
+                "imageRecognitionButton", "audioControl", "videoControl", "applyVoipCodec",
+                "commandField", "sendCommandButton",
+            ]
+            if device.supportsLuaApps:
+                checked_names.append("appsButton")
+            for name in checked_names:
                 with self.subTest(name=name):
                     control = window.findChild(QObject, name)
                     self.assertTrue(control.property("visible"))
@@ -221,6 +227,7 @@ class QtDesktopTests(unittest.TestCase):
                     self.assertLessEqual(bottom(control), bottom(controls) + 1)
             self.assertLessEqual(bottom(controls), top(logs))
             self.assertTrue(log_view.property("visible"))
+            self.assertGreaterEqual(log_view.height(), 60)
             self.assertLessEqual(bottom(log_view), bottom(right_panel))
             self.assertLessEqual(bottom(right_panel), window.height())
         finally:
@@ -507,6 +514,195 @@ class QtDesktopTests(unittest.TestCase):
                 self.assertTrue(control("pairingDigits").property("visible"))
                 self.assertGreater(device.state["remaining"], 0)
                 self.assertFalse(device.state["online"])
+
+                window.close()
+                self.wait_until(lambda: device._process.state() == QProcess.ProcessState.NotRunning)
+            finally:
+                del window, engine
+                device.dispose()
+
+    def test_image_recognition_button_and_result_display(self):
+        from PySide6.QtCore import QObject, QPointF, QProcess, Qt
+        from PySide6.QtTest import QTest
+
+        from desktop_ui import DeviceController, _open_window
+
+        device = DeviceController(["--file-media"], "zh")
+        engine = _open_window(device)
+        window = engine.rootObjects()[0]
+
+        def control(name):
+            item = window.findChild(QObject, name)
+            self.assertIsNotNone(item, name)
+            return item
+
+        def center(item):
+            return item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+
+        with patch("desktop_ui._worker_command",
+                   return_value=[sys.executable, "-u", "-c", WORKER, "online"]):
+            try:
+                device.start()
+                self.wait_until(lambda: device.state["online"])
+                device._event({"media": {"audio": "audio.g711a", "video": "video.h264"}})
+                self.wait_until(lambda: device.state["hasVideo"])
+
+                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(control("imageRecognitionButton")))
+                self.wait_until(lambda: device.state["page"] == "image_recognition")
+                self.wait_until(lambda: "recognize image-state" in device.logs)
+
+                device._event({
+                    "image_recognition": {
+                        "status": "idle",
+                        "service_enabled": True,
+                        "service_reason": "",
+                        "schemes": [
+                            {"scheme_id": "image-general", "name": "通用看图（默认）", "scheme_version": 1},
+                            {"scheme_id": "image-wiki", "name": "识物百科", "scheme_version": 1},
+                        ],
+                        "selected_scheme_id": "image-general",
+                        "max_file_bytes": 4 << 20,
+                    }
+                })
+                snap_btn = control("snapRecognizeButton")
+                self.wait_until(lambda: snap_btn.property("enabled"))
+                control("imageQuestionField").setProperty("text", "桌上有什么？")
+                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(snap_btn))
+                self.wait_until(lambda: "recognize image-json " in device.logs and "桌上有什么？" in device.logs)
+
+                device._event({
+                    "image_recognition": {
+                        "status": "idle",
+                        "service_enabled": True,
+                        "service_reason": "",
+                        "schemes": [{"scheme_id": "image-general", "name": "通用看图（默认）", "scheme_version": 1}],
+                        "selected_scheme_id": "image-general",
+                        "request_id": "sim_img_qt_01",
+                        "public_id": "pub_qt_01",
+                        "task_status": "succeeded",
+                        "summary": "书桌上放着一杯水和笔记本",
+                        "speech_text": "书桌上有一杯水和一本笔记本。",
+                        "alarm": {"level": "warning", "type": "water", "reason": "水杯靠近电脑", "confidence": 0.78},
+                        "labels": ["书桌", "水杯"],
+                        "feedback": "AI 识图完成",
+                    }
+                })
+                self.wait_until(lambda: "书桌上放着一杯水" in control("imageRecSummaryLabel").property("text"))
+                self.assertIn("书桌上有一杯水", control("imageRecSpeechLabel").property("text"))
+                self.assertTrue(control("imageRecAlarmBanner").property("visible"))
+                self.assertIn("sim_img_qt_01", control("imageRecTaskIdLabel").property("text"))
+
+                window.close()
+                self.wait_until(lambda: device._process.state() == QProcess.ProcessState.NotRunning)
+            finally:
+                del window, engine
+                device.dispose()
+
+    def test_audio_recognition_button_and_result_display(self):
+        from PySide6.QtCore import QObject, QPointF, QProcess, Qt, QUrl
+        from PySide6.QtTest import QTest
+
+        from desktop_ui import DeviceController, _open_window
+
+        device = DeviceController(["--file-media"], "zh")
+        engine = _open_window(device)
+        window = engine.rootObjects()[0]
+
+        def control(name):
+            item = window.findChild(QObject, name)
+            self.assertIsNotNone(item, name)
+            return item
+
+        def center(item):
+            return item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+
+        with patch("desktop_ui._worker_command",
+                   return_value=[sys.executable, "-u", "-c", WORKER, "online"]):
+            try:
+                device.start()
+                self.wait_until(lambda: device.state["online"])
+
+                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(control("audioRecognitionButton")))
+                self.wait_until(lambda: device.state["page"] == "audio_recognition")
+                self.wait_until(lambda: "recognize audio-state" in device.logs)
+
+                device._event({
+                    "audio_recognition": {
+                        "status": "idle",
+                        "service_enabled": True,
+                        "service_reason": "",
+                        "quota_text": "本月次数 3/100 · 会议时长 120/36000s",
+                        "options": [
+                            {
+                                "option_id": "audio_direct",
+                                "pipeline": "audio_direct",
+                                "scheme_id": "",
+                                "name": "声音检测（哭声检测）",
+                                "effective_enabled": True,
+                                "reason": "",
+                                "limits_label": "WAV/PCM · ≤ 5.00 MB · 1–60s",
+                            },
+                            {
+                                "option_id": "audio_asr_llm:meeting_01",
+                                "pipeline": "audio_asr_llm",
+                                "scheme_id": "meeting_01",
+                                "name": "AI 会议纪要",
+                                "effective_enabled": True,
+                                "reason": "",
+                                "limits_label": "Ogg Opus ≤ 8.00 MB / WAV ≤ 24.00 MB",
+                            },
+                        ],
+                        "selected_option_id": "audio_direct",
+                        "mic_supported": False,
+                        "mic_reason": "当前为模拟文件模式",
+                    }
+                })
+                submit_btn = control("submitAudioRecButton")
+                self.wait_until(lambda: submit_btn.property("enabled"))
+                self.assertIn("3/100", control("audioRecQuotaLabel").property("text"))
+
+                sample_path = str(self.data_dir / "sample.wav")
+                device.selectAudioFile(QUrl.fromLocalFile(sample_path))
+                self.wait_until(lambda: control("audioSelectedFileLabel").property("text") == "sample.wav")
+                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(submit_btn))
+                self.wait_until(lambda: "recognize audio-json " in device.logs and "sample.wav" in device.logs)
+
+                device._event({
+                    "audio_recognition": {
+                        "status": "idle",
+                        "service_enabled": True,
+                        "service_reason": "",
+                        "quota_text": "本月次数 4/100 · 会议时长 120/36000s",
+                        "options": [
+                            {
+                                "option_id": "audio_direct",
+                                "pipeline": "audio_direct",
+                                "scheme_id": "",
+                                "name": "声音检测（哭声检测）",
+                                "effective_enabled": True,
+                                "reason": "",
+                                "limits_label": "WAV/PCM · ≤ 5.00 MB · 1–60s",
+                            }
+                        ],
+                        "selected_option_id": "audio_direct",
+                        "request_id": "sim_aud_qt_01",
+                        "public_id": "pub_aud_qt_01",
+                        "pipeline": "audio_direct",
+                        "task_status": "succeeded",
+                        "audio_info": "WAV · 2.0s · 64.0 KB",
+                        "summary": "检测到持续婴儿哭声，建议及时查看",
+                        "alarm_active": True,
+                        "alarm_text": "触发声音异常提醒：婴儿哭声检测",
+                        "speech_status": "ready",
+                        "speech_hint": "合成语音已就绪（可执行 recognize audio sim_aud_qt_01 下载）",
+                        "labels": ["哭声"],
+                        "feedback": "AI 音频识别完成",
+                    }
+                })
+                self.wait_until(lambda: "婴儿哭声" in control("audioRecSummaryLabel").property("text"))
+                self.assertTrue(control("audioRecAlarmBanner").property("visible"))
+                self.assertIn("sim_aud_qt_01", control("audioRecTaskIdLabel").property("text"))
+                self.assertIn("合成语音已就绪", control("audioRecSpeechLabel").property("text"))
 
                 window.close()
                 self.wait_until(lambda: device._process.state() == QProcess.ProcessState.NotRunning)
