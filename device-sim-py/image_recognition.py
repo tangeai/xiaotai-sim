@@ -891,7 +891,23 @@ class ImageRecognizer:
 
         max_file_bytes = int(limits.get("max_file_bytes", DEFAULT_IMAGE_FILE_BYTES))
         max_batch_files = int(limits.get("max_batch_files", DEFAULT_IMAGE_BATCH_FILES))
-        effective_scheme = scheme_id.strip() or self._pick_default_scheme(schemes, self._selected_scheme_id)
+        if limits.get("accepts_jpeg") is False:
+            message = "当前 AI 识图方案不接受 JPEG 图片格式，请检查服务端方案配置"
+            self._fail_to_idle(message, service_enabled=False, service_reason=message)
+            raise ValueError(message)
+
+        requested_scheme = scheme_id.strip()
+        valid_scheme_ids = [s.get("scheme_id", "") for s in schemes if isinstance(s, dict) and s.get("scheme_id")]
+        if requested_scheme and valid_scheme_ids and requested_scheme not in valid_scheme_ids:
+            fallback_scheme = self._pick_default_scheme(schemes, "")
+            with self._lock:
+                self._schemes = schemes
+                self._selected_scheme_id = fallback_scheme
+            message = f"所选 AI 识图方案不可用（{requested_scheme}），请刷新方案列表后重选"
+            self._fail_to_idle(message, service_enabled=True, service_reason="")
+            raise ValueError(message)
+
+        effective_scheme = requested_scheme or self._pick_default_scheme(schemes, self._selected_scheme_id)
 
         with self._lock:
             self._service_enabled = True

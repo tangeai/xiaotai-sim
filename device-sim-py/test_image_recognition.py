@@ -107,6 +107,7 @@ class _FakeRecognitionServer:
             {"scheme_id": "image-general", "scheme_version": 1, "name": "通用看图（默认）"},
             {"scheme_id": "image-wiki", "scheme_version": 1, "name": "识物百科"},
         ]
+        self.accepted_containers = ["jpeg"]
         self.terminal_mode = "succeeded"  # "succeeded" | "partial_failed" | "stay_processing"
         self.tasks: dict[str, dict] = {}
         self._server = None
@@ -162,11 +163,12 @@ class _FakeRecognitionServer:
                                     "schemes": parent.schemes,
                                     "accepted_images": [
                                         {
-                                            "container": "jpeg",
+                                            "container": c,
                                             "max_file_bytes": parent.max_file_bytes,
                                             "max_batch_files": 9,
                                             "max_batch_bytes": 24 << 20,
                                         }
+                                        for c in parent.accepted_containers
                                     ],
                                 }
                             },
@@ -273,11 +275,12 @@ class _FakeRecognitionServer:
                                     "schemes": parent.schemes if parent.effective_enabled else [],
                                     "accepted_images": [
                                         {
-                                            "container": "jpeg",
+                                            "container": c,
                                             "max_file_bytes": parent.max_file_bytes,
                                             "max_batch_files": 9,
                                             "max_batch_bytes": 24 << 20,
                                         }
+                                        for c in parent.accepted_containers
                                     ],
                                 }
                             },
@@ -499,6 +502,25 @@ class ImageRecognitionProtocolUnitTests(unittest.TestCase):
             image_path="",
         )
 
+        # Windows unquoted and quoted backslash paths must stay intact.
+        fake_img.reset_mock()
+        client.command(r"image --file C:\Users\alice\photo.jpg --question 桌上有啥")
+        fake_img.submit_async.assert_called_once_with(
+            scheme_id="",
+            question="桌上有啥",
+            trigger="manual",
+            image_path=r"C:\Users\alice\photo.jpg",
+        )
+
+        fake_img.reset_mock()
+        client.command(r'image --file "C:\Users\alice\my photos\desk 01.jpg" --scheme image-general')
+        fake_img.submit_async.assert_called_once_with(
+            scheme_id="image-general",
+            question="",
+            trigger="manual",
+            image_path=r"C:\Users\alice\my photos\desk 01.jpg",
+        )
+
     def test_format_image_result_text_includes_summary_speech_and_alarm(self):
         parsed = extract_image_result({
             "request_id": "sim_img_123",
@@ -715,6 +737,34 @@ class ImageRecognitionIntegrationTests(unittest.TestCase):
             self.assertIn("采集或解码图片失败", msg)
             self.assertNotIn("语音文件保存失败", msg)
             self.assertNotIn("响应格式不正确", msg)
+
+    def test_rejects_scheme_without_jpeg_and_disabled_scheme_locally(self):
+        client = AudioRecognition(self.base_url, self.fake_server.token, self.tmp.name, device_id="DEV_TEST_01")
+        frame = Image.new("RGB", (64, 64), (10, 20, 30))
+
+        # S-1: Server only accepts PNG/WebP -> fail clearly before capture/upload.
+        self.fake_server.accepted_containers = ["png", "webp"]
+        recognizer = ImageRecognizer(
+            client,
+            capture_frame=lambda max_bytes: encode_compliant_jpeg(frame, max_bytes=max_bytes),
+            poll_interval=0.02,
+            wait_timeout=2.0,
+        )
+        self.addCleanup(recognizer.shutdown)
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError) as ctx:
+                recognizer.submit_sync()
+        self.assertIn("JPEG", str(ctx.exception))
+        self.assertEqual(len(self.fake_server.upload_records), 0)
+
+        # S-2: Selected scheme no longer enabled -> fail clearly and reset to default.
+        self.fake_server.accepted_containers = ["jpeg"]
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError) as ctx:
+                recognizer.submit_sync(scheme_id="removed-scheme")
+        self.assertIn("不可用", str(ctx.exception))
+        self.assertEqual(recognizer.snapshot()["selected_scheme_id"], "image-general")
+        self.assertEqual(len(self.fake_server.upload_records), 0)
 
 
 if __name__ == "__main__":

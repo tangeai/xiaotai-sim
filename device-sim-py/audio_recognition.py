@@ -286,6 +286,7 @@ class AudioRecognition:
                 })
 
         accepted = [a for a in (img.get("accepted_images") or ()) if isinstance(a, dict)]
+        containers = [str(a.get("container", "")).lower() for a in accepted if a.get("container")]
         jpeg_spec = next((a for a in accepted if str(a.get("container", "")).lower() == "jpeg"), None)
         chosen = jpeg_spec or (accepted[0] if accepted else {})
         max_file_bytes = chosen.get("max_file_bytes")
@@ -302,7 +303,8 @@ class AudioRecognition:
             "max_file_bytes": min(max_file_bytes, HARD_MAX_IMAGE_FILE_BYTES),
             "max_batch_files": min(max_batch_files, HARD_MAX_IMAGE_BATCH_FILES),
             "max_batch_bytes": min(max_batch_bytes, DEFAULT_IMAGE_BATCH_BYTES),
-            "containers": [str(a.get("container", "")).lower() for a in accepted if a.get("container")] or ["jpeg"],
+            "containers": containers or ["jpeg"],
+            "accepts_jpeg": (not containers) or ("jpeg" in containers),
         }
         return bool(img.get("effective_enabled")), int(revision or 0), schemes, limits
 
@@ -737,9 +739,14 @@ class AudioRecognition:
         if not argument:
             return {"scheme_id": "", "question": "", "trigger": "manual", "file": ""}
         try:
-            tokens = shlex.split(argument)
+            # posix=False preserves Windows backslashes (e.g. C:\Users\a\photo.jpg).
+            raw_tokens = shlex.split(argument, posix=False)
         except ValueError:
-            tokens = argument.split()
+            raw_tokens = argument.split()
+        tokens = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in raw_tokens
+        ]
         idx = 0
         while idx < len(tokens):
             tok = tokens[idx]
