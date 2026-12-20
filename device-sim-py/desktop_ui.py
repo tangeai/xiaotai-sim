@@ -101,6 +101,17 @@ class DeviceController(QObject):
                            recorderServiceChecked=False, recorderServiceReason="",
                            recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
                            recorderFeedback="", recorderLevels=[],
+                           imageRecState="idle", imageRecServiceChecked=False,
+                           imageRecServiceEnabled=False, imageRecServiceReason="",
+                           imageRecSchemes=[], imageRecSchemeId="",
+                           imageRecMaxBytes=4 << 20, imageRecRequestId="",
+                           imageRecPublicId="", imageRecTaskStatus="",
+                           imageRecSummary="", imageRecSpeechText="",
+                           imageRecAlarmLevel="", imageRecAlarmType="",
+                           imageRecAlarmReason="", imageRecAlarmConfidence=0.0,
+                           imageRecAlarmDowngraded=False, imageRecLabels=[],
+                           imageRecFallbackText="", imageRecImageInfo="",
+                           imageRecPreview="", imageRecFeedback="",
                            luaRunning=False, luaLoading=False, luaAppName="",
                            luaFrame="", luaError="",
                            callRole="", callConnected=False, aiState=0,
@@ -249,6 +260,17 @@ class DeviceController(QObject):
                   recorderServiceChecked=False, recorderServiceReason="",
                   recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
                   recorderFeedback="", recorderLevels=[],
+                  imageRecState="idle", imageRecServiceChecked=False,
+                  imageRecServiceEnabled=False, imageRecServiceReason="",
+                  imageRecSchemes=[], imageRecSchemeId="",
+                  imageRecMaxBytes=4 << 20, imageRecRequestId="",
+                  imageRecPublicId="", imageRecTaskStatus="",
+                  imageRecSummary="", imageRecSpeechText="",
+                  imageRecAlarmLevel="", imageRecAlarmType="",
+                  imageRecAlarmReason="", imageRecAlarmConfidence=0.0,
+                  imageRecAlarmDowngraded=False, imageRecLabels=[],
+                  imageRecFallbackText="", imageRecImageInfo="",
+                  imageRecPreview="", imageRecFeedback="",
                   status=self.tr("等待绑定" if rebinding else "正在启动"))
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert(WORKER_ENV, "1")
@@ -324,6 +346,17 @@ class DeviceController(QObject):
                       recorderServiceChecked=False, recorderServiceReason="",
                       recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
                       recorderFeedback="", recorderLevels=[],
+                      imageRecState="idle", imageRecServiceChecked=False,
+                      imageRecServiceEnabled=False, imageRecServiceReason="",
+                      imageRecSchemes=[], imageRecSchemeId="",
+                      imageRecMaxBytes=4 << 20, imageRecRequestId="",
+                      imageRecPublicId="", imageRecTaskStatus="",
+                      imageRecSummary="", imageRecSpeechText="",
+                      imageRecAlarmLevel="", imageRecAlarmType="",
+                      imageRecAlarmReason="", imageRecAlarmConfidence=0.0,
+                      imageRecAlarmDowngraded=False, imageRecLabels=[],
+                      imageRecFallbackText="", imageRecImageInfo="",
+                      imageRecPreview="", imageRecFeedback="",
                       status=self.tr("启动或运行失败" if exit_code else "设备已停止"))
 
     def _restart_worker(self):
@@ -632,6 +665,43 @@ class DeviceController(QObject):
     def recorderStop(self):
         self.send("recognize stop")
 
+    @Slot()
+    def showImageRecognition(self):
+        if self._state["online"]:
+            self.home()
+            self._set(page="image_recognition")
+            self.send("recognize image-state")
+
+    @Slot()
+    def refreshImageRecognitionConfig(self):
+        self.send("recognize image-state")
+
+    @Slot(str)
+    def selectImageScheme(self, scheme_id):
+        self._set(imageRecSchemeId=str(scheme_id or ""))
+
+    @Slot(str, str)
+    def submitImageRecognition(self, scheme_id, question):
+        payload = {
+            "scheme_id": str(scheme_id or self._state["imageRecSchemeId"] or ""),
+            "question": str(question or "").replace("\r", " ").replace("\n", " ").strip(),
+            "trigger": "manual",
+        }
+        self.send("recognize image-json " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+    @Slot(str, str, QUrl)
+    def submitImageFileRecognition(self, scheme_id, question, file_url):
+        path = file_url.toLocalFile() if isinstance(file_url, QUrl) else str(file_url or "")
+        if not path:
+            return
+        payload = {
+            "scheme_id": str(scheme_id or self._state["imageRecSchemeId"] or ""),
+            "question": str(question or "").replace("\r", " ").replace("\n", " ").strip(),
+            "trigger": "manual",
+            "file": path,
+        }
+        self.send("recognize image-json " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
     @Slot(str)
     def roomOperation(self, command):
         self._set(roomFeedback=self.tr("正在处理…" if self.send(command) else "设备尚未连接。"))
@@ -792,6 +862,16 @@ class DeviceController(QObject):
                       remaining=-1, recorderState="idle", recorderServiceChecked=False,
                       recorderServiceEnabled=False, recorderServiceReason="",
                       recorderBytes=0, recorderDuration=0.0, recorderFeedback="", recorderLevels=[],
+                      imageRecState="idle", imageRecServiceChecked=False,
+                      imageRecServiceEnabled=False, imageRecServiceReason="",
+                      imageRecSchemes=[], imageRecSchemeId="",
+                      imageRecRequestId="", imageRecPublicId="", imageRecTaskStatus="",
+                      imageRecSummary="", imageRecSpeechText="",
+                      imageRecAlarmLevel="", imageRecAlarmType="",
+                      imageRecAlarmReason="", imageRecAlarmConfidence=0.0,
+                      imageRecAlarmDowngraded=False, imageRecLabels=[],
+                      imageRecFallbackText="", imageRecImageInfo="",
+                      imageRecPreview="", imageRecFeedback="",
                       status=self.tr("正在连接" if stage == "complete" else "等待绑定"))
             if data.get("rebind"):
                 self._restart_pending = True
@@ -827,7 +907,7 @@ class DeviceController(QObject):
                 self._talking = False
                 self._set_ringing("")
                 self._update_ai_caption(None)
-                self._set(recorderState="idle")
+                self._set(recorderState="idle", imageRecState="idle")
         if "session" in data and not state["binding"]:
             pending, owner = data["session"]
             if pending and not state["luaRunning"]:
@@ -870,15 +950,58 @@ class DeviceController(QObject):
                 recorderFeedback=str(rec.get("feedback", "")),
                 recorderLevels=list(rec.get("levels") or ()),
             )
+        if "image_recognition" in data and isinstance(data["image_recognition"], dict):
+            img = data["image_recognition"]
+            enabled = img.get("service_enabled")
+            alarm = img.get("alarm") if isinstance(img.get("alarm"), dict) else {}
+            preview_path = str(img.get("preview_path") or "")
+            preview_seq = int(img.get("preview_seq") or 0)
+            preview_url = ""
+            if preview_path:
+                url = QUrl.fromLocalFile(preview_path).toString()
+                preview_url = f"{url}?v={preview_seq}" if preview_seq else url
+            schemes = [s for s in (img.get("schemes") or ()) if isinstance(s, dict)]
+            selected_scheme = str(img.get("selected_scheme_id") or "")
+            if not selected_scheme and state["imageRecSchemeId"]:
+                ids = {s.get("scheme_id") for s in schemes}
+                if state["imageRecSchemeId"] in ids:
+                    selected_scheme = state["imageRecSchemeId"]
+            self._set(
+                imageRecState=str(img.get("status", "idle")),
+                imageRecServiceChecked=enabled is not None,
+                imageRecServiceEnabled=bool(enabled),
+                imageRecServiceReason=str(img.get("service_reason", "")),
+                imageRecSchemes=schemes,
+                imageRecSchemeId=selected_scheme,
+                imageRecMaxBytes=max(1, int(img.get("max_file_bytes", 4 << 20))),
+                imageRecRequestId=str(img.get("request_id", "")),
+                imageRecPublicId=str(img.get("public_id", "")),
+                imageRecTaskStatus=str(img.get("task_status", "")),
+                imageRecSummary=str(img.get("summary", "")),
+                imageRecSpeechText=str(img.get("speech_text", "")),
+                imageRecAlarmLevel=str(alarm.get("level", "")),
+                imageRecAlarmType=str(alarm.get("type", "")),
+                imageRecAlarmReason=str(alarm.get("reason", "")),
+                imageRecAlarmConfidence=float(alarm.get("confidence") or 0.0),
+                imageRecAlarmDowngraded=bool(img.get("alarm_downgraded", False)),
+                imageRecLabels=list(img.get("labels") or ()),
+                imageRecFallbackText=str(img.get("fallback_text", "")),
+                imageRecImageInfo=str(img.get("image_info", "")),
+                imageRecPreview=preview_url,
+                imageRecFeedback=str(img.get("feedback", "")),
+            )
         if data.get("recognition_config_changed") and state["online"]:
             self.send("recognize state")
+            self.send("recognize image-state")
         if "recognition_result" in data and isinstance(data["recognition_result"], dict):
             res = data["recognition_result"]
             summary = res.get("summary", "")
-            if summary:
-                self._set(recorderFeedback=self.tr("识别结果：{summary}", summary=summary))
-            elif res.get("status") == "failed":
-                self._set(recorderFeedback=self.tr("识别失败，请查看设备日志"))
+            pipeline = res.get("pipeline", "")
+            if pipeline != "image_batch_llm":
+                if summary:
+                    self._set(recorderFeedback=self.tr("识别结果：{summary}", summary=summary))
+                elif res.get("status") == "failed":
+                    self._set(recorderFeedback=self.tr("识别失败，请查看设备日志"))
         if not state["binding"] and ("online" in data or (state["online"] and "session" in data)):
             message = ("等待重新连接" if not state["online"] else
                        INCOMING_CALLS.get(state["pending"], "来电") if state["pending"] else

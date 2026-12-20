@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls.Material
 import QtQuick.Layouts
+import QtQuick.Dialogs
 
 Rectangle {
     id: stage
@@ -81,7 +82,8 @@ Rectangle {
                                   stage.screenState.page === "menu" ? 2 :
                                   stage.screenState.page === "contacts" ? 3 :
                                   stage.screenState.page === "room" ? 4 :
-                                  stage.screenState.page === "recorder" ? 7 : 0
+                                  stage.screenState.page === "recorder" ? 7 :
+                                  stage.screenState.page === "image_recognition" ? 9 : 0
 
                     Item {
                         ColumnLayout {
@@ -283,6 +285,7 @@ Rectangle {
                             uniformCellWidths: true
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 对话"); onClicked: stage.device.primary() }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 录音笔"); objectName: "recorderMenuButton"; onClicked: stage.device.showRecorder() }
+                            ActionButton { Layout.fillWidth: true; text: stage.device.text("AI 识图"); objectName: "imageRecMenuButton"; onClicked: stage.device.showImageRecognition() }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("多人对讲"); onClicked: stage.device.showRoom() }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("呼叫设备"); onClicked: stage.device.showContacts("call") }
                             ActionButton { Layout.fillWidth: true; text: stage.device.text("呼叫微信"); onClicked: stage.device.showContacts("wxcall") }
@@ -997,6 +1000,310 @@ Rectangle {
                             }
                         }
                     }
+
+                    ColumnLayout {
+                        id: imageRecPage
+                        objectName: "imageRecognitionScreen"
+                        readonly property string imgState: stage.screenState.imageRecState || "idle"
+                        readonly property bool busy: imgState !== "idle"
+                        readonly property bool checked: !!stage.screenState.imageRecServiceChecked
+                        readonly property bool serviceEnabled: !!stage.screenState.imageRecServiceEnabled
+                        readonly property var schemes: stage.screenState.imageRecSchemes || []
+                        readonly property string selectedSchemeId: stage.screenState.imageRecSchemeId || ""
+                        readonly property string alarmLevel: stage.screenState.imageRecAlarmLevel || ""
+                        readonly property string alarmType: stage.screenState.imageRecAlarmType || ""
+                        readonly property string alarmReason: stage.screenState.imageRecAlarmReason || ""
+                        readonly property real alarmConfidence: stage.screenState.imageRecAlarmConfidence || 0
+                        readonly property bool hasAlarmBadge: !!alarmLevel && alarmLevel !== "none"
+                        spacing: 6
+
+                        function schemeIndex(targetId) {
+                            for (var i = 0; i < schemes.length; i++) {
+                                if (schemes[i].scheme_id === targetId)
+                                    return i;
+                            }
+                            return schemes.length > 0 ? 0 : -1;
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                Layout.fillWidth: true
+                                text: stage.device.text("AI 识图")
+                                color: "#e4faed"
+                                font.pixelSize: 18
+                            }
+                            ActionButton {
+                                objectName: "imageRecRefreshButton"
+                                visible: !imageRecPage.busy
+                                enabled: stage.screenState.online
+                                text: stage.device.text("刷新")
+                                onClicked: stage.device.refreshImageRecognitionConfig()
+                            }
+                            ActionButton {
+                                text: stage.device.text("返回")
+                                onClicked: stage.device.home()
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            Rectangle {
+                                width: 8
+                                height: 8
+                                radius: 4
+                                color: imageRecPage.busy ? "#89c9f5" :
+                                       imageRecPage.serviceEnabled ? "#9ed9b6" : "#809185"
+                            }
+                            Label {
+                                objectName: "imageRecStatusLabel"
+                                Layout.fillWidth: true
+                                text: stage.device.text(
+                                    imageRecPage.imgState === "capturing" ? "正在采集画面…" :
+                                    imageRecPage.imgState === "uploading" ? "正在上传图片…" :
+                                    imageRecPage.imgState === "waiting" ? "等待 AI 识图结果…" :
+                                    !imageRecPage.checked ? "正在检查服务状态…" :
+                                    imageRecPage.serviceEnabled ? "服务已开启，可拍照识图" : "AI 识图服务未开启"
+                                )
+                                color: "#d7eee0"
+                                font.pixelSize: 12
+                                elide: Text.ElideRight
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            visible: imageRecPage.schemes.length > 0
+                            spacing: 6
+                            Label {
+                                text: stage.device.text("方案")
+                                color: "#a4c5b4"
+                                font.pixelSize: 12
+                            }
+                            ComboBox {
+                                id: schemeCombo
+                                objectName: "imageSchemeCombo"
+                                Layout.fillWidth: true
+                                implicitHeight: 32
+                                enabled: !imageRecPage.busy && imageRecPage.schemes.length > 0
+                                model: imageRecPage.schemes
+                                textRole: "name"
+                                valueRole: "scheme_id"
+                                currentIndex: imageRecPage.schemeIndex(imageRecPage.selectedSchemeId)
+                                onActivated: (idx) => {
+                                    if (idx >= 0 && idx < imageRecPage.schemes.length)
+                                        stage.device.selectImageScheme(imageRecPage.schemes[idx].scheme_id);
+                                }
+                            }
+                        }
+
+                        TextField {
+                            id: imageQuestionField
+                            objectName: "imageQuestionField"
+                            Layout.fillWidth: true
+                            implicitHeight: 34
+                            topPadding: 4
+                            bottomPadding: 4
+                            font.pixelSize: 12
+                            maximumLength: 500
+                            enabled: !imageRecPage.busy
+                            placeholderText: stage.device.text("可选：输入想问的问题（留空按方案分析）")
+                            onAccepted: {
+                                if (snapRecognizeButton.enabled)
+                                    snapRecognizeButton.clicked();
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.minimumHeight: 110
+                            radius: 12
+                            color: "#091712"
+                            border.color: imageRecPage.busy ? "#3b6b58" : "#224034"
+                            clip: true
+
+                            ScrollView {
+                                anchors.fill: parent
+                                anchors.margins: 8
+                                contentWidth: availableWidth
+                                clip: true
+
+                                ColumnLayout {
+                                    width: parent.width
+                                    spacing: 6
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        visible: !!stage.screenState.imageRecPreview || !!stage.screenState.imageRecRequestId
+                                        spacing: 8
+
+                                        Rectangle {
+                                            visible: !!stage.screenState.imageRecPreview
+                                            Layout.preferredWidth: 84
+                                            Layout.preferredHeight: 54
+                                            radius: 6
+                                            color: "#112820"
+                                            border.color: "#2b4d3f"
+                                            clip: true
+                                            Image {
+                                                objectName: "imageRecPreviewImage"
+                                                anchors.fill: parent
+                                                source: stage.screenState.imageRecPreview
+                                                fillMode: Image.PreserveAspectCrop
+                                                cache: false
+                                            }
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 2
+                                            Label {
+                                                objectName: "imageRecTaskIdLabel"
+                                                Layout.fillWidth: true
+                                                visible: !!stage.screenState.imageRecRequestId
+                                                text: stage.device.text("任务：{id}").replace("{id}", stage.screenState.imageRecRequestId)
+                                                textFormat: Text.PlainText
+                                                color: "#9ed9b6"
+                                                font.pixelSize: 11
+                                                elide: Text.ElideMiddle
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: !!stage.screenState.imageRecImageInfo
+                                                text: stage.screenState.imageRecImageInfo
+                                                textFormat: Text.PlainText
+                                                color: "#8eb19f"
+                                                font.pixelSize: 11
+                                            }
+                                            Label {
+                                                objectName: "imageRecTaskStatusLabel"
+                                                Layout.fillWidth: true
+                                                visible: !!stage.screenState.imageRecTaskStatus
+                                                text: stage.device.text("状态：{status}").replace("{status}", stage.screenState.imageRecTaskStatus)
+                                                textFormat: Text.PlainText
+                                                color: "#a4c5b4"
+                                                font.pixelSize: 11
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        objectName: "imageRecAlarmBanner"
+                                        visible: imageRecPage.hasAlarmBadge
+                                        Layout.fillWidth: true
+                                        radius: 8
+                                        color: imageRecPage.alarmLevel === "critical" ? "#4b1e1e" :
+                                               imageRecPage.alarmLevel === "warning" ? "#4a371b" : "#1c3645"
+                                        border.color: imageRecPage.alarmLevel === "critical" ? "#c95b5b" :
+                                                      imageRecPage.alarmLevel === "warning" ? "#d9a24c" : "#5da7cc"
+                                        implicitHeight: alarmLabel.implicitHeight + 10
+
+                                        Label {
+                                            id: alarmLabel
+                                            objectName: "imageRecAlarmLabel"
+                                            anchors.fill: parent
+                                            anchors.margins: 5
+                                            text: (imageRecPage.alarmLevel === "critical" ? stage.device.text("严重警告") :
+                                                   imageRecPage.alarmLevel === "warning" ? stage.device.text("警告") :
+                                                   stage.device.text("提示"))
+                                                  + (imageRecPage.alarmType ? " · " + imageRecPage.alarmType : "")
+                                                  + (imageRecPage.alarmConfidence > 0 ? " (" + Math.round(imageRecPage.alarmConfidence * 100) + "%)" : "")
+                                                  + (stage.screenState.imageRecAlarmDowngraded ? " · " + stage.device.text("已降级") : "")
+                                                  + (imageRecPage.alarmReason ? "\n" + imageRecPage.alarmReason : "")
+                                            textFormat: Text.PlainText
+                                            color: "#f7ecec"
+                                            font.pixelSize: 11
+                                            wrapMode: Text.WordWrap
+                                        }
+                                    }
+
+                                    Label {
+                                        objectName: "imageRecSummaryLabel"
+                                        Layout.fillWidth: true
+                                        visible: !!stage.screenState.imageRecSummary
+                                        text: stage.screenState.imageRecSummary
+                                        textFormat: Text.PlainText
+                                        color: "#eef9f1"
+                                        font.pixelSize: 13
+                                        font.weight: Font.DemiBold
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Label {
+                                        objectName: "imageRecSpeechLabel"
+                                        Layout.fillWidth: true
+                                        visible: !!stage.screenState.imageRecSpeechText
+                                        text: stage.device.text("播报：{text}").replace("{text}", stage.screenState.imageRecSpeechText)
+                                        textFormat: Text.PlainText
+                                        color: "#b6e5ca"
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Label {
+                                        objectName: "imageRecLabelsText"
+                                        Layout.fillWidth: true
+                                        visible: (stage.screenState.imageRecLabels || []).length > 0
+                                        text: stage.device.text("标签：{labels}").replace("{labels}", (stage.screenState.imageRecLabels || []).join("、"))
+                                        textFormat: Text.PlainText
+                                        color: "#8eb19f"
+                                        font.pixelSize: 11
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Label {
+                                        objectName: "imageRecFallbackLabel"
+                                        Layout.fillWidth: true
+                                        visible: !!stage.screenState.imageRecFallbackText
+                                        text: stage.screenState.imageRecFallbackText
+                                        textFormat: Text.PlainText
+                                        color: "#d7eee0"
+                                        font.pixelSize: 11
+                                        wrapMode: Text.WordWrap
+                                    }
+
+                                    Label {
+                                        objectName: "imageRecFeedback"
+                                        Layout.fillWidth: true
+                                        visible: !!text
+                                        text: stage.screenState.imageRecFeedback || stage.screenState.imageRecServiceReason || ""
+                                        textFormat: Text.PlainText
+                                        color: "#a4c5b4"
+                                        font.pixelSize: 11
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            ActionButton {
+                                id: snapRecognizeButton
+                                objectName: "snapRecognizeButton"
+                                Layout.fillWidth: true
+                                implicitHeight: 38
+                                highlighted: true
+                                enabled: stage.screenState.online && imageRecPage.serviceEnabled
+                                         && !imageRecPage.busy && stage.screenState.hasVideo
+                                text: stage.device.text(imageRecPage.busy ? "正在识图…" : "拍照识图")
+                                onClicked: stage.device.submitImageRecognition(
+                                    imageRecPage.selectedSchemeId,
+                                    imageQuestionField.text
+                                )
+                            }
+                            ActionButton {
+                                objectName: "chooseImageButton"
+                                implicitHeight: 38
+                                enabled: stage.screenState.online && imageRecPage.serviceEnabled && !imageRecPage.busy
+                                text: stage.device.text("选图识图")
+                                onClicked: imageFileDialog.open()
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1010,6 +1317,17 @@ Rectangle {
             font.pixelSize: 11
             font.letterSpacing: 4
         }
+    }
+
+    FileDialog {
+        id: imageFileDialog
+        title: stage.device.text("选择要识别的图片")
+        nameFilters: [stage.device.text("图片文件 (*.jpg *.jpeg *.png *.webp)")]
+        onAccepted: stage.device.submitImageFileRecognition(
+            stage.screenState.imageRecSchemeId || "",
+            imageQuestionField.text,
+            selectedFile
+        )
     }
 
     Dialog {

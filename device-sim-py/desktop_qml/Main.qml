@@ -241,6 +241,14 @@ ApplicationWindow {
                             onClicked: window.device.showRecorder()
                         }
                         PanelButton {
+                            objectName: "imageRecognitionButton"
+                            visible: !window.state.binding
+                            enabled: window.state.online
+                            Layout.fillWidth: true
+                            text: window.device.text("AI 识图")
+                            onClicked: window.device.showImageRecognition()
+                        }
+                        PanelButton {
                             objectName: "appsButton"
                             visible: window.device.supportsLuaApps
                             Layout.fillWidth: true

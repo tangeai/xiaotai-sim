@@ -513,3 +513,80 @@ class QtDesktopTests(unittest.TestCase):
             finally:
                 del window, engine
                 device.dispose()
+
+    def test_image_recognition_button_and_result_display(self):
+        from PySide6.QtCore import QObject, QPointF, QProcess, Qt
+        from PySide6.QtTest import QTest
+
+        from desktop_ui import DeviceController, _open_window
+
+        device = DeviceController(["--file-media"], "zh")
+        engine = _open_window(device)
+        window = engine.rootObjects()[0]
+
+        def control(name):
+            item = window.findChild(QObject, name)
+            self.assertIsNotNone(item, name)
+            return item
+
+        def center(item):
+            return item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+
+        with patch("desktop_ui._worker_command",
+                   return_value=[sys.executable, "-u", "-c", WORKER, "online"]):
+            try:
+                device.start()
+                self.wait_until(lambda: device.state["online"])
+                device._event({"media": {"audio": "audio.g711a", "video": "video.h264"}})
+                self.wait_until(lambda: device.state["hasVideo"])
+
+                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(control("imageRecognitionButton")))
+                self.wait_until(lambda: device.state["page"] == "image_recognition")
+                self.wait_until(lambda: "recognize image-state" in device.logs)
+
+                device._event({
+                    "image_recognition": {
+                        "status": "idle",
+                        "service_enabled": True,
+                        "service_reason": "",
+                        "schemes": [
+                            {"scheme_id": "image-general", "name": "通用看图（默认）", "scheme_version": 1},
+                            {"scheme_id": "image-wiki", "name": "识物百科", "scheme_version": 1},
+                        ],
+                        "selected_scheme_id": "image-general",
+                        "max_file_bytes": 4 << 20,
+                    }
+                })
+                snap_btn = control("snapRecognizeButton")
+                self.wait_until(lambda: snap_btn.property("enabled"))
+                control("imageQuestionField").setProperty("text", "桌上有什么？")
+                QTest.mouseClick(window, Qt.MouseButton.LeftButton, pos=center(snap_btn))
+                self.wait_until(lambda: "recognize image-json " in device.logs and "桌上有什么？" in device.logs)
+
+                device._event({
+                    "image_recognition": {
+                        "status": "idle",
+                        "service_enabled": True,
+                        "service_reason": "",
+                        "schemes": [{"scheme_id": "image-general", "name": "通用看图（默认）", "scheme_version": 1}],
+                        "selected_scheme_id": "image-general",
+                        "request_id": "sim_img_qt_01",
+                        "public_id": "pub_qt_01",
+                        "task_status": "succeeded",
+                        "summary": "书桌上放着一杯水和笔记本",
+                        "speech_text": "书桌上有一杯水和一本笔记本。",
+                        "alarm": {"level": "warning", "type": "water", "reason": "水杯靠近电脑", "confidence": 0.78},
+                        "labels": ["书桌", "水杯"],
+                        "feedback": "AI 识图完成",
+                    }
+                })
+                self.wait_until(lambda: "书桌上放着一杯水" in control("imageRecSummaryLabel").property("text"))
+                self.assertIn("书桌上有一杯水", control("imageRecSpeechLabel").property("text"))
+                self.assertTrue(control("imageRecAlarmBanner").property("visible"))
+                self.assertIn("sim_img_qt_01", control("imageRecTaskIdLabel").property("text"))
+
+                window.close()
+                self.wait_until(lambda: device._process.state() == QProcess.ProcessState.NotRunning)
+            finally:
+                del window, engine
+                device.dispose()

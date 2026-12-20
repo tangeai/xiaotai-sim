@@ -163,6 +163,24 @@ recognize audio <任务号>
 
 WAV 按文件头识别，裸 PCM 默认按 S16LE、16 kHz、单声道上传，具体时长和大小以设备配置为准。Windows 外设模式可用 `recognize record` 录制约十秒。重复上传会创建新任务。下载的识别语音保存在 `received/<device_id>/recognition/`，可用 `--down-media-dir` 更改接收目录。[设备音频识别](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-recognition.md)
 
+### AI 识图
+
+先在管理后台配置 AI 识图的视觉模型 Key 与私有对象存储并启用识图方案，再在设备页开启 AI 识别并选择至少一个 AI 识图方案（默认预置「通用看图（默认）」）。
+
+- **桌面窗口**：点击右侧「AI 识图」（或设备菜单中的「AI 识图」），可选择识图方案并输入可选提问，点击「拍照识图」从当前摄像头或测试视频文件采集一帧压缩为合规 JPEG 后提交；也可点击「选图识图」上传本地图片。受理后自动显示任务号并等待/轮询异步结果，展示摘要（`summary`）、口语播报（`speech_text`）、标签与安全警告（`alarm`）。
+- **设备命令 / 终端模式**：
+
+```text
+recognize image-state
+recognize image
+recognize image --scheme image-general --question "画面里有什么？"
+recognize image --file "photo.jpg" --question "这是什么物品？"
+recognize snap "帮我看看桌面上有什么"
+recognize task <任务号>
+```
+
+上传前通过 `POST /v1/recognition/device/negotiate` 获取方案清单与图片上传限制，自动按单图字节和像素边界缩放压缩并剥离 EXIF，提交后同时监听 MQTT `recognition_result` 与轮询 `GET /v1/recognition/requests/<任务号>`。完整协议见 [AI 识图接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-recognition.md#场景三ai-识图image_batch_llm)。
+
 ## 故障排查
 
 | 现象 | 检查 |

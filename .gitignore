@@ -40,5 +40,6 @@ obj/
 /scripts/numbers_chinese_*
 /sdk/macos-arm64/lib/libTiRTC.dylib
 
-# Local SDK delivery inbox
+# Local SDK delivery inbox and verification output
 /.local/
+/output/
