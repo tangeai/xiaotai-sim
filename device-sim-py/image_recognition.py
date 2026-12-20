@@ -27,6 +27,7 @@ HARD_MAX_IMAGE_FILE_BYTES = 10 << 20
 DEFAULT_IMAGE_BATCH_FILES = 9
 HARD_MAX_IMAGE_BATCH_FILES = 16
 DEFAULT_IMAGE_BATCH_BYTES = 24 << 20
+MAX_LOCAL_IMAGE_FILE_BYTES = 64 << 20
 MAX_QUESTION_CHARS = 500
 VALID_TRIGGERS = ("manual", "voice", "scheduled", "motion")
 TERMINAL_TASK_STATUSES = frozenset({"succeeded", "partial_failed", "failed", "cancelled", "discarded", "unknown"})
@@ -76,8 +77,16 @@ def _to_rgb_image(image):
 
 def _save_jpeg_bytes(image, quality: int) -> bytes:
     buffer = io.BytesIO()
+    # Intentionally omit EXIF/ICC metadata to satisfy server metadata-stripping rules.
     image.save(buffer, format="JPEG", quality=quality, optimize=True, subsampling="4:2:0")
     return buffer.getvalue()
+
+
+def format_capture_error(error: BaseException) -> str:
+    """Format capture/decode errors without misclassifying them as audio or HTTP errors."""
+    if type(error) is ValueError:
+        return str(error)
+    return f"采集或解码图片失败（{type(error).__name__}）"
 
 
 def _validate_jpeg_bytes(data: bytes) -> None:
@@ -105,10 +114,15 @@ def encode_compliant_jpeg(
             with Image.open(io.BytesIO(source)) as opened:
                 opened.load()
                 image = _to_rgb_image(opened)
+        except Image.DecompressionBombError:
+            raise ValueError("图片像素过大，超出解码安全限制") from None
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             raise ValueError(f"无法解码图片内容：{exc}") from None
     elif isinstance(source, Image.Image):
-        image = _to_rgb_image(source)
+        try:
+            image = _to_rgb_image(source)
+        except Image.DecompressionBombError:
+            raise ValueError("图片像素过大，超出解码安全限制") from None
     else:
         raise ValueError("不支持的图片输入对象")
 
@@ -171,6 +185,12 @@ def prepare_image_file(
         raise ValueError(f"图片文件不存在：{path}")
     if file_path.is_dir():
         raise ValueError(f"所选路径是文件夹，请选择图片文件：{path}")
+    try:
+        file_size = file_path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"无法读取图片文件：{exc}") from None
+    if file_size > MAX_LOCAL_IMAGE_FILE_BYTES:
+        raise ValueError(f"本地图片文件过大（上限 {format_byte_size(MAX_LOCAL_IMAGE_FILE_BYTES)}）")
     try:
         raw = file_path.read_bytes()
     except OSError as exc:
@@ -888,7 +908,7 @@ class ImageRecognizer:
         try:
             prepared = self._capture_with_limits(max_file_bytes, image_path=image_path)
         except Exception as exc:
-            message = self._recognition.format_error(exc)
+            message = format_capture_error(exc)
             self._fail_to_idle(message)
             raise ValueError(message) from None
 

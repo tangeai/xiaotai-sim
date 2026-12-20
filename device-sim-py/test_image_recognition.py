@@ -22,10 +22,12 @@ from audio_recognition import AudioRecognition
 from image_recognition import (
     DEFAULT_IMAGE_FILE_BYTES,
     ImageRecognizer,
+    MAX_LOCAL_IMAGE_FILE_BYTES,
     PreparedImage,
     capture_video_frame_jpeg,
     encode_compliant_jpeg,
     extract_image_result,
+    format_capture_error,
     format_image_result_text,
     prepare_image_file,
 )
@@ -378,6 +380,40 @@ class ImageEncodingUnitTests(unittest.TestCase):
             self.assertEqual((prepared.width, prepared.height), (160, 120))
             self.assertTrue(prepared.filename.endswith(".jpg"))
 
+    def test_exif_orientation_transposed_and_stripped(self):
+        img = Image.new("RGB", (100, 40), (10, 150, 220))
+        exif = img.getexif()
+        exif[274] = 6  # Rotate 90 degrees CW -> 40x100
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", exif=exif)
+        prepared = encode_compliant_jpeg(buf.getvalue())
+        self.assertEqual((prepared.width, prepared.height), (40, 100))
+        with Image.open(io.BytesIO(prepared.data)) as decoded:
+            self.assertEqual(len(decoded.getexif()), 0)
+
+    def test_decompression_bomb_and_oversized_local_file_report_image_error(self):
+        with unittest.mock.patch("PIL.Image.open", side_effect=Image.DecompressionBombError("too big")):
+            with self.assertRaises(ValueError) as ctx:
+                encode_compliant_jpeg(b"\xff\xd8\xff\xd9")
+            self.assertIn("解码安全限制", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import stat
+            sample = Path(tmp) / "huge.jpg"
+            sample.write_bytes(b"\xff\xd8\xff\xd9")
+            fake_stat = unittest.mock.MagicMock(st_mode=stat.S_IFREG, st_size=MAX_LOCAL_IMAGE_FILE_BYTES + 1)
+            with unittest.mock.patch.object(Path, "stat", return_value=fake_stat):
+                with self.assertRaises(ValueError) as ctx:
+                    prepare_image_file(sample)
+                self.assertIn("本地图片文件过大", str(ctx.exception))
+
+    def test_capture_non_value_error_not_misclassified_as_audio_or_server_error(self):
+        self.assertEqual(format_capture_error(ValueError("明确提示")), "明确提示")
+        self.assertIn("采集或解码图片失败", format_capture_error(OSError("camera busy")))
+        self.assertNotIn("语音", format_capture_error(OSError("camera busy")))
+        self.assertIn("RuntimeError", format_capture_error(RuntimeError("cv2 failed")))
+        self.assertNotIn("响应格式", format_capture_error(RuntimeError("cv2 failed")))
+
 
 class VideoFrameCaptureUnitTests(unittest.TestCase):
     def test_capture_from_repo_h264_asset(self):
@@ -661,6 +697,24 @@ class ImageRecognitionIntegrationTests(unittest.TestCase):
                 recognizer.submit_sync()
 
         self.assertEqual(events, ["acquire", "release", "upload"])
+
+    def test_pipeline_capture_runtime_and_os_errors_surface_image_message(self):
+        client = AudioRecognition(self.base_url, self.fake_server.token, self.tmp.name, device_id="DEV_TEST_01")
+        for exc in (OSError("v4l2 io error"), RuntimeError("cv2 backend crash")):
+            recognizer = ImageRecognizer(
+                client,
+                capture_frame=lambda _max_bytes, err=exc: (_ for _ in ()).throw(err),
+                poll_interval=0.02,
+                wait_timeout=2.0,
+            )
+            self.addCleanup(recognizer.shutdown)
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError) as ctx:
+                    recognizer.submit_sync()
+            msg = str(ctx.exception)
+            self.assertIn("采集或解码图片失败", msg)
+            self.assertNotIn("语音文件保存失败", msg)
+            self.assertNotIn("响应格式不正确", msg)
 
 
 if __name__ == "__main__":
