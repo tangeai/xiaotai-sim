@@ -33,11 +33,13 @@ ApplicationWindow {
     palette.mid: "#cdd7d0"
 
     component PanelButton: ActionButton {
-        implicitHeight: window.compactHeight ? 28 : 32
+        implicitHeight: window.compactHeight ? 26 : 32
+        topInset: window.compactHeight ? 1 : 2
+        bottomInset: window.compactHeight ? 1 : 2
         leftPadding: 6
         rightPadding: 6
-        topPadding: window.compactHeight ? 2 : 4
-        bottomPadding: window.compactHeight ? 2 : 4
+        topPadding: window.compactHeight ? 1 : 4
+        bottomPadding: window.compactHeight ? 1 : 4
         font.pixelSize: 13
     }
 
@@ -45,7 +47,7 @@ ApplicationWindow {
     onActiveChanged: if (!active && device) device.setTalk(false)
 
     header: Rectangle {
-        height: window.compactHeight ? 60 : 68
+        height: window.compactHeight ? 52 : 68
         color: "#fbfcfa"
         RowLayout {
             anchors.fill: parent
@@ -99,7 +101,7 @@ ApplicationWindow {
 
     RowLayout {
         anchors.fill: parent
-        anchors.margins: window.compactHeight ? 12 : 24
+        anchors.margins: window.compactHeight ? 10 : 24
         spacing: 20
 
         DeviceScreen {
@@ -120,13 +122,13 @@ ApplicationWindow {
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: window.compactHeight ? 12 : 14
-                spacing: window.compactHeight ? 6 : 8
+                anchors.margins: window.compactHeight ? 10 : 14
+                spacing: window.compactHeight ? 4 : 8
 
                 ColumnLayout {
                     objectName: "controlPanel"
                     Layout.fillWidth: true
-                    spacing: window.compactHeight ? 5 : 8
+                    spacing: window.compactHeight ? 4 : 8
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -177,7 +179,7 @@ ApplicationWindow {
                         columns: 3
                         uniformCellWidths: true
                         columnSpacing: 6
-                        rowSpacing: 6
+                        rowSpacing: window.compactHeight ? 4 : 6
                         enabled: window.state.online
 
                         PanelButton {
@@ -329,15 +331,15 @@ ApplicationWindow {
                     Rectangle {
                         visible: !window.state.binding
                         Layout.fillWidth: true
-                        Layout.preferredHeight: mediaControls.implicitHeight + 16
+                        Layout.preferredHeight: mediaControls.implicitHeight + (window.compactHeight ? 12 : 16)
                         radius: 11
                         color: "#edf3ee"
 
                         ColumnLayout {
                             id: mediaControls
                             anchors.fill: parent
-                            anchors.margins: 8
-                            spacing: 4
+                            anchors.margins: window.compactHeight ? 6 : 8
+                            spacing: window.compactHeight ? 3 : 4
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -403,7 +405,7 @@ ApplicationWindow {
                                 Slider {
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 0
-                                    Layout.preferredHeight: 25
+                                    Layout.preferredHeight: window.compactHeight ? 22 : 25
                                     to: 100
                                     stepSize: 1
                                     value: window.state.volume
@@ -420,7 +422,7 @@ ApplicationWindow {
                                 id: voipCodec
                                 Layout.fillWidth: true
                                 visible: window.state.hasVideo
-                                spacing: 4
+                                spacing: window.compactHeight ? 2 : 4
                                 property string pending: ""
                                 readonly property string selected: pending || window.state.voipUpVideoFormat
                                 readonly property bool changed: selected !== window.state.voipUpVideoFormat
@@ -502,9 +504,9 @@ ApplicationWindow {
                             objectName: "commandField"
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            implicitHeight: 34
-                            topPadding: 5
-                            bottomPadding: 5
+                            implicitHeight: window.compactHeight ? 30 : 34
+                            topPadding: window.compactHeight ? 3 : 5
+                            bottomPadding: window.compactHeight ? 3 : 5
                             placeholderText: "help"
                             onAccepted: sendButton.clicked()
                         }
@@ -524,7 +526,7 @@ ApplicationWindow {
                     objectName: "logSection"
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    spacing: 8
+                    spacing: window.compactHeight ? 4 : 8
                     RowLayout {
                         Layout.fillWidth: true
                         Label {
@@ -532,12 +534,12 @@ ApplicationWindow {
                             text: window.device.text("设备日志")
                             font.weight: Font.DemiBold
                         }
-                        ActionButton {
+                        PanelButton {
                             enabled: window.device.hasFullLog
                             text: window.device.text("打开完整日志")
                             onClicked: window.device.openFullLog()
                         }
-                        ActionButton {
+                        PanelButton {
                             enabled: !window.state.stopping
                             text: window.device.text("重新启动")
                             onClicked: window.device.restart()

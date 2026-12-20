@@ -211,9 +211,15 @@ class QtDesktopTests(unittest.TestCase):
             right_panel = window.findChild(QObject, "rightPanel")
             logs = window.findChild(QObject, "logSection")
             log_view = window.findChild(QObject, "logView")
-            for name in ("openDevicesButton", "primaryButton", "endButton", "roomButton", "wechatButton",
-                         "callButton", "menuButton", "audioControl", "videoControl", "applyVoipCodec",
-                         "commandField", "sendCommandButton"):
+            checked_names = [
+                "openDevicesButton", "primaryButton", "endButton", "roomButton", "wechatButton",
+                "callButton", "menuButton", "recorderButton", "audioRecognitionButton",
+                "imageRecognitionButton", "audioControl", "videoControl", "applyVoipCodec",
+                "commandField", "sendCommandButton",
+            ]
+            if device.supportsLuaApps:
+                checked_names.append("appsButton")
+            for name in checked_names:
                 with self.subTest(name=name):
                     control = window.findChild(QObject, name)
                     self.assertTrue(control.property("visible"))
@@ -221,6 +227,7 @@ class QtDesktopTests(unittest.TestCase):
                     self.assertLessEqual(bottom(control), bottom(controls) + 1)
             self.assertLessEqual(bottom(controls), top(logs))
             self.assertTrue(log_view.property("visible"))
+            self.assertGreaterEqual(log_view.height(), 60)
             self.assertLessEqual(bottom(log_view), bottom(right_panel))
             self.assertLessEqual(bottom(right_panel), window.height())
         finally:
