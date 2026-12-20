@@ -22,11 +22,12 @@ MAX_UPLOAD_BYTES = 5 << 20
 
 class AudioRecognition:
     def __init__(self, server, token, output_dir, device_id="", capture=None, audio_ready=None, recorder=None,
-                 image_recognizer=None):
+                 image_recognizer=None, audio_recognizer=None):
         self.audio_ready = audio_ready
         self.capture = capture
         self.recorder = recorder
         self.image_recognizer = image_recognizer
+        self.audio_recognizer = audio_recognizer
         self.device_id = device_id
         self._revisions = OrderedDict()
         self.server = server.rstrip("/")
@@ -64,6 +65,8 @@ class AudioRecognition:
         print("[recognition] 异步识别结果 " + json.dumps(task, ensure_ascii=False, indent=2), flush=True)
         if self.image_recognizer is not None:
             self.image_recognizer.on_task_update(task)
+        if self.audio_recognizer is not None:
+            self.audio_recognizer.on_task_update(task)
         summaries = []
         speech_texts = []
         for item in task["results"]:
@@ -252,6 +255,46 @@ class AudioRecognition:
                 {"container": "png"},
                 {"container": "webp"},
             ],
+        )
+
+    def negotiate_audio(self):
+        return self.negotiate(
+            ["audio_direct", "audio_asr_llm"],
+            audio_formats=[
+                {"codec": "opus", "container": "ogg", "sample_rate_hz": 16000, "channels": 1},
+                {"codec": "pcm_s16le", "container": "wav", "sample_rate_hz": 16000, "channels": 1},
+            ],
+        )
+
+    def upload_prepared_audio(self, config_revision, prepared, *, scheme_id="", request_id=None):
+        """Upload a PreparedAudio payload for audio_direct or audio_asr_llm."""
+        req_id = self._id(request_id) if request_id else ("sim_aud_" + uuid.uuid4().hex[:24])
+        fields = {
+            "request_id": req_id,
+            "config_revision": str(int(config_revision)),
+            "media_type": "audio",
+            "audio_format": prepared.audio_format,
+        }
+        if prepared.pipeline == "audio_asr_llm":
+            if not scheme_id:
+                raise ValueError("AI 会议纪要必须指定 scheme_id")
+            fields["scheme_id"] = scheme_id
+            fields["container"] = prepared.container
+            fields["sample_rate"] = str(int(prepared.sample_rate))
+            fields["channels"] = str(int(prepared.channels))
+            timeout = (5, 300)
+        else:
+            if prepared.audio_format == "pcm_s16le":
+                fields["sample_rate"] = str(int(prepared.sample_rate))
+                fields["channels"] = str(int(prepared.channels))
+            timeout = (5, 30)
+        print(f"[recognition] AI 音频识别任务号 {req_id}（{prepared.pipeline}，{prepared.size_bytes} 字节）", flush=True)
+        return self._json(
+            "POST",
+            "/requests",
+            data=fields,
+            files={"files": (prepared.filename, prepared.data, prepared.mime_type)},
+            timeout=timeout,
         )
 
     @staticmethod
@@ -655,6 +698,36 @@ class AudioRecognition:
                 elif action == "state":
                     self.recorder.refresh_config()
                 return
+            if action == "audio-state":
+                if argument:
+                    raise ValueError("用法：recognize audio-state")
+                if self.audio_recognizer is None:
+                    raise ValueError("AI 音频识别未就绪")
+                self.audio_recognizer.refresh_config()
+                return
+            if action == "audio-json":
+                if self.audio_recognizer is None:
+                    raise ValueError("AI 音频识别未就绪")
+                try:
+                    payload = json.loads(argument)
+                except ValueError:
+                    raise ValueError("AI 音频识别请求参数格式无效") from None
+                if not isinstance(payload, dict):
+                    raise ValueError("AI 音频识别请求参数必须为 JSON 对象")
+                mode = str(payload.get("mode") or "file")
+                opt = str(payload.get("option_id") or payload.get("scheme_id") or "")
+                if mode == "mic_start":
+                    self.audio_recognizer.start_mic_recording(option_id=opt)
+                elif mode == "mic_stop":
+                    self.audio_recognizer.stop_mic_and_submit()
+                elif mode == "mic_cancel":
+                    self.audio_recognizer.cancel_mic()
+                else:
+                    self.audio_recognizer.submit_file_async(
+                        file_path=str(payload.get("file") or ""),
+                        option_id=opt,
+                    )
+                return
             if action == "image-state":
                 if argument:
                     raise ValueError("用法：recognize image-state")
@@ -693,9 +766,13 @@ class AudioRecognition:
                 if not argument:
                     raise ValueError("用法：recognize task <任务号>")
                 result = self.fetch_task(argument)
-                if isinstance(result, dict) and result.get("pipeline") == "image_batch_llm":
-                    from image_recognition import extract_image_result, format_image_result_text
-                    print("[recognition] " + format_image_result_text(extract_image_result(result)), flush=True)
+                if isinstance(result, dict):
+                    if result.get("pipeline") == "image_batch_llm":
+                        from image_recognition import extract_image_result, format_image_result_text
+                        print("[recognition] " + format_image_result_text(extract_image_result(result)), flush=True)
+                    elif result.get("pipeline") in ("audio_direct", "audio_asr_llm") or result.get("media_type") == "audio":
+                        from audio_recognition_runner import extract_audio_result, format_audio_result_text
+                        print("[recognition] " + format_audio_result_text(extract_audio_result(result)), flush=True)
                 print("[recognition] " + json.dumps(result, ensure_ascii=False, indent=2), flush=True)
                 return
             if action == "record":
@@ -711,6 +788,21 @@ class AudioRecognition:
                 result = self.upload(parts[2].strip('"'), sample_rate=int(parts[0]),
                                      channels=int(parts[1]), audio_format="pcm_s16le")
             elif action == "audio":
+                if argument == "state":
+                    if self.audio_recognizer is None:
+                        raise ValueError("AI 音频识别未就绪")
+                    self.audio_recognizer.refresh_config()
+                    return
+                if argument.startswith("submit ") or any(flag in argument for flag in ("--file", "-f", "--scheme", "-s")):
+                    if self.audio_recognizer is None:
+                        raise ValueError("AI 音频识别未就绪")
+                    sub = argument[len("submit "):].strip() if argument.startswith("submit ") else argument
+                    parsed = self._parse_audio_command(sub)
+                    self.audio_recognizer.submit_file_async(
+                        file_path=parsed["file"],
+                        option_id=parsed["scheme_id"],
+                    )
+                    return
                 result = self.download(argument)
                 if not result:
                     print("[recognition] 暂无就绪语音", flush=True)
@@ -779,3 +871,40 @@ class AudioRecognition:
             "trigger": trigger.strip() or "manual",
             "file": file_path.strip(),
         }
+
+    @staticmethod
+    def _parse_audio_command(argument):
+        import shlex
+
+        scheme_id = ""
+        file_parts = []
+        if not argument:
+            raise ValueError('用法：recognize audio submit [--scheme 方案ID] --file "音频路径" | recognize audio state | recognize audio <任务号>')
+        try:
+            raw_tokens = shlex.split(argument, posix=False)
+        except ValueError:
+            raw_tokens = argument.split()
+        tokens = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in raw_tokens
+        ]
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("--scheme", "-s"):
+                if idx + 1 >= len(tokens):
+                    raise ValueError('用法：recognize audio submit [--scheme 方案ID] --file "音频路径"')
+                scheme_id = tokens[idx + 1]
+                idx += 2
+            elif tok in ("--file", "-f"):
+                if idx + 1 >= len(tokens):
+                    raise ValueError('用法：recognize audio submit [--scheme 方案ID] --file "音频路径"')
+                file_parts.append(tokens[idx + 1])
+                idx += 2
+            else:
+                file_parts.append(tok)
+                idx += 1
+        file_path = " ".join(file_parts).strip()
+        if not file_path:
+            raise ValueError('用法：recognize audio submit [--scheme 方案ID] --file "音频路径"')
+        return {"scheme_id": scheme_id.strip(), "file": file_path}

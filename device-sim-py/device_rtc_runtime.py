@@ -250,6 +250,7 @@ class DeviceRtcRuntime:
             lambda: self.arbiter.current in (None, SessionKind.ROOM) and self.arbiter.pending is None)
         adapters[SessionKind.ROOM] = SessionAdapter(self.room.start_service, self.room.stop_service)
         from audio_recognition import AudioRecognition
+        from audio_recognition_runner import AudioRecognizer
         from image_recognition import ImageRecognizer
         from recognition_recorder import RecognitionRecorder
         rec_dir = os.path.join(config.down_media_dir, config.device_id)
@@ -264,6 +265,14 @@ class DeviceRtcRuntime:
             on_state=lambda state: emit(recorder=state),
         )
         self.recognition.recorder = self.recognition_recorder
+        self.audio_recognizer = AudioRecognizer(
+            self.recognition,
+            file_media=config.file_media,
+            acquire_lease=self._acquire_recognition_lease,
+            release_lease=self._release_recognition_lease,
+            on_state=lambda state: emit(audio_recognition=state),
+        )
+        self.recognition.audio_recognizer = self.audio_recognizer
         self.image_recognizer = ImageRecognizer(
             self.recognition,
             video_source=config.up_video_file,
@@ -412,11 +421,17 @@ class DeviceRtcRuntime:
             self._shutdown = True
 
         first_error = None
+        if getattr(self, "audio_recognizer", None) is not None:
+            try:
+                self.audio_recognizer.shutdown()
+            except BaseException as exc:
+                first_error = exc
         if getattr(self, "image_recognizer", None) is not None:
             try:
                 self.image_recognizer.shutdown()
             except BaseException as exc:
-                first_error = exc
+                if first_error is None:
+                    first_error = exc
         if getattr(self, "recognition_recorder", None) is not None:
             try:
                 self.recognition_recorder.shutdown()

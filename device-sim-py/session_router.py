@@ -887,6 +887,7 @@ class TerminalController:
             "[terminal]   模拟器附加命令",
             f"{y}[terminal]   wxcall [N] [video|audio] 微信联系人呼叫       {r}",
             f"{y}[terminal]   recognize start|pause|resume|stop|cancel|state（AI录音笔）{r}",
+            f"{y}[terminal]   recognize audio state | submit [--scheme 方案] --file 音频（AI音频识别）{r}",
             f"{y}[terminal]   recognize image|snap [--scheme 方案] [--question 提问] [--file 图片]（AI识图）{r}",
             f"{y}[terminal]   recognize record（Windows录音10秒） / 文件.pcm或.wav / pcm 16000 1 文件路径 / config / task 任务号 / audio 任务号{r}",
             f"{y}[terminal]   aicall           发起 AI 对话                {r}",
