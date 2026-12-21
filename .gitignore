@@ -43,3 +43,6 @@ obj/
 # Local SDK delivery inbox and verification output
 /.local/
 /output/
+
+# Prebuilt Lua host runtime and bundled assets
+/lua/
