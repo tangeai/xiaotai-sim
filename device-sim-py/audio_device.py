@@ -69,18 +69,12 @@ def open_input_stream(device: "int | None", target_rate: int = 16000,
         return s, target_rate
 
     # MME fallback (Windows only, safe to try everywhere)
-    dev_info = sd.query_devices(device) if device is not None else None
-    if dev_info is not None:
-        mme_api = next((i for i, h in enumerate(sd.query_hostapis())
-                        if "MME" in h["name"]), None)
-        if mme_api is not None:
-            for i, d in enumerate(sd.query_devices()):
-                if (d["hostapi"] == mme_api and d["name"] == dev_info["name"]
-                        and d["max_input_channels"] > 0):
-                    s = _try(i, target_rate)
-                    if s:
-                        return s, target_rate
-                    break
+    if device is not None:
+        mme = _find_mme_peer(device, want_input=True)
+        if mme is not None:
+            s = _try(mme, target_rate)
+            if s:
+                return s, target_rate
 
     # 兜底：原生采样率 + 调用方用 soxr 重采样
     native = int(sd.query_devices(device)["default_samplerate"])
@@ -116,18 +110,12 @@ def open_output_stream(device: "int | None", target_rate: int = 16000,
     if s:
         return s, target_rate
 
-    dev_info = sd.query_devices(device) if device is not None else None
-    if dev_info is not None:
-        mme_api = next((i for i, h in enumerate(sd.query_hostapis())
-                        if "MME" in h["name"]), None)
-        if mme_api is not None:
-            for i, d in enumerate(sd.query_devices()):
-                if (d["hostapi"] == mme_api and d["name"] == dev_info["name"]
-                        and d["max_output_channels"] > 0):
-                    s = _try(i, target_rate)
-                    if s:
-                        return s, target_rate
-                    break
+    if device is not None:
+        mme = _find_mme_peer(device, want_input=False)
+        if mme is not None:
+            s = _try(mme, target_rate)
+            if s:
+                return s, target_rate
 
     native = int(sd.query_devices(device)["default_samplerate"])
     s = sd.RawOutputStream(
@@ -138,25 +126,59 @@ def open_output_stream(device: "int | None", target_rate: int = 16000,
     return s, native
 
 
+_MME_MAX_NAME_LEN = 31
+
+
+def _mme_name_matches(target_name: str, mme_name: str) -> bool:
+    """Match WASAPI device name against MME name, handling Win32 31-char truncation."""
+    if not target_name or not mme_name:
+        return False
+    if mme_name == target_name:
+        return True
+    if len(target_name) > _MME_MAX_NAME_LEN:
+        truncated = target_name[:_MME_MAX_NAME_LEN]
+        if mme_name == truncated or mme_name.rstrip() == truncated.rstrip():
+            return True
+    return False
+
+
 def _find_mme_peer(device_idx: int, want_input: bool) -> "int | None":
-    """找同名硬件的 MME 设备 index。"""
+    """找同名硬件的 MME 设备 index（兼容 Windows MME 31 字符名称截断）。"""
     if not HAS_SD:
         return None
     devices = sd.query_devices()
+    if not isinstance(device_idx, int) or device_idx < 0 or device_idx >= len(devices):
+        return None
     hostapis = sd.query_hostapis()
     mme_api = next((i for i, h in enumerate(hostapis) if "MME" in h["name"]), None)
     if mme_api is None:
         return None
     target = devices[device_idx]["name"]
     ch_key = "max_input_channels" if want_input else "max_output_channels"
+    prefix_match = None
     for i, d in enumerate(devices):
-        if d["hostapi"] == mme_api and d["name"] == target and d[ch_key] > 0:
+        if d["hostapi"] != mme_api or d[ch_key] <= 0:
+            continue
+        name = d["name"]
+        if name == target:
             return i
-    return None
+        if prefix_match is None and _mme_name_matches(target, name):
+            prefix_match = i
+    return prefix_match
 
 
 # Configured once by the launcher before any media worker starts.
 _selected_devices: "tuple[int, int] | None" = None
+_selected_device_names: "tuple[str, str] | None" = None
+_selected_speaker_key: "str | None" = None
+
+
+def list_audio_devices(platform: "str | None" = None):
+    """枚举当前平台可用的麦克风与扬声器列表（去重、去虚拟别名）。"""
+    from media_devices import AudioDevices, list_audio_devices as _list_audio_devices
+    if not HAS_SD:
+        return AudioDevices([], [])
+    return _list_audio_devices(platform=platform, sd_module=sd)
 
 
 def _supported_api(hostapi):
@@ -190,16 +212,52 @@ def _resolve_device(index, want_input):
     return index
 
 
-def configure_audio_devices(mic=None, speaker=None):
+def configure_audio_devices(
+    mic=None,
+    speaker=None,
+    *,
+    mic_name: str = "",
+    speaker_name: str = "",
+    speaker_key: "str | None" = None,
+):
     """Validate both endpoints atomically; all media services share this selection."""
-    global _selected_devices
+    global _selected_devices, _selected_device_names, _selected_speaker_key
     selected = (_resolve_device(mic, True), _resolve_device(speaker, False))
     devices = sd.query_devices()
     apis = sd.query_hostapis()
     _selected_devices = selected
+    resolved_mic_name = mic_name or str(devices[selected[0]].get("name") or "")
+    resolved_spk_name = speaker_name or str(devices[selected[1]].get("name") or "")
+    _selected_device_names = (resolved_mic_name, resolved_spk_name)
+    _selected_speaker_key = (speaker_key or None) if speaker is not None else None
     for label, index in zip(("麦克风", "扬声器"), selected):
         info = devices[index]
         print(f"[audio_device] {label}: [{index}] {info['name']} / {apis[info['hostapi']]['name']}")
+
+
+def set_selected_audio_metadata(
+    *,
+    mic_name: str = "",
+    speaker_name: str = "",
+    speaker_key: "str | None" = None,
+):
+    """Attach friendly display names and stable speaker key after configure_audio_devices."""
+    global _selected_device_names, _selected_speaker_key
+    cur_mic, cur_spk = _selected_device_names or ("", "")
+    _selected_device_names = (mic_name or cur_mic, speaker_name or cur_spk)
+    _selected_speaker_key = speaker_key or None
+
+
+def selected_device_names() -> "tuple[str, str]":
+    """Return friendly (mic_name, speaker_name) for the active audio endpoints."""
+    if _selected_device_names is not None:
+        return _selected_device_names
+    return ("", "")
+
+
+def selected_speaker_key() -> "str | None":
+    """Return stable key for explicitly selected speaker, or None for system default."""
+    return _selected_speaker_key
 
 
 def print_audio_devices():

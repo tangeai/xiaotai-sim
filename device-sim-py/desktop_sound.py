@@ -27,12 +27,23 @@ def play_ringtone(path, device, cancelled, volume_percent):
     _play_pcm(pcm, rate, device, cancelled, volume_percent)
 
 
+def _resolve_playback_device(device):
+    """Resolve a speaker key/index/None into a PortAudio output index for this process."""
+    if device is None or device == "":
+        return None
+    if isinstance(device, int):
+        return device
+    from media_devices import resolve_audio_output_index
+    return resolve_audio_output_index(device, refresh_on_miss=True)
+
+
 def _play_pcm(pcm, source_rate, device, cancelled, volume_percent=None):
     from audio_device import open_output_stream
     from recognition_capture import _resample
     if cancelled.is_set():
         return
-    stream, rate = open_output_stream(device, target_rate=source_rate, channels=1)
+    resolved = _resolve_playback_device(device)
+    stream, rate = open_output_stream(resolved, target_rate=source_rate, channels=1)
     try:
         data = _resample(pcm, source_rate, rate, 1)
         step = max(1, rate // 50) * 2

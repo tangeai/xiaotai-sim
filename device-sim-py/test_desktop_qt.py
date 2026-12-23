@@ -709,3 +709,181 @@ class QtDesktopTests(unittest.TestCase):
             finally:
                 del window, engine
                 device.dispose()
+
+    def test_peripherals_entry_visibility_partial_categories_busy_guard_and_persistence(self):
+        from PySide6.QtCore import QMetaObject, QObject, QProcess
+        from PySide6.QtTest import QTest
+
+        from desktop_ui import DeviceController, _open_window
+
+        single_probe = {
+            "cameras": [{"key": "dshow::cam0", "name": "Built-in Camera", "display_name": "Built-in Camera", "index": 0, "hostapi": "DirectShow", "is_default": True}],
+            "mics": [{"key": "wasapi::Built-in Mic::0", "name": "Built-in Mic", "display_name": "Built-in Mic", "index": 1, "hostapi": "Windows WASAPI", "is_default": True}],
+            "speakers": [{"key": "wasapi::Built-in Speaker::0", "name": "Built-in Speaker", "display_name": "Built-in Speaker", "index": 2, "hostapi": "Windows WASAPI", "is_default": True}],
+            "defaults": {
+                "camera": {"key": "dshow::cam0", "display_name": "Built-in Camera"},
+                "mic": {"key": "wasapi::Built-in Mic::0", "display_name": "Built-in Mic"},
+                "speaker": {"key": "wasapi::Built-in Speaker::0", "display_name": "Built-in Speaker"},
+            },
+        }
+        multi_probe = {
+            "cameras": [
+                {"key": "dshow::cam0", "name": "Built-in Camera", "display_name": "Built-in Camera", "index": 0, "hostapi": "DirectShow", "is_default": True},
+                {"key": "dshow::cam1", "name": "Logitech C920", "display_name": "Logitech C920", "index": 1, "hostapi": "DirectShow", "is_default": False},
+            ],
+            "mics": [
+                {"key": "wasapi::Built-in Mic::0", "name": "Built-in Mic", "display_name": "Built-in Mic", "index": 1, "hostapi": "Windows WASAPI", "is_default": True},
+                {"key": "wasapi::USB Mic::0", "name": "USB Mic", "display_name": "USB Mic", "index": 2, "hostapi": "Windows WASAPI", "is_default": False},
+            ],
+            "speakers": [
+                {"key": "wasapi::Built-in Speaker::0", "name": "Built-in Speaker", "display_name": "Built-in Speaker", "index": 3, "hostapi": "Windows WASAPI", "is_default": True},
+            ],
+            "defaults": {
+                "camera": {"key": "dshow::cam0", "display_name": "Built-in Camera"},
+                "mic": {"key": "wasapi::Built-in Mic::0", "display_name": "Built-in Mic"},
+                "speaker": {"key": "wasapi::Built-in Speaker::0", "display_name": "Built-in Speaker"},
+            },
+        }
+
+        store = {}
+        settings = Mock()
+        settings.value.side_effect = lambda key, default="", type=str: store.get(key, default)
+        settings.setValue.side_effect = lambda key, val: store.__setitem__(key, val)
+
+        probe_payloads = iter([single_probe, multi_probe, multi_probe, multi_probe])
+
+        with patch("desktop_ui.sys.platform", "win32"), \
+                patch("desktop_ui.QSettings", return_value=settings), \
+                patch("desktop_ui._probe_peripherals", side_effect=lambda: next(probe_payloads, multi_probe)), \
+                patch("desktop_ui._worker_command",
+                      side_effect=lambda _args: [sys.executable, "-u", "-c", WORKER, "online"]) as started:
+            device = DeviceController([], "en")
+            engine = _open_window(device)
+            window = engine.rootObjects()[0]
+            try:
+                periph_btn = window.findChild(QObject, "peripheralsButton")
+                dialog = window.findChild(QObject, "peripheralsDialog")
+                cam_row = window.findChild(QObject, "cameraSelectorRow")
+                mic_row = window.findChild(QObject, "micSelectorRow")
+                spk_row = window.findChild(QObject, "speakerSelectorRow")
+                cam_combo = window.findChild(QObject, "cameraComboBox")
+                mic_combo = window.findChild(QObject, "micComboBox")
+                save_btn = window.findChild(QObject, "savePeripheralsButton")
+                busy_label = window.findChild(QObject, "peripheralsBusyLabel")
+
+                # 1) Single device in all categories -> header button stays hidden.
+                device.start()
+                self.wait_until(lambda: device.state["online"] and not device.state["peripheralsRefreshing"])
+                QTest.qWait(30)
+                self.assertFalse(device.state["hasSelectablePeripherals"])
+                self.assertFalse(periph_btn.property("visible"))
+
+                # Friendly device names render on media status labels.
+                device._event({"media": {
+                    "audio": None, "video": "camera://0",
+                    "mic_name": "Built-in Mic", "speaker_name": "Built-in Speaker",
+                    "camera_name": "Built-in Camera", "voip_up_video_format": "h264",
+                }})
+                self.wait_until(lambda: window.findChild(QObject, "mediaAudioLabel").property("text") == "Built-in Mic")
+                self.assertEqual(window.findChild(QObject, "mediaVideoLabel").property("text"), "Built-in Camera")
+
+                # 2) Refresh discovers 2 cameras, 2 mics, 1 speaker -> button visible; only camera & mic rows visible.
+                device.refreshPeripherals()
+                self.wait_until(lambda: device.state["hasSelectablePeripherals"] and not device.state["peripheralsRefreshing"])
+                QTest.qWait(30)
+                self.assertTrue(periph_btn.property("visible"))
+                self.assertEqual(periph_btn.property("text"), "Devices")
+
+                self.assertTrue(QMetaObject.invokeMethod(periph_btn, "clicked"))
+                self.wait_until(lambda: dialog.property("opened"))
+                self.assertTrue(cam_row.property("visible"))
+                self.assertTrue(mic_row.property("visible"))
+                self.assertFalse(spk_row.property("visible"))
+                self.assertEqual(cam_combo.property("displayText"), "System Default (Current: Built-in Camera)")
+                self.assertFalse(save_btn.property("enabled"))
+
+                # Select camera #2 and mic #2 -> save enables while idle.
+                dialog.setProperty("draftCameraKey", "dshow::cam1")
+                dialog.setProperty("draftMicKey", "wasapi::USB Mic::0")
+                self.wait_until(lambda: save_btn.property("enabled"))
+
+                # 3) Busy session disables Save & Restart and displays busy notice.
+                device._event({"session": ["voip", ""]})
+                self.wait_until(lambda: not save_btn.property("enabled") and busy_label.property("visible"))
+                self.assertEqual(busy_label.property("text"), "End the current session first")
+
+                # Returning to stream re-enables Save & Restart.
+                device._event({"session": ["", "stream"]})
+                self.wait_until(lambda: save_btn.property("enabled") and not busy_label.property("visible"))
+
+                # 4) Clicking Save persists keys to QSettings and restarts worker with --camera-key & --mic-key.
+                self.assertTrue(QMetaObject.invokeMethod(save_btn, "clicked"))
+                self.wait_until(lambda: started.call_count == 2 and device.state["online"])
+                self.assertFalse(dialog.property("opened"))
+                self.assertEqual(store["media/cameraKey"], "dshow::cam1")
+                self.assertEqual(store["media/micKey"], "wasapi::USB Mic::0")
+                self.assertEqual(store["media/speakerKey"], "")
+                worker_args = started.call_args.args[0]
+                self.assertIn("--camera-key", worker_args)
+                self.assertIn("dshow::cam1", worker_args)
+                self.assertIn("--mic-key", worker_args)
+                self.assertIn("wasapi::USB Mic::0", worker_args)
+                self.assertNotIn("--speaker-key", worker_args)
+
+                # Re-opening controller restores saved keys from QSettings.
+                reopened = DeviceController([], "en")
+                try:
+                    self.assertEqual(reopened.state["savedCameraKey"], "dshow::cam1")
+                    self.assertEqual(reopened.state["savedMicKey"], "wasapi::USB Mic::0")
+                finally:
+                    reopened.dispose()
+
+                window.close()
+                self.wait_until(lambda: device._process.state() == QProcess.ProcessState.NotRunning)
+            finally:
+                del window, engine
+                device.dispose()
+
+    def test_probe_peripherals_uses_utf8_env_and_preserves_state_on_timeout(self):
+        import json as _json
+        import subprocess
+        from types import SimpleNamespace
+
+        import desktop_ui
+
+        payload = {
+            "cameras": [
+                {"key": "dshow::c0", "name": "XiaoMi WebCam", "display_name": "XiaoMi WebCam", "index": 0, "hostapi": "DirectShow", "is_default": True},
+                {"key": "dshow::c1", "name": "USB Cam", "display_name": "USB Cam", "index": 1, "hostapi": "DirectShow", "is_default": False},
+            ],
+            "mics": [{"key": "wasapi::麦克风阵列 (英特尔® 智音技术)::0", "name": "麦克风阵列 (英特尔® 智音技术)", "display_name": "麦克风阵列 (英特尔® 智音技术)", "index": 9, "hostapi": "Windows WASAPI", "is_default": True}],
+            "speakers": [],
+            "defaults": {"camera": None, "mic": None, "speaker": None},
+        }
+        fake_proc = SimpleNamespace(
+            returncode=0,
+            stdout=(_json.dumps(payload, ensure_ascii=True) + "\n").encode("ascii"),
+            stderr=b"",
+        )
+        with patch("desktop_ui.subprocess.run", return_value=fake_proc) as run_mock:
+            result = desktop_ui._probe_peripherals()
+        self.assertEqual(result, payload)
+        run_kwargs = run_mock.call_args.kwargs
+        self.assertEqual(run_kwargs["env"]["PYTHONIOENCODING"], "utf-8")
+        self.assertEqual(run_kwargs["env"]["PYTHONUTF8"], "1")
+        self.assertGreaterEqual(run_kwargs["timeout"], 10.0)
+
+        with patch("desktop_ui.subprocess.run", side_effect=subprocess.TimeoutExpired("probe", 10.0)):
+            self.assertIsNone(desktop_ui._probe_peripherals())
+
+        # Transient probe failure (None) must not wipe previously known multi-device state.
+        device = desktop_ui.DeviceController(["--file-media"], "zh")
+        try:
+            device._set(fileMedia=False)
+            device._apply_peripheral_snapshot(payload)
+            self.assertTrue(device.state["hasSelectablePeripherals"])
+            device._on_peripherals_probed(None)
+            self.assertTrue(device.state["hasSelectablePeripherals"])
+            self.assertEqual(len(device.state["cameras"]), 2)
+        finally:
+            device.dispose()

@@ -15,7 +15,7 @@ import threading
 import time
 
 from app_paths import user_data_dir
-from camera_video_source import describe_video_source
+from camera_video_source import describe_video_source, probe_video_aspect_ratio
 from desktop_events import emit
 from media_formats import DEFAULT_AI_DOWN_AUDIO_FORMAT
 from media_source import FileMediaSource
@@ -618,7 +618,12 @@ class DeviceRtcRuntime:
             "down_audio_mt": ["alaw"], "down_video_mt": [],
             "audio_rate": 8000, "audio_channels": 1,
         }
-        stream.update(_stream_presentation_env())
+        presentation = _stream_presentation_env()
+        if "aspect_ratio" not in presentation:
+            aspect_ratio = probe_video_aspect_ratio(c.up_video_file, c.up_video_format)
+            if aspect_ratio is not None:
+                stream["aspect_ratio"] = aspect_ratio
+        stream.update(presentation)
         profiles = {
             "stream": stream,
             "call": {

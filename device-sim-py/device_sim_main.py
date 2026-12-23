@@ -71,6 +71,7 @@ if (__name__ == "__main__" and len(sys.argv) > 1
 # (including a missing binary) are then visible inside the window.
 if (__name__ == "__main__" and os.environ.get(WORKER_ENV) != "1"
         and not {"-h", "--help", "--headless", "--list-audio-devices",
+                 "--list-cameras", "--probe-devices-json",
                  "--package-smoke-test"}.intersection(sys.argv[1:])):
     try:
         from desktop_ui import DesktopUnavailable, launch
@@ -95,6 +96,11 @@ if getattr(sys, "frozen", False):
         for stream in (sys.stdout, sys.stderr):
             stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
         faulthandler.enable()
+
+if __name__ == "__main__" and "--probe-devices-json" in sys.argv[1:]:
+    from media_devices import probe_devices_payload
+    print(json.dumps(probe_devices_payload(), ensure_ascii=True), flush=True)
+    sys.exit(0)
 
 # ── 依赖检查 ──────────────────────────────────────────────────────────────────
 def _find_missing_deps(requirements):
@@ -226,7 +232,7 @@ def _print_bind_guide(homepage_url: str = "") -> None:
 def _fetch_binding_audio(server, code, token):
     """Fetch this Report's 8 kHz mono PCM without exposing its temporary JWT."""
     import requests
-    from audio_device import select_speaker
+    from audio_device import selected_speaker_key
     try:
         with requests.get(f"{server.rstrip('/')}/v1/device/tts", params={"code": code},
                           headers={"Authorization": f"Bearer {token}"}, stream=True,
@@ -243,7 +249,7 @@ def _fetch_binding_audio(server, code, token):
             if not pcm or len(pcm) % 2:
                 raise ValueError("验证码音频不完整")
         emit(binding_audio=base64.b64encode(pcm).decode("ascii"), code=code,
-             speaker=select_speaker())
+             speaker=selected_speaker_key())
     except requests.RequestException:
         emit(binding_error="无法连接语音服务，可直接输入屏幕上的验证码。", code=code)
     except (ValueError, RuntimeError, OSError) as exc:
@@ -375,15 +381,22 @@ def main():
                              "alaw_8khz 或 alaw_16khz")
     parser.add_argument("--list-audio-devices", action="store_true",
                         help="列出音频设备编号与名称后退出，不连接服务端")
+    parser.add_argument("--list-cameras", action="store_true",
+                        help="列出摄像头设备编号与名称后退出，不连接服务端")
+    parser.add_argument("--probe-devices-json", action="store_true",
+                        help=argparse.SUPPRESS)
     parser.add_argument("--mic-device", type=int, default=None,
                         help="--with-mic 使用的麦克风编号，系统默认输入设备")
     parser.add_argument("--speaker-device", type=int, default=None,
                         help="--with-mic 使用的扬声器编号，系统默认输出设备")
+    parser.add_argument("--mic-key", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--speaker-key", default="", help=argparse.SUPPRESS)
     parser.add_argument("--with-camera", action="store_true", dest="with_camera",
                         help="使用 PC 摄像头替代上行视频文件，输出 "
                              "15fps，实时查看和设备互呼 1280x720 H.264，微信视频上行 320x240")
-    parser.add_argument("--camera-index", default=0, type=int,
+    parser.add_argument("--camera-index", default=None, type=int,
                         help="--with-camera 使用的摄像头编号（默认 0）")
+    parser.add_argument("--camera-key", default="", help=argparse.SUPPRESS)
     _base = getattr(sys, "_MEIPASS", None) or os.path.join(os.path.dirname(__file__), "..")
     _assets = os.path.join(_base, "assets")
     _default_audio_file = os.path.join(_assets, DEFAULT_AUDIO_FILENAME)
@@ -510,12 +523,23 @@ def main():
         print(f"Desktop package ready: Qt {qVersion()}, TiRTC {TiRtcGetVersion().decode()}")
         return
 
+    if args.probe_devices_json:
+        from media_devices import probe_devices_payload
+        print(json.dumps(probe_devices_payload(), ensure_ascii=True), flush=True)
+        return
     if args.list_audio_devices:
         try:
             from audio_device import print_audio_devices
             print_audio_devices()
         except Exception as exc:
             parser.error(f"无法列出音频设备：{exc}")
+        return
+    if args.list_cameras:
+        try:
+            from media_devices import print_cameras
+            print_cameras()
+        except Exception as exc:
+            parser.error(f"无法列出摄像头设备：{exc}")
         return
     if sys.platform.startswith("linux"):
         args.file_media = True
@@ -524,7 +548,9 @@ def main():
     if args.up_video_file == "audio-only":
         args.up_video_file = ""
     if args.file_media and (args.with_mic or args.with_camera or
-                            args.mic_device is not None or args.speaker_device is not None):
+                            args.mic_device is not None or args.speaker_device is not None or
+                            args.camera_index is not None or
+                            args.mic_key or args.speaker_key or args.camera_key):
         parser.error("--file-media 不能与外设参数同时使用")
     use_default_peripherals = not (args.file_media or args.with_mic or args.with_camera)
     if use_default_peripherals:
@@ -533,7 +559,7 @@ def main():
         parser.error("选择音频设备需要启用麦克风")
     if not credentials_are_paired(args.device_id, args.device_key):
         parser.error("--device-id 和 --device-key 必须成对提供")
-    if args.camera_index < 0:
+    if args.camera_index is not None and args.camera_index < 0:
         parser.error("--camera-index 不能小于 0")
     if args.with_camera and args.up_video_format != "h264":
         parser.error("--with-camera 要求 --up-video-format=h264")
@@ -555,6 +581,9 @@ def main():
             )
         except ValueError as exc:
             parser.error(str(exc))
+    active_mic_name = ""
+    active_speaker_name = ""
+    active_camera_name = ""
     if args.with_mic:
         missing_hw_audio_deps = _find_missing_deps(_OPTIONAL_HW_AUDIO_DEPS)
         if missing_hw_audio_deps:
@@ -572,8 +601,56 @@ def main():
         except (ValueError, RuntimeError, OSError, AttributeError) as exc:
             parser.error(f"AI 音频配置失败：{exc}")
         try:
-            from audio_device import configure_audio_devices
-            configure_audio_devices(args.mic_device, args.speaker_device)
+            from audio_device import (
+                configure_audio_devices,
+                selected_device_names,
+                set_selected_audio_metadata,
+            )
+            from media_devices import list_audio_devices, resolve_saved_device
+
+            enumerated_audio = list_audio_devices()
+            mic_index = args.mic_device
+            speaker_index = args.speaker_device
+            resolved_mic_name = ""
+            resolved_spk_name = ""
+            resolved_spk_key = None
+
+            if mic_index is not None:
+                matched_mic = next((d for d in enumerated_audio.mics if d.index == mic_index), None)
+                resolved_mic_name = matched_mic.display_name if matched_mic is not None else ""
+            else:
+                mic_res = resolve_saved_device(
+                    args.mic_key, enumerated_audio.mics, kind_label="麦克风",
+                    log=lambda msg: print(msg, flush=True),
+                )
+                if not mic_res.used_default and mic_res.device is not None:
+                    mic_index = mic_res.device.index
+                if mic_res.device is not None:
+                    resolved_mic_name = mic_res.device.display_name
+
+            if speaker_index is not None:
+                matched_spk = next((d for d in enumerated_audio.speakers if d.index == speaker_index), None)
+                if matched_spk is not None:
+                    resolved_spk_name = matched_spk.display_name
+                    resolved_spk_key = matched_spk.key
+            else:
+                spk_res = resolve_saved_device(
+                    args.speaker_key, enumerated_audio.speakers, kind_label="扬声器",
+                    log=lambda msg: print(msg, flush=True),
+                )
+                if not spk_res.used_default and spk_res.device is not None:
+                    speaker_index = spk_res.device.index
+                    resolved_spk_key = spk_res.device.key
+                if spk_res.device is not None:
+                    resolved_spk_name = spk_res.device.display_name
+
+            configure_audio_devices(mic_index, speaker_index)
+            set_selected_audio_metadata(
+                mic_name=resolved_mic_name,
+                speaker_name=resolved_spk_name,
+                speaker_key=resolved_spk_key,
+            )
+            active_mic_name, active_speaker_name = selected_device_names()
         except Exception as exc:
             parser.error(f"音频设备配置失败：{exc}")
         try:
@@ -596,28 +673,46 @@ def main():
                 "python -m pip install -r requirements-camera.txt "
                 f"（缺少: {missing}）"
             )
+        from media_devices import list_cameras, resolve_saved_device
+
+        enumerated_cameras = list_cameras()
+        if args.camera_index is not None:
+            resolved_camera_index = args.camera_index
+            matched_cam = next((c for c in enumerated_cameras if c.index == resolved_camera_index), None)
+            active_camera_name = matched_cam.display_name if matched_cam is not None else ""
+        else:
+            cam_res = resolve_saved_device(
+                args.camera_key, enumerated_cameras, kind_label="摄像头",
+                log=lambda msg: print(msg, flush=True),
+            )
+            resolved_camera_index = cam_res.device.index if cam_res.device is not None else 0
+            active_camera_name = cam_res.device.display_name if cam_res.device is not None else ""
         try:
-            validate_camera_source(args.camera_index)
+            validate_camera_source(resolved_camera_index)
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
             if not (sys.platform in ("darwin", "win32") and use_default_peripherals
                     and os.environ.get(WORKER_ENV) == "1"
                     and not is_camera_source(args.up_video_file)):
                 parser.error(f"--with-camera 初始化失败: {exc}")
             args.with_camera = False
+            active_camera_name = ""
             fallback = "使用视频素材" if args.up_video_file else "以纯音频继续"
             print(f"[device] 摄像头初始化失败：{exc}。{fallback}，麦克风保持启用。",
                   file=sys.stderr, flush=True)
         else:
-            args.up_video_file = camera_source_uri(args.camera_index)
+            args.up_video_file = camera_source_uri(resolved_camera_index)
     if AUDIO_FORMATS[args.down_audio_format].codec not in ("alaw", "amr", "opus"):
         parser.error("--down-audio-format 必须使用 VoIP 支持的 alaw/amr/opus 编码")
 
     emit(media={"audio": None if args.with_mic else args.up_audio_file,
                 "video": args.up_video_file, "speaker": args.with_mic,
-                "voip_up_video_format": args.voip_up_video_format})
+                "voip_up_video_format": args.voip_up_video_format,
+                "mic_name": active_mic_name,
+                "speaker_name": active_speaker_name,
+                "camera_name": active_camera_name})
     if os.environ.get(WORKER_ENV) == "1" and args.with_mic:
-        from audio_device import select_speaker
-        emit(ringtone_speaker=select_speaker())
+        from audio_device import selected_speaker_key
+        emit(ringtone_speaker=selected_speaker_key())
     for label, path in (("上行音频", "" if args.with_mic else args.up_audio_file), ("上行视频", args.up_video_file),
                         ("AI 上行音频", "" if args.with_mic else args.ai_up_audio_file)):
         if (path and not is_camera_source(path)

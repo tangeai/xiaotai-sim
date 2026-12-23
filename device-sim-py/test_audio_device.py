@@ -179,5 +179,159 @@ class AudioSelectionTests(unittest.TestCase):
         self.assertIn("不支持", out.getvalue())
 
 
+class PeripheralAudioEnumerationTests(unittest.TestCase):
+    def test_windows_wasapi_only_avoids_multi_hostapi_duplication_and_loopback(self):
+        import media_devices
+
+        devices = [
+            dict(name="Microsoft Sound Mapper - Input", hostapi=0, max_input_channels=2, max_output_channels=0),
+            dict(name="Microphone (Realtek Audio)", hostapi=0, max_input_channels=2, max_output_channels=0),
+            dict(name="Microsoft Sound Mapper - Output", hostapi=0, max_input_channels=0, max_output_channels=2),
+            dict(name="Speakers (Realtek Audio)", hostapi=0, max_input_channels=0, max_output_channels=2),
+            dict(name="Primary Sound Capture Driver", hostapi=1, max_input_channels=2, max_output_channels=0),
+            dict(name="Microphone (Realtek Audio)", hostapi=1, max_input_channels=2, max_output_channels=0),
+            dict(name="Microphone (Realtek Audio)", hostapi=2, max_input_channels=2, max_output_channels=0),
+            dict(name="Speakers (Realtek Audio)", hostapi=2, max_input_channels=0, max_output_channels=2),
+            dict(name="Speakers (Realtek Audio) [Loopback]", hostapi=2, max_input_channels=2, max_output_channels=0),
+            dict(name="Virtual Monitor", hostapi=2, max_input_channels=2, max_output_channels=0, is_loopback=True),
+            dict(name="Microphone (Realtek Audio)", hostapi=3, max_input_channels=2, max_output_channels=0),
+        ]
+        apis = [
+            dict(name="MME", default_input_device=0, default_output_device=2),
+            dict(name="Windows DirectSound", default_input_device=4, default_output_device=-1),
+            dict(name="Windows WASAPI", default_input_device=6, default_output_device=7),
+            dict(name="Windows WDM-KS", default_input_device=10, default_output_device=-1),
+        ]
+        fake_sd = types.SimpleNamespace(
+            query_devices=lambda: devices,
+            query_hostapis=lambda: apis,
+            default=types.SimpleNamespace(device=(0, 2)),
+        )
+
+        result = media_devices.list_audio_devices(platform="win32", sd_module=fake_sd)
+        self.assertEqual(len(result.mics), 1)
+        self.assertEqual(len(result.speakers), 1)
+        self.assertEqual(result.mics[0].index, 6)
+        self.assertEqual(result.mics[0].key, "wasapi::Microphone (Realtek Audio)::0")
+        self.assertTrue(result.mics[0].is_default)
+        self.assertEqual(result.speakers[0].index, 7)
+        self.assertEqual(result.speakers[0].key, "wasapi::Speakers (Realtek Audio)::0")
+        self.assertTrue(result.speakers[0].is_default)
+
+    def test_windows_falls_back_to_mme_and_filters_sound_mapper_aliases(self):
+        import media_devices
+
+        devices = [
+            dict(name="Microsoft Sound Mapper - Input", hostapi=0, max_input_channels=2, max_output_channels=0),
+            dict(name="Primary Sound Capture Driver", hostapi=0, max_input_channels=2, max_output_channels=0),
+            dict(name="USB Mic", hostapi=0, max_input_channels=1, max_output_channels=0),
+            dict(name="Microsoft Sound Mapper - Output", hostapi=0, max_input_channels=0, max_output_channels=2),
+            dict(name="Primary Sound Driver", hostapi=0, max_input_channels=0, max_output_channels=2),
+            dict(name="USB Speaker", hostapi=0, max_input_channels=0, max_output_channels=2),
+        ]
+        apis = [
+            dict(name="MME", default_input_device=2, default_output_device=5),
+            dict(name="Windows WASAPI", default_input_device=-1, default_output_device=-1),
+        ]
+        fake_sd = types.SimpleNamespace(
+            query_devices=lambda: devices,
+            query_hostapis=lambda: apis,
+            default=types.SimpleNamespace(device=(2, 5)),
+        )
+
+        result = media_devices.list_audio_devices(platform="win32", sd_module=fake_sd)
+        self.assertEqual([d.name for d in result.mics], ["USB Mic"])
+        self.assertEqual([d.name for d in result.speakers], ["USB Speaker"])
+        self.assertEqual(result.mics[0].key, "mme::USB Mic::0")
+        self.assertTrue(result.mics[0].is_default)
+
+    def test_duplicate_names_append_suffix_and_macos_coreaudio_enumeration(self):
+        import media_devices
+
+        devices = [
+            dict(name="USB Mic", hostapi=0, max_input_channels=1, max_output_channels=0),
+            dict(name="USB Mic", hostapi=0, max_input_channels=1, max_output_channels=0),
+            dict(name="USB Mic", hostapi=0, max_input_channels=1, max_output_channels=0),
+            dict(name="MacBook Pro Speakers", hostapi=0, max_input_channels=0, max_output_channels=2),
+        ]
+        apis = [dict(name="Core Audio", default_input_device=0, default_output_device=3)]
+        fake_sd = types.SimpleNamespace(
+            query_devices=lambda: devices,
+            query_hostapis=lambda: apis,
+            default=types.SimpleNamespace(device=(0, 3)),
+        )
+
+        result = media_devices.list_audio_devices(platform="darwin", sd_module=fake_sd)
+        self.assertEqual([d.display_name for d in result.mics], ["USB Mic", "USB Mic #2", "USB Mic #3"])
+        self.assertEqual(
+            [d.key for d in result.mics],
+            ["coreaudio::USB Mic::0", "coreaudio::USB Mic::1", "coreaudio::USB Mic::2"],
+        )
+        self.assertEqual([d.is_default for d in result.mics], [True, False, False])
+        self.assertEqual(len(result.speakers), 1)
+        self.assertEqual(result.speakers[0].key, "coreaudio::MacBook Pro Speakers::0")
+
+    def test_find_mme_peer_matches_31_char_truncated_name(self):
+        long_wasapi = "Microphone (USB High Definition Audio Device)"
+        truncated_mme = long_wasapi[:31]
+        self.assertEqual(len(truncated_mme), 31)
+        devices = [
+            dict(name=truncated_mme, hostapi=0, max_input_channels=2, max_output_channels=0),
+            dict(name=long_wasapi, hostapi=1, max_input_channels=2, max_output_channels=0),
+        ]
+        apis = [dict(name="MME"), dict(name="Windows WASAPI")]
+        fake_sd = types.SimpleNamespace(
+            query_devices=lambda: devices,
+            query_hostapis=lambda: apis,
+        )
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            self.assertEqual(audio_device._find_mme_peer(1, want_input=True), 0)
+
+    def test_desktop_sound_resolves_speaker_key_and_refreshes_portaudio_on_miss(self):
+        import desktop_sound
+        import media_devices
+
+        state = {"refreshed": False}
+
+        def query_devices():
+            if not state["refreshed"]:
+                return [dict(name="Built-in Speaker", hostapi=0, max_input_channels=0, max_output_channels=2)]
+            return [
+                dict(name="Built-in Speaker", hostapi=0, max_input_channels=0, max_output_channels=2),
+                dict(name="USB Headset", hostapi=0, max_input_channels=0, max_output_channels=2),
+            ]
+
+        def terminate():
+            pass
+
+        def initialize():
+            state["refreshed"] = True
+
+        fake_sd = types.SimpleNamespace(
+            query_devices=query_devices,
+            query_hostapis=lambda: [dict(name="Windows WASAPI", default_output_device=0)],
+            default=types.SimpleNamespace(device=(-1, 0)),
+            _terminate=terminate,
+            _initialize=initialize,
+        )
+
+        self.assertEqual(
+            media_devices.resolve_audio_output_index(
+                "wasapi::USB Headset::0", platform="win32", sd_module=fake_sd,
+            ),
+            1,
+        )
+        self.assertTrue(state["refreshed"])
+        # Unplugged speaker falls back safely to None (system default).
+        self.assertIsNone(
+            media_devices.resolve_audio_output_index(
+                "wasapi::Missing Speaker::0", platform="win32", sd_module=fake_sd,
+            )
+        )
+        self.assertIsNone(desktop_sound._resolve_playback_device(None))
+        self.assertEqual(desktop_sound._resolve_playback_device(4), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

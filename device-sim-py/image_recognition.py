@@ -207,30 +207,13 @@ def prepare_image_file(
 
 def _grab_camera_image(camera_index: int, *, cv2_module=None):
     from PIL import Image
+    from camera_video_source import capture_macos_camera_jpeg, open_opencv_camera_capture
 
     if cv2_module is None and sys.platform == "darwin":
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            raise ValueError("macOS 摄像头拍照需要 FFmpeg，请先运行 brew install ffmpeg")
         try:
-            proc = subprocess.run(
-                [
-                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                    "-f", "avfoundation", "-framerate", "30", "-i", f"{camera_index}:none",
-                    "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=10,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise ValueError(f"摄像头 {camera_index} 采集超时，请检查系统相机权限") from None
-        if proc.returncode != 0 or not proc.stdout:
-            detail = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise ValueError(f"摄像头 {camera_index} 采集失败：{detail or '请检查相机权限'}")
-        return proc.stdout
+            return capture_macos_camera_jpeg(camera_index)
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from None
 
     if cv2_module is None:
         try:
@@ -238,18 +221,10 @@ def _grab_camera_image(camera_index: int, *, cv2_module=None):
         except ImportError:
             raise ValueError("当前环境未安装 opencv-python，无法采集摄像头画面") from None
 
-    backend = getattr(cv2_module, "CAP_DSHOW", None) if sys.platform == "win32" else None
-    capture = (
-        cv2_module.VideoCapture(camera_index, backend)
-        if backend is not None
-        else cv2_module.VideoCapture(camera_index)
-    )
-    if not capture.isOpened():
-        capture.release()
-        capture = cv2_module.VideoCapture(camera_index)
-    if not capture.isOpened():
-        capture.release()
-        raise ValueError(f"无法打开摄像头 {camera_index}；请检查设备编号和系统相机权限")
+    try:
+        capture = open_opencv_camera_capture(camera_index, cv2_module=cv2_module)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from None
 
     try:
         frame = None
