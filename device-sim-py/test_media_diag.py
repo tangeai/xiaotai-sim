@@ -260,26 +260,31 @@ class MediaDiagIntegrationTests(unittest.TestCase):
             video=SimpleNamespace(frame=SimpleNamespace(PictureType=SimpleNamespace(I="I", NONE="N"))),
         )
 
-        media_diag.reset()
         profile = camera_video_source.CameraProfile(320, 240, 200_000, 30)
-        source = camera_video_source.CameraVideoSource(
-            0, profile=profile, cv2_module=fake_cv2, av_module=fake_av,
-        )
-        try:
-            source.next_frame(force_key=True)
-            # Second call with no new capture frame produces a duplicate frame.
-            source.next_frame(force_key=False)
-        finally:
-            allow_next.set()
-            source.close()
+        for plat in ("linux", "win32"):
+            with self.subTest(platform=plat):
+                frame_ready.clear()
+                allow_next.clear()
+                media_diag.reset()
+                with mock.patch.object(camera_video_source.sys, "platform", plat):
+                    source = camera_video_source.CameraVideoSource(
+                        0, profile=profile, cv2_module=fake_cv2, av_module=fake_av,
+                    )
+                    try:
+                        source.next_frame(force_key=True)
+                        # Second call with no new capture frame produces a duplicate frame.
+                        source.next_frame(force_key=False)
+                    finally:
+                        allow_next.set()
+                        source.close()
 
-        snap = media_diag.snapshot()
-        self.assertEqual(snap.capture_mode, "OpenCV 320x240@30fps")
-        self.assertGreaterEqual(snap.capture_frames_total, 1)
-        self.assertEqual(snap.encode_frames_total, 2)
-        self.assertEqual(snap.encode_dup_frames_total, 1)
-        self.assertGreater(snap.encode_max_idr_kb, 0.0)
-        self.assertGreaterEqual(snap.encode_max_ms, 0.0)
+                snap = media_diag.snapshot()
+                self.assertEqual(snap.capture_mode, "OpenCV 320x240@30.0fps")
+                self.assertGreaterEqual(snap.capture_frames_total, 1)
+                self.assertEqual(snap.encode_frames_total, 2)
+                self.assertEqual(snap.encode_dup_frames_total, 1)
+                self.assertGreater(snap.encode_max_idr_kb, 0.0)
+                self.assertGreaterEqual(snap.encode_max_ms, 0.0)
 
     def test_rtc_stream_stop_service_stops_media_diag_periodic_thread(self):
         import rtc_stream

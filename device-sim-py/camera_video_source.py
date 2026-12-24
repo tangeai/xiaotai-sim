@@ -666,8 +666,13 @@ def open_opencv_camera_capture(
         h = actual_h if actual_h > 0 else profile.height
         detail = _format_opencv_mode_detail(w, h, actual_fps, actual_fourcc)
         if sys.platform == "win32":
-            mode_label = f"OpenCV({backend_name}) {detail}"
-            print(f"[camera] Windows OpenCV({backend_name}) 采集已启动: {detail}", flush=True)
+            prefix = (
+                f"OpenCV({backend_name})"
+                if backend_name and backend_name != "OpenCV"
+                else "OpenCV"
+            )
+            mode_label = f"{prefix} {detail}"
+            print(f"[camera] Windows {prefix} 采集已启动: {detail}", flush=True)
             media_diag.record_capture_mode(mode_label)
         elif actual_w > 0 and actual_h > 0:
             media_diag.record_capture_mode(f"OpenCV {detail}")
@@ -1308,14 +1313,14 @@ class CameraVideoSource:
                     den = capture.get(self._cv2.CAP_PROP_SAR_DEN)
                     ratio = num / den if num > 0 and den > 0 else 1.0
                     sample_aspect_ratio = ratio if math.isfinite(ratio) and ratio > 0 else 1.0
-                    fps_prop = getattr(self._cv2, "CAP_PROP_FPS", None)
-                    cap_fps = capture.get(fps_prop) if fps_prop is not None else 0
+                    cap_fps = _safe_capture_get(capture, getattr(self._cv2, "CAP_PROP_FPS", None))
+                    cap_fourcc = decode_fourcc(
+                        _safe_capture_get(capture, getattr(self._cv2, "CAP_PROP_FOURCC", None))
+                    )
                     h, w = capture_size
                     if sys.platform != "win32":
-                        if isinstance(cap_fps, (int, float)) and math.isfinite(cap_fps) and cap_fps > 0:
-                            media_diag.record_capture_mode(f"OpenCV {w}x{h}@{cap_fps:g}fps")
-                        else:
-                            media_diag.record_capture_mode(f"OpenCV {w}x{h}")
+                        detail = _format_opencv_mode_detail(w, h, cap_fps, cap_fourcc)
+                        media_diag.record_capture_mode(f"OpenCV {detail}")
                 with self._frame_ready:
                     self._latest_frame = frame, sample_aspect_ratio
                     self._latest_seq += 1
