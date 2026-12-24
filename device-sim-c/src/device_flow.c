@@ -409,6 +409,7 @@ int report_device(const char *server,
         char nonce[17];
         if (rand_hex(nonce, 8) != 0) {
             LOG_E("无法生成 Report 签名随机数");
+            cJSON_Delete(root);
             return -1;
         }
 
@@ -1183,7 +1184,7 @@ int device_media_profile_json(char *out, size_t capacity,
         "\"stream\":{\"up_audio_streamid\":%d,\"up_video_streamid\":%d,"
         "\"down_audio_streamid\":14,\"down_video_streamid\":15,\"up_audio_mt\":[\"%s\"],\"up_video_mt\":%s%s%s,"
         "\"down_audio_mt\":[\"alaw\"],\"down_video_mt\":[],"
-        "\"audio_rate\":8000,\"audio_channels\":1%s},"
+        "\"audio_rate\":%d,\"audio_channels\":1%s},"
         "\"call\":{\"up_audio_mt\":[\"%s\"],\"up_video_mt\":%s%s%s,"
         "\"down_audio_mt\":[\"%s\"],\"down_video_mt\":%s%s%s,"
         "\"audio_rate\":%d,\"audio_channels\":1,\"no_video\":%s},"
@@ -1191,7 +1192,7 @@ int device_media_profile_json(char *out, size_t capacity,
         DEVICE_SIM_CHIP_MODEL, DEVICE_SIM_BOARD_MODEL, DEVICE_SIM_FIRMWARE_VERSION,
         STREAM_ID_AUDIO, STREAM_ID_VIDEO,
         up->codec, has_video ? "[\"" : "[", has_video ? up_v->codec : "", has_video ? "\"]" : "]",
-        stream_pres,
+        up->sample_rate, stream_pres,
         up->codec, has_video ? "[\"" : "[", has_video ? up_v->codec : "", has_video ? "\"]" : "]",
         down->codec, has_video ? "[\"" : "[", has_video ? down_v->codec : "", has_video ? "\"]" : "]",
         down->sample_rate, has_video ? "false" : "true", voip_profile);

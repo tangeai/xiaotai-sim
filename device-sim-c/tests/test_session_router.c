@@ -41,6 +41,13 @@ int main(void) {
     _mqtt_call_incoming(&rt, incoming);
     assert(delivered == 1 && rejected == 1);
     cJSON_Delete(incoming);
+
+    /* P2-3: terminal quit alias exits cleanly like exit/e. */
+    g_stop = 0;
+    _handle_command(&rt, "quit");
+    assert(g_stop == 1);
+    g_stop = 0;
+
     session_arbiter_destroy(&rt.arbiter);
     session_coordinator_destroy(&rt.coordinator);
     puts("device-sim-c incoming idempotency tests passed");

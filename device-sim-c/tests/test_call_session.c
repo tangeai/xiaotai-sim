@@ -4,7 +4,8 @@
 #include "../src/call_session.c"
 #include <assert.h>
 
-static int acquired, requests, hangups, connects, failure;
+static int acquired, requests, hangups, connects, failure, remark_calls;
+static char last_remark_peer[64], last_remark_text[256];
 static CallState *current;
 
 int test_connect_to(const char *peer, const char *token, const char *room,
@@ -51,6 +52,23 @@ static int request(const char *url, const char *bearer, const char *body,
     str_copy(output, capacity, "{\"code\":200,\"data\":{\"token\":\"token\"}}");
     return 0;
 }
+static int remark_request(const char *url, const char *bearer, const char *body,
+                          char *output, size_t capacity, long *status) {
+    (void)bearer;
+    assert(strstr(url, "/v1/call/device/contacts/remark"));
+    cJSON *json = cJSON_Parse(body);
+    assert(json);
+    STR_COPY(last_remark_peer,
+             cJSON_GetStringValue(cJSON_GetObjectItem(json, "peer_id")));
+    STR_COPY(last_remark_text,
+             cJSON_GetStringValue(cJSON_GetObjectItem(json, "remark")));
+    cJSON_Delete(json);
+    remark_calls++;
+    *status = 200;
+    str_copy(output, capacity, "{\"code\":200}");
+    return 0;
+}
+
 int main(void) {
     http_post_test_hook = request;
     for (failure = 0; failure <= 5; failure++) {
@@ -77,6 +95,32 @@ int main(void) {
         }
         pthread_mutex_destroy(&cs.lock);
     }
+
+    /* P2-4: remark <N> <multi-word remark> must keep the first word. */
+    http_put_test_hook = remark_request;
+    CallState rcs = {0};
+    pthread_mutex_init(&rcs.lock, NULL);
+    STR_COPY(rcs.call_server, "https://call.test");
+    char peer0[] = "DEV-PEER-0";
+    char *peers[] = {peer0};
+    rcs.contact_device_ids = peers;
+    rcs.contact_count = 1;
+
+    remark_calls = 0;
+    call_session_dispatch(&rcs, "remark 0 living room camera");
+    assert(remark_calls == 1);
+    assert(strcmp(last_remark_peer, "DEV-PEER-0") == 0);
+    assert(strcmp(last_remark_text, "living room camera") == 0);
+
+    call_session_dispatch(&rcs, "remark 0 kitchen");
+    assert(remark_calls == 2);
+    assert(strcmp(last_remark_text, "kitchen") == 0);
+
+    call_session_dispatch(&rcs, "ct remark 0 master bedroom");
+    assert(remark_calls == 3);
+    assert(strcmp(last_remark_text, "master bedroom") == 0);
+
+    pthread_mutex_destroy(&rcs.lock);
     puts("device-sim-c call transaction tests passed");
     return 0;
 }

@@ -24,6 +24,7 @@
 #include "tirtc_ai.h"
 #include "tirtc_call.h"
 #include "tirtc_runtime.h"
+#include "tirtc_stream.h"
 #include "tirtc_voip.h"
 
 typedef struct {
@@ -60,6 +61,7 @@ static void test_device_media_profile(void) {
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(stream, "up_video_streamid")) == STREAM_ID_VIDEO);
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(stream, "down_audio_streamid")) == 14);
     assert(cJSON_GetNumberValue(cJSON_GetObjectItem(stream, "down_video_streamid")) == 15);
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItem(stream, "audio_rate")) == 16000);
     assert(cJSON_IsObject(cJSON_GetObjectItem(profiles, "voip")));
     assert(strcmp(cJSON_GetStringValue(cJSON_GetArrayItem(
         cJSON_GetObjectItem(stream, "down_audio_mt"), 0)), "alaw") == 0);
@@ -74,6 +76,8 @@ static void test_device_media_profile(void) {
                                      "alaw_8khz", "h264", "h264", 0,
                                      "{\"up_video_mt\":\"none\",\"down_video_mt\":\"none\"}", NULL) == 0);
     root = cJSON_Parse(body);
+    stream = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "profiles"), "stream");
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItem(stream, "audio_rate")) == 8000);
     call = cJSON_GetObjectItem(cJSON_GetObjectItem(root, "profiles"), "call");
     assert(cJSON_GetArraySize(cJSON_GetObjectItem(call, "up_video_mt")) == 0);
     assert(cJSON_GetArraySize(cJSON_GetObjectItem(call, "down_video_mt")) == 0);
@@ -495,6 +499,27 @@ static void test_ai_start_session_json_declares_codecs(void) {
     assert(ai_create_ex(
                "https://ai.example", "DEV001", "token", "audio.aac",
                "aac_adts_16khz", "alaw_8khz") == NULL);
+
+    /* P1-6: >512B WHIP peer_id fits in 1024B without truncation, and >1023B fails cleanly. */
+    char long_peer[701];
+    memset(long_peer, 'a', 700);
+    long_peer[700] = '\0';
+    char json_buf[2048];
+    snprintf(json_buf, sizeof(json_buf),
+             "{\"code\":200,\"data\":{\"peer_id\":\"%s\",\"token\":\"tok-1\",\"role_id\":\"r1\"}}",
+             long_peer);
+    char parsed_peer[1024] = "", parsed_tok[1024] = "", parsed_role[64] = "";
+    assert(ai_test_parse_token_response(json_buf, parsed_peer, sizeof(parsed_peer),
+                                        parsed_tok, sizeof(parsed_tok),
+                                        parsed_role, sizeof(parsed_role)) == 0);
+    assert(strlen(parsed_peer) == 700 && strcmp(parsed_peer, long_peer) == 0);
+    assert(strcmp(parsed_tok, "tok-1") == 0 && strcmp(parsed_role, "r1") == 0);
+
+    char small_peer[512] = "";
+    assert(ai_test_parse_token_response(json_buf, small_peer, sizeof(small_peer),
+                                        parsed_tok, sizeof(parsed_tok),
+                                        parsed_role, sizeof(parsed_role)) != 0);
+    assert(small_peer[0] == '\0');
 }
 
 static void test_media_subscription_policy(void) {
@@ -759,6 +784,7 @@ static void test_fixed_audio_and_mjpeg(void) {
     unlink(video_path);
 }
 
+
 static void test_invalid_amr(void) {
     char audio_path[] = "/tmp/tirtc-c-amr-XXXXXX";
     int fd = mkstemp(audio_path);
@@ -875,6 +901,7 @@ static void test_annexb_video(void) {
     unlink(video_path);
 }
 
+
 static void test_force_key_realigns_audio(void) {
     char audio_path[] = "/tmp/tirtc-c-key-audio-XXXXXX";
     char video_path[] = "/tmp/tirtc-c-key-video-XXXXXX";
@@ -926,6 +953,120 @@ static void test_force_key_realigns_audio(void) {
     file_media_source_close(&source);
     unlink(audio_path);
     unlink(video_path);
+}
+
+static void test_ai_audio_eof_and_stream_loop_and_h264_helpers(void) {
+    char audio_path[] = "/tmp/tirtc-c-eof-audio-XXXXXX";
+    char video_path[] = "/tmp/tirtc-c-eof-video-XXXXXX";
+    int audio_fd = mkstemp(audio_path);
+    int video_fd = mkstemp(video_path);
+    assert(audio_fd >= 0 && video_fd >= 0);
+
+    /* 2 frames of 40ms alaw 8kHz = 640 bytes; 4 frames of 20ms = 640 bytes */
+    unsigned char audio[640];
+    memset(audio, 0x11, 320);
+    memset(audio + 320, 0x22, 320);
+    static const unsigned char h264[] = {
+        0, 0, 0, 1, 0x67, 0x01,
+        0, 0, 0, 1, 0x65, 0x02,
+        0, 0, 0, 1, 0x41, 0x03
+    };
+    write_all(audio_fd, audio, sizeof(audio));
+    write_all(video_fd, h264, sizeof(h264));
+    close(audio_fd);
+    close(video_fd);
+
+    /* Direct FileMediaSource: loop_audio=0 returns 0 at EOF, loop_audio=1 wraps. */
+    FileMediaSource source;
+    assert(file_media_source_open(&source, audio_path,
+                                  audio_format_find("alaw_8khz"),
+                                  "", NULL, 40) == 0);
+    assert(source.loop_audio == 1);
+    const unsigned char *data = NULL;
+    size_t length = 0;
+    double duration = 0.0;
+    source.loop_audio = 0;
+    assert(file_media_source_next_audio(&source, &data, &length, &duration) == 1);
+    assert(data[0] == 0x11);
+    assert(file_media_source_next_audio(&source, &data, &length, &duration) == 1);
+    assert(data[0] == 0x22);
+    assert(file_media_source_next_audio(&source, &data, &length, &duration) == 0);
+    assert(file_media_source_next_audio(&source, &data, &length, &duration) == 0);
+    source.loop_audio = 1;
+    assert(file_media_source_next_audio(&source, &data, &length, &duration) == 1);
+    assert(data[0] == 0x11);
+    file_media_source_close(&source);
+
+    /* Linux adapter: DEVICE_BUSINESS_AI stops at EOF, DEVICE_BUSINESS_STREAM loops. */
+    DeviceMediaSource ai_src;
+    DeviceMediaSourceConfig ai_cfg = {
+        .audio_locator = audio_path,
+        .audio_format = "alaw_8khz",
+        .video_locator = "",
+        .video_format = "",
+        .audio_packet_ms = 20,
+        .business = DEVICE_BUSINESS_AI,
+    };
+    assert(device_media_source_open(&ai_src, &ai_cfg) == 0);
+    DeviceMediaPacket pkt;
+    for (int i = 0; i < 4; ++i)
+        assert(device_media_source_next_audio(&ai_src, &pkt) == 1);
+    assert(device_media_source_next_audio(&ai_src, &pkt) == 0);
+    device_media_source_close(&ai_src);
+
+    DeviceMediaSource stream_src;
+    DeviceMediaSourceConfig stream_cfg = ai_cfg;
+    stream_cfg.business = DEVICE_BUSINESS_STREAM;
+    assert(device_media_source_open(&stream_src, &stream_cfg) == 0);
+    for (int i = 0; i < 6; ++i)
+        assert(device_media_source_next_audio(&stream_src, &pkt) == 1);
+    device_media_source_close(&stream_src);
+
+    /* P2-1: Static library H264FileSource helpers return frames instead of 0. */
+    H264FileSource hsrc;
+    assert(h264_source_open(&hsrc, video_path, audio_path) == 0);
+    unsigned char apkt[320];
+    assert(h264_source_next_audio(&hsrc, apkt, sizeof(apkt)) == (int)sizeof(apkt));
+    assert(apkt[0] == 0x11);
+    unsigned char *vframe = NULL;
+    int is_key = 0;
+    int vlen = h264_source_next_video(&hsrc, &vframe, &is_key, 1);
+    assert(vlen > 0 && vframe != NULL && is_key == 1);
+    free(vframe);
+    h264_source_close(&hsrc);
+
+    unlink(audio_path);
+    unlink(video_path);
+}
+
+static void test_linux_stdin_eof_sleeps_instead_of_spinning(void) {
+    int saved_stdin = dup(STDIN_FILENO);
+    assert(saved_stdin >= 0);
+    int devnull = open("/dev/null", O_RDONLY);
+    assert(devnull >= 0);
+    assert(dup2(devnull, STDIN_FILENO) >= 0);
+    close(devnull);
+    clearerr(stdin);
+
+    device_adapter_reset_for_testing();
+    assert(linux_device_adapter_install_default() == 0);
+
+    DeviceProductAction action;
+    memset(&action, 0, sizeof(action));
+    int64_t t0 = now_ms();
+    assert(device_product_poll_action(&action, 40) == 0);
+    int64_t t1 = now_ms();
+    assert(t1 - t0 >= 25);
+
+    assert(device_product_poll_action(&action, 40) == 0);
+    int64_t t2 = now_ms();
+    assert(t2 - t1 >= 25);
+
+    assert(dup2(saved_stdin, STDIN_FILENO) >= 0);
+    close(saved_stdin);
+    clearerr(stdin);
+    device_adapter_reset_for_testing();
+    assert(linux_device_adapter_install_default() == 0);
 }
 
 typedef struct {
@@ -1430,6 +1571,132 @@ static void test_voip_malformed_cancel_and_failed_recovery(void) {
     voip_destroy(voip);
 }
 
+static pthread_mutex_t g_voip_post_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int g_voip_post_count = 0;
+static char g_voip_post_url[256] = "";
+static char g_voip_post_bearer[128] = "";
+static char g_voip_post_body[512] = "";
+
+static int mock_voip_call_ended_post(const char *url, const char *bearer,
+                                     const char *json_body,
+                                     char *body_buf, size_t body_cap,
+                                     long *http_code) {
+    pthread_mutex_lock(&g_voip_post_mtx);
+    g_voip_post_count++;
+    STR_COPY(g_voip_post_url, url);
+    STR_COPY(g_voip_post_bearer, bearer);
+    STR_COPY(g_voip_post_body, json_body);
+    pthread_mutex_unlock(&g_voip_post_mtx);
+    *http_code = 200;
+    str_copy(body_buf, body_cap, "{\"code\":0,\"msg\":\"ok\"}");
+    return 0;
+}
+
+static void test_voip_call_ended_history_and_outgoing_cancel_ignore(void) {
+    char history_path[] = "/tmp/tirtc-c-voip-hist-XXXXXX";
+    int fd = mkstemp(history_path);
+    assert(fd >= 0);
+    close(fd);
+    unlink(history_path);
+
+    pthread_mutex_lock(&g_voip_post_mtx);
+    g_voip_post_count = 0;
+    g_voip_post_url[0] = '\0';
+    g_voip_post_bearer[0] = '\0';
+    g_voip_post_body[0] = '\0';
+    pthread_mutex_unlock(&g_voip_post_mtx);
+    voip_test_set_http_post_hook(mock_voip_call_ended_post);
+
+    VoipState *voip = voip_create(
+        "https://voip.example", "device-1", "jwt-123", "audio.g711a");
+    assert(voip);
+    assert(voip_configure_room_history(voip, history_path) == 0);
+
+    /* P1-3: Out-of-order call_cancel before call_incoming reports call-ended and blocks late incoming. */
+    cJSON *ooo_cancel = cJSON_Parse(
+        "{\"wx_app_id\":\"wxapp1\",\"wx_room_id\":\"room-ooo\"}");
+    assert(ooo_cancel);
+    voip_on_call_cancel(voip, ooo_cancel);
+    cJSON_Delete(ooo_cancel);
+    voip_test_wait_call_ended_idle(voip);
+
+    pthread_mutex_lock(&g_voip_post_mtx);
+    assert(g_voip_post_count == 1);
+    assert(strcmp(g_voip_post_url,
+                  "https://voip.example/v1/voip/device/call-ended") == 0);
+    assert(strcmp(g_voip_post_bearer, "jwt-123") == 0);
+    cJSON *sent = cJSON_Parse(g_voip_post_body);
+    pthread_mutex_unlock(&g_voip_post_mtx);
+    assert(sent);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(sent, "wx_app_id")),
+                  "wxapp1") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(sent, "wx_room_id")),
+                  "room-ooo") == 0);
+    cJSON_Delete(sent);
+
+    cJSON *late_incoming = cJSON_Parse(
+        "{\"wx_app_id\":\"wxapp1\",\"wx_room_id\":\"room-ooo\","
+        "\"peer_id\":\"peer\",\"token\":\"tok\"}");
+    assert(late_incoming);
+    voip_on_call_incoming(voip, late_incoming);
+    assert(!voip_has_pending(voip));
+    cJSON_Delete(late_incoming);
+
+    /* P1-4: Active cancel of outgoing call writes ignored_call_id and blocks late ringback recovery. */
+    int recovered = 0;
+    voip_set_recovered_start_callback(voip, count_recovered_start, &recovered);
+    voip_test_set_outgoing(voip, "openid-1", "call-out-99");
+    voip_stop_session(voip);
+    cJSON *late_ringback = cJSON_Parse(
+        "{\"wx_app_id\":\"wxapp1\",\"wx_room_id\":\"room-late-out\","
+        "\"wx_call_id\":\"call-out-99\",\"wx_from\":\"device-1\","
+        "\"wx_user_openid\":\"openid-1\",\"peer_id\":\"peer\",\"token\":\"tok\"}");
+    assert(late_ringback);
+    voip_on_call_incoming(voip, late_ringback);
+    assert(recovered == 0);
+    assert(!voip_is_active(voip));
+    assert(!voip_has_pending(voip));
+    cJSON_Delete(late_ringback);
+
+    voip_destroy(voip);
+
+    /* Persistence across restart: new VoipState reloads history and blocks room-ooo. */
+    VoipState *voip2 = voip_create(
+        "https://voip.example", "device-1", "jwt-123", "audio.g711a");
+    assert(voip2);
+    assert(voip_configure_room_history(voip2, history_path) == 0);
+    cJSON *replay = cJSON_Parse(
+        "{\"wx_app_id\":\"wxapp1\",\"wx_room_id\":\"room-ooo\","
+        "\"peer_id\":\"peer\",\"token\":\"tok\"}");
+    assert(replay);
+    voip_on_call_incoming(voip2, replay);
+    assert(!voip_has_pending(voip2));
+    cJSON_Delete(replay);
+
+    cJSON *fresh = cJSON_Parse(
+        "{\"wx_app_id\":\"wxapp1\",\"wx_room_id\":\"room-fresh\","
+        "\"peer_id\":\"peer\",\"token\":\"tok\"}");
+    assert(fresh);
+    voip_on_call_incoming(voip2, fresh);
+    assert(voip_has_pending(voip2));
+    cJSON_Delete(fresh);
+
+    cJSON *fresh_cancel = cJSON_Parse(
+        "{\"wx_app_id\":\"wxapp1\",\"wx_room_id\":\"room-fresh\"}");
+    assert(fresh_cancel);
+    voip_on_call_cancel(voip2, fresh_cancel);
+    cJSON_Delete(fresh_cancel);
+    voip_test_wait_call_ended_idle(voip2);
+    assert(!voip_has_pending(voip2));
+    pthread_mutex_lock(&g_voip_post_mtx);
+    assert(g_voip_post_count == 2);
+    pthread_mutex_unlock(&g_voip_post_mtx);
+
+    voip_destroy(voip2);
+    voip_test_set_http_post_hook(NULL);
+    unlink(history_path);
+}
+
 static void test_audio_only_call_downgrades_incoming_video(void) {
     CallState *call = call_create_ex(
         "https://call.example", "device-1", "token",
@@ -1810,11 +2077,14 @@ int main(void) {
     test_encoded_audio_containers();
     test_annexb_video();
     test_force_key_realigns_audio();
+    test_ai_audio_eof_and_stream_loop_and_h264_helpers();
+    test_linux_stdin_eof_sleeps_instead_of_spinning();
     test_callback_guard();
     test_callback_control_queue();
     test_coordinator_switching();
     test_session_arbiter_policy();
     test_voip_malformed_cancel_and_failed_recovery();
+    test_voip_call_ended_history_and_outgoing_cancel_ignore();
     test_audio_only_call_downgrades_incoming_video();
     test_ai_connect_timeout();
     test_process_runtime_single_sdk_lifecycle();

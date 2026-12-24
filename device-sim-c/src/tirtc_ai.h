@@ -55,6 +55,10 @@ void ai_poll(AiState *as);
 #ifdef DEVICE_SIM_TESTING
 void ai_test_force_connect_timeout(AiState *as);
 char *ai_test_build_start_session_json(AiState *as, const char *request_id);
+int ai_test_parse_token_response(const char *json,
+                                 char *peer_id_out, size_t pid_size,
+                                 char *token_out, size_t tok_size,
+                                 char *role_id_out, size_t rid_size);
 #endif
 
 #ifdef __cplusplus

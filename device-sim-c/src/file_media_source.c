@@ -30,7 +30,12 @@ typedef struct {
 static int _read_file(const char *path, unsigned char **out, size_t *out_size) {
     FILE *fp = fopen(path, "rb");
     if (!fp) {
-        LOG_E("无法打开媒体文件 %s: %s", path, strerror(errno));
+        int err = errno;
+        if (err == ENOENT)
+            LOG_E("无法打开媒体文件 %s: %s（请确认在 device-sim-c/ 目录运行，或通过命令行参数指定路径）",
+                  path, strerror(err));
+        else
+            LOG_E("无法打开媒体文件 %s: %s", path, strerror(err));
         return -1;
     }
     if (fseek(fp, 0, SEEK_END) != 0) {
@@ -467,8 +472,12 @@ int file_media_source_open(FileMediaSource *source,
     memset(source, 0, sizeof(*source));
     source->audio_format = audio_format;
     source->video_format = video_format;
-    if (_read_file(audio_path, &source->audio_data, &source->audio_size) != 0 ||
-        _parse_audio(source, audio_packet_ms) != 0 || !source->audio_count) {
+    source->loop_audio = 1;
+    if (_read_file(audio_path, &source->audio_data, &source->audio_size) != 0) {
+        file_media_source_close(source);
+        return -1;
+    }
+    if (_parse_audio(source, audio_packet_ms) != 0 || !source->audio_count) {
         LOG_E("音频文件内容与格式 %s 不匹配: %s", audio_format->name, audio_path);
         file_media_source_close(source);
         return -1;
@@ -502,7 +511,10 @@ int file_media_source_next_audio(FileMediaSource *source,
                                  double *duration_ms) {
     if (!source || !data || !length || !duration_ms || !source->audio_count)
         return 0;
-    if (source->audio_index >= source->audio_count) source->audio_index = 0;
+    if (source->audio_index >= source->audio_count) {
+        if (!source->loop_audio) return 0;
+        source->audio_index = 0;
+    }
     const FileMediaChunk *chunk = &source->audio_chunks[source->audio_index++];
     *data = source->audio_data + chunk->offset;
     *length = chunk->length;

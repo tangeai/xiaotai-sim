@@ -353,7 +353,7 @@ static void _print_commands(void) {
     printf("[terminal] room create [密码] | room join 房间号 [密码] | room leave | room status | room ptt down/up\n");
     printf("[terminal] wxcall [N] [video|audio] | call [N|device_id] [video|audio] | aicall\n");
     printf("[terminal] accept/reject [reason] | cancel | hangup | ct list|pending|add|accept|reject|del|remark\n");
-    printf("[terminal] room | help | exit（缩写: w/a/r/h/e）\n");
+    printf("[terminal] room | help | exit/quit（缩写: w/a/r/h/e）\n");
 }
 
 static int _parse_index(const char *text, int *index) {
@@ -560,7 +560,7 @@ static void _handle_command(DeviceRuntime *rt, const char *line) {
     if (strcmp(command, "aicall") == 0) {
         if (_begin_session(rt, SESSION_AI, 0, "") != 0)
             return;
-        char peer[512] = "", token[1024] = "", role[64] = "";
+        char peer[1024] = "", token[1024] = "", role[64] = "";
         if (ai_get_token(rt->ai_server, rt->mqtt_token, rt->device_id, peer, sizeof(peer), token, sizeof(token), role, sizeof(role)) != 0 ||
             ai_start_session(rt->ai, peer, token, rt->ai_audio, rt->device_id, role) != 0)
             session_arbiter_finish(&rt->arbiter, SESSION_AI);
@@ -585,7 +585,8 @@ static void _handle_command(DeviceRuntime *rt, const char *line) {
         }
         return;
     }
-    if (strcmp(command, "exit") == 0 || strcmp(command, "e") == 0) {
+    if (strcmp(command, "exit") == 0 || strcmp(command, "quit") == 0 ||
+        strcmp(command, "e") == 0) {
         g_stop = 1;
         return;
     }
@@ -1044,6 +1045,23 @@ int device_reference_run(int argc, char *argv[]) {
         return 1;
     }
     ai_configure_receive_dir(rt.ai, down_media_dir);
+    {
+        char voip_history_path[512];
+        const char *slash = creds_file ? strrchr(creds_file, '/') : NULL;
+        if (slash) {
+            size_t dir_len = (size_t)(slash - creds_file);
+            if (dir_len == 0)
+                snprintf(voip_history_path, sizeof(voip_history_path),
+                         "/voip_ended_rooms.json");
+            else
+                snprintf(voip_history_path, sizeof(voip_history_path),
+                         "%.*s/voip_ended_rooms.json", (int)dir_len, creds_file);
+        } else {
+            snprintf(voip_history_path, sizeof(voip_history_path),
+                     "voip_ended_rooms.json");
+        }
+        (void)voip_configure_room_history(rt.voip, voip_history_path);
+    }
     if (voip_configure_media(rt.voip, audio_path, up_audio_spec->name,
                              video_path, up_video_spec->name) != 0) {
         LOG_E("配置 VoIP 上行媒体源失败");

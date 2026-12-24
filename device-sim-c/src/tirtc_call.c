@@ -683,18 +683,22 @@ static void *_media_worker(void *arg) {
                 LOG_W("媒体发送失败，连接已断开 rc=%d", rc);
                 break;
             }
-            if (++consec_fail >= 3) {
+            if (rc == TIRTC_E_BUSY) {
+                if (!send_audio) {
+                    pthread_mutex_lock(&s_conn_mtx);
+                    s_force_key = 1;
+                    pthread_mutex_unlock(&s_conn_mtx);
+                }
+                LOG_D("发送互呼%s帧遇忙 (TIRTC_E_BUSY)，短退避重试",
+                      send_audio ? "音频" : "视频");
+                sleep_ms(15);
+            } else if (++consec_fail >= 3) {
                 LOG_E("连续 3 次发送失败，断开");
                 TiRtcDisconnect(conn);
                 break;
             }
-            if (!send_audio && rc == TIRTC_E_BUSY) {
-                pthread_mutex_lock(&s_conn_mtx);
-                s_force_key = 1;
-                pthread_mutex_unlock(&s_conn_mtx);
-            }
         } else {
-            first_video = 0;
+            if (!send_audio) first_video = 0;
             consec_fail = 0;
         }
     }

@@ -29,6 +29,7 @@ typedef struct {
 
     const AudioFormat *audio_format;
     const VideoFormat *video_format;
+    int loop_audio;
 } FileMediaSource;
 
 /*
