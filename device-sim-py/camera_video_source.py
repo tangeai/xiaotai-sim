@@ -202,7 +202,9 @@ def _read_exact(stream, size: int, *, deadline: float | None = None) -> bytes:
     if stream is None or size <= 0:
         return b""
     fd = None
-    if deadline is not None and sys.platform != "win32":
+    # Windows select.select() only supports sockets, never subprocess pipes; check os.name
+    # as well as sys.platform so macOS-emulating tests running on Windows never select() pipes.
+    if deadline is not None and os.name != "nt" and sys.platform != "win32":
         fileno = getattr(stream, "fileno", None)
         if callable(fileno):
             try:
@@ -226,23 +228,26 @@ def _read_exact(stream, size: int, *, deadline: float | None = None) -> bytes:
                 return b""
             if not ready:
                 return b""
-        if is_raw:
-            count = stream.readinto(view[received:])
-            if not count:
-                return b""
-            received += count
-        else:
-            chunk = stream.read(size - received)
-            if not chunk:
-                return b""
-            if received == 0 and len(chunk) == size:
-                return bytes(chunk)
-            end = received + len(chunk)
-            if end > size:
-                view[received:size] = chunk[:size - received]
-                return bytes(buf)
-            view[received:end] = chunk
-            received = end
+        try:
+            if is_raw:
+                count = stream.readinto(view[received:])
+                if not count:
+                    return b""
+                received += count
+            else:
+                chunk = stream.read(size - received)
+                if not chunk:
+                    return b""
+                if received == 0 and len(chunk) == size:
+                    return bytes(chunk)
+                end = received + len(chunk)
+                if end > size:
+                    view[received:size] = chunk[:size - received]
+                    return bytes(buf)
+                view[received:end] = chunk
+                received = end
+        except (OSError, ValueError):
+            return b""
     return bytes(buf)
 
 

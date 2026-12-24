@@ -30,7 +30,11 @@ def _library(name):
                       (f'{name}.dll', f'lib{name}.dll', f'lib{name}-0.dll',
                        f'lib{name}.so', f'lib{name}.so.0', f'lib{name}.dylib')]
     else:
-        found = find_library(name)
+        try:
+            found = find_library(name)
+        except (KeyError, OSError):
+            # Windows ctypes.util.find_library indexes os.environ['PATH'] directly.
+            found = None
         candidates = [found] if found else []
         if name == 'opus' and sys.platform == 'win32':
             try:
@@ -205,7 +209,7 @@ def is_opus_encode_available() -> bool:
     try:
         with AudioCodec("opus_16khz", encode=True):
             return True
-    except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError, KeyError):
         return False
 
 

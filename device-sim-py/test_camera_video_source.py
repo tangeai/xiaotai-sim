@@ -561,6 +561,37 @@ class CameraVideoSourceTests(unittest.TestCase):
         # Active final tier shuts down cleanly on release().
         self.assertTrue(procs[3].terminated)
 
+    def test_read_exact_handles_closed_stream_and_skips_select_on_windows_pipes(self):
+        import io
+        from camera_video_source import _read_exact
+
+        closed_stream = io.BytesIO(b"1234")
+        closed_stream.close()
+        self.assertEqual(_read_exact(closed_stream, 4), b"")
+
+        class _PipeStream:
+            def __init__(self, payload):
+                self._payload = payload
+
+            def fileno(self):
+                return 42
+
+            def read(self, size=-1):
+                data, self._payload = self._payload[:size], self._payload[size:]
+                return data
+
+        # Even when sys.platform is mocked to 'darwin' on a Windows host (os.name == 'nt'),
+        # _read_exact must not call select.select() on a pipe fd.
+        with patch("camera_video_source.os.name", "nt"), \
+                patch("camera_video_source.sys", SimpleNamespace(platform="darwin")), \
+                patch("camera_video_source.select.select",
+                      side_effect=OSError("WinError 10038: not a socket")) as select_mock:
+            self.assertEqual(
+                _read_exact(_PipeStream(b"abcdef"), 6, deadline=time.monotonic() + 1.0),
+                b"abcdef",
+            )
+        select_mock.assert_not_called()
+
     def test_macos_avfoundation_input_candidates_order_and_low_latency_flags(self):
         default_tiers = macos_avfoundation_input_candidates(1, profile=DEFAULT_CAMERA)
         self.assertEqual(len(default_tiers), 4)
