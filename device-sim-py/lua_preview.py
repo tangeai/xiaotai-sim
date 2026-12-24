@@ -185,10 +185,18 @@ class PreviewWindow(QWidget):
 
 
 def launch(path, xiaotai_root, local_visit, render_path):
-    if (sys.platform.startswith("linux")
-            and not any(os.getenv(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"))):
-        print("Lua 模拟需要图形显示环境。", file=sys.stderr)
-        return 1
+    if sys.platform.startswith("linux"):
+        from desktop_ui import DesktopUnavailable, ensure_linux_qt_display
+
+        try:
+            ensure_linux_qt_display()
+        except DesktopUnavailable as exc:
+            reason = str(exc).rstrip("。.")
+            print(
+                f"Lua 模拟需要图形显示环境：{reason}。请安装 Qt 桌面依赖并在图形环境中运行。",
+                file=sys.stderr,
+            )
+            return 1
     app = QApplication([sys.argv[0]])
     app.setOrganizationName("XiaoTai")
     app.setApplicationName("LuaPreview")

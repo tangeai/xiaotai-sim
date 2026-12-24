@@ -48,6 +48,17 @@ if not _is_supported_python():
         "请使用 Python 3.10–3.14。"
     )
 
+if __name__ == "__main__" and "--probe-qt-platform" in sys.argv[1:]:
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except Exception:
+        pass
+    from PySide6.QtGui import QGuiApplication
+    _probe_app = QGuiApplication(["probe"])
+    _probe_app.quit()
+    sys.exit(0)
+
 if (__name__ == "__main__" and len(sys.argv) > 1
         and sys.argv[1].split("=", 1)[0] == "--lua-script"):
     parser = argparse.ArgumentParser(description="用 xiaotai 脚本宿主运行 Lua 应用")
@@ -67,25 +78,36 @@ if (__name__ == "__main__" and len(sys.argv) > 1
     sys.exit(launch(preview_args.lua_script, preview_args.xiaotai_root,
                     preview_args.local_visit, preview_args.checkpoint_render))
 
+def _try_launch_desktop(argv):
+    """Launch desktop UI unless unavailable; on Linux fall back cleanly to CLI."""
+    from desktop_i18n import desktop_language, translator
+
+    tr = translator(desktop_language())
+    try:
+        from desktop_ui import DesktopUnavailable, launch
+    except (ImportError, OSError):
+        desktop_error = tr("缺少 Qt 图形组件，请安装 requirements.txt 中的依赖。")
+    else:
+        try:
+            sys.exit(launch(argv))
+        except (DesktopUnavailable, RuntimeError) as exc:
+            desktop_error = str(exc)
+    if not sys.platform.startswith("linux"):
+        sys.exit(desktop_error)
+    print(
+        f"[device] {tr('{reason}使用终端和模拟音视频文件继续运行。', reason=desktop_error)}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 # Start the window before native SDK and media imports. Worker startup errors
 # (including a missing binary) are then visible inside the window.
 if (__name__ == "__main__" and os.environ.get(WORKER_ENV) != "1"
         and not {"-h", "--help", "--headless", "--list-audio-devices",
                  "--list-cameras", "--probe-devices-json",
-                 "--package-smoke-test"}.intersection(sys.argv[1:])):
-    try:
-        from desktop_ui import DesktopUnavailable, launch
-    except ImportError:
-        from desktop_i18n import desktop_language, translator
-        desktop_error = translator(desktop_language())("缺少 Qt 图形组件，请安装 requirements.txt 中的依赖。")
-    else:
-        try:
-            sys.exit(launch(sys.argv[1:]))
-        except DesktopUnavailable as exc:
-            desktop_error = str(exc)
-    if not sys.platform.startswith("linux"):
-        sys.exit(desktop_error)
-    print(f"[device] {desktop_error} 使用终端和模拟音视频文件继续运行。", file=sys.stderr, flush=True)
+                 "--probe-qt-platform", "--package-smoke-test"}.intersection(sys.argv[1:])):
+    _try_launch_desktop(sys.argv[1:])
 
 if getattr(sys, "frozen", False):
     if sys.platform == "darwin":
@@ -545,17 +567,28 @@ def main():
         except Exception as exc:
             parser.error(f"无法列出摄像头设备：{exc}")
         return
-    if sys.platform.startswith("linux"):
-        args.file_media = True
+    has_peripheral_args = bool(
+        args.with_mic
+        or args.with_camera
+        or args.mic_device is not None
+        or args.speaker_device is not None
+        or args.camera_index is not None
+        or args.mic_key
+        or args.speaker_key
+        or args.camera_key
+    )
     if args.file_media and is_camera_source(args.up_video_file):
         parser.error("--file-media 需要视频文件路径")
+    if args.file_media and has_peripheral_args:
+        parser.error("--file-media 不能与外设参数同时使用")
+    if sys.platform.startswith("linux"):
+        if has_peripheral_args or is_camera_source(args.up_video_file):
+            parser.error(
+                "Linux 暂不支持本机麦克风/摄像头外设采集，仅支持模拟音视频文件模式，请移除外设参数后重试"
+            )
+        args.file_media = True
     if args.up_video_file == "audio-only":
         args.up_video_file = ""
-    if args.file_media and (args.with_mic or args.with_camera or
-                            args.mic_device is not None or args.speaker_device is not None or
-                            args.camera_index is not None or
-                            args.mic_key or args.speaker_key or args.camera_key):
-        parser.error("--file-media 不能与外设参数同时使用")
     use_default_peripherals = not (args.file_media or args.with_mic or args.with_camera)
     if use_default_peripherals:
         args.with_mic = args.with_camera = True
@@ -735,7 +768,7 @@ def main():
                 and (not os.path.isfile(path) or os.path.getsize(path) == 0)):
             parser.error(
                 f"{label}素材不存在或为空: {path}。"
-                "请先在 device-sim/device-sim-py 目录执行: bash ../scripts/gen_assets.sh"
+                "请先在 xiaotai-sim/device-sim-py 目录执行: bash ../scripts/gen_assets.sh"
             )
     try:
         os.makedirs(args.down_media_dir, exist_ok=True)

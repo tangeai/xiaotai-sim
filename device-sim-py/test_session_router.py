@@ -848,6 +848,45 @@ class TerminalControllerTests(unittest.TestCase):
         voip.hangup.assert_not_called()
         call.do_hangup.assert_not_called()
 
+    def test_quit_alias_exits_cleanly_and_is_listed_in_help(self):
+        coordinator = mock.Mock(current=SessionKind.STREAM)
+        voip, ai, call = mock.Mock(), mock.Mock(), mock.Mock()
+        terminal = TerminalController(coordinator, voip, ai, call)
+
+        self.assertTrue(TerminalController._is_exit_command("quit"))
+        self.assertTrue(TerminalController._is_exit_command("QUIT"))
+
+        stop_event = threading.Event()
+        with redirect_stdout(io.StringIO()) as out:
+            terminal.execute("quit", stop_event)
+        self.assertTrue(stop_event.is_set())
+        self.assertEqual(out.getvalue(), "")
+
+        loop_stop = threading.Event()
+        terminal._readline = mock.Mock(side_effect=["quit\n", ""])
+        with redirect_stdout(io.StringIO()) as loop_out:
+            terminal.run_cmd_loop(loop_stop)
+        self.assertTrue(loop_stop.is_set())
+        self.assertIn("quit", loop_out.getvalue())
+        self.assertNotIn("未知命令", loop_out.getvalue())
+
+        # Verify Windows interactive console (msvcrt) also exits cleanly on "quit".
+        win_terminal = TerminalController(coordinator, voip, ai, call)
+        win_stop = threading.Event()
+        console = mock.Mock()
+        console.kbhit.return_value = True
+        console.getwch.side_effect = list("quit\r")
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        with mock.patch("session_router.os.name", "nt"), \
+                mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.dict(sys.modules, {"msvcrt": console}), \
+                mock.patch.object(sys, "stdin", stdin), \
+                redirect_stdout(io.StringIO()) as win_out:
+            win_terminal.run_cmd_loop(win_stop)
+        self.assertTrue(win_stop.is_set())
+        self.assertNotIn("未知命令", win_out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,7 +53,7 @@ Windows 和 macOS 的电脑外设会话（AI 对讲、实时流对讲、微信 V
 
 ### 文件模式
 
-Ubuntu / WSL 使用文件模式。Windows 和 macOS 加 `--file-media` 切换。窗口中可用「选择音频」「选择视频」更换素材并重启。也可以在启动时指定文件和编码。
+Linux（Ubuntu / WSL）源码运行当前仅使用模拟音视频文件模式，不支持 `--with-mic`、`--with-camera` 等本机外设采集参数。Windows 和 macOS 加 `--file-media` 切换。窗口中可用「选择音频」「选择视频」更换素材并重启。也可以在启动时指定文件和编码。
 
 ```text
 python device_sim_main.py --file-media
@@ -95,8 +95,8 @@ AI 对讲下行默认是 16 kHz、单声道 Opus。电脑外设模式下未指�
 
 | 场景 | 安装方式 |
 |---|---|
-| Ubuntu / WSL 用 `--list-audio-devices` 查看音频设备 | `sudo apt install libportaudio2`，然后执行 `python -m pip install -r requirements-audio.txt`。 |
-| AI 外设音频使用 Opus | macOS 执行 `brew install opus`，Windows 随 Python 依赖安装。 |
+| Ubuntu / WSL 用 `--list-audio-devices` 查看音频设备 | `sudo apt install libportaudio2`，然后执行 `python -m pip install -r requirements-audio.txt`（仅用于查看设备列表；Linux 源码运行当前使用模拟音视频文件模式，不支持 `--with-mic` / `--mic-device` 采集）。 |
+| AI 外设音频 / AI 录音笔使用 Opus | Ubuntu 执行 `sudo apt install libopus0`（AI 录音笔优先以 Ogg/Opus 压缩上传，缺少时自动回退 WAV），macOS 执行 `brew install opus`，Windows 随 Python 依赖安装。 |
 | AI 外设音频使用 AMR-NB / WB | macOS 执行 `brew install opencore-amr vo-amrwbenc`。Windows x64 见下方安装步骤。 |
 | SpeexDSP 回声消除 | macOS 执行 `brew install speexdsp`。Windows 可运行 `vcpkg install speexdsp:x64-windows`，并将 `XIAOTAI_SPEEXDSP_LIBRARY` 指向安装的 `libspeexdsp.dll`。 |
 | 将收到的媒体转成 WAV 或 MP4 | 将 FFmpeg 加入 `PATH`。Ubuntu 执行 `sudo apt install ffmpeg`，macOS 执行 `brew install ffmpeg`。Windows 可从 [FFmpeg 下载页](https://ffmpeg.org/download.html) 获取可执行文件。 |
@@ -200,7 +200,7 @@ recognize task <任务号>
 | Qt 界面组件缺失 | 在启动模拟器的虚拟环境执行 `python -m pip install -r requirements.txt` |
 | `No module named pip3` | 使用目标虚拟环境的 Python 执行 `python -m pip install -r requirements.txt` |
 | macOS 无法打开摄像头 | 检查相机权限、`--camera-index` 和 `ffmpeg -version`。退出其他正在使用相机的应用后再启动 |
-| Ubuntu 或 WSL 提示无法加载 `xcb` | 安装[快速开始](../README.md#ubuntu-x64--wsl)列出的系统库。仅使用终端时加 `--headless` |
+| Ubuntu 或 WSL 提示无法初始化 Qt 图形界面或加载 `xcb` | 模拟器会自动回退到命令行模式继续运行。如需打开桌面窗口，安装[快速开始](../README.md#ubuntu-x64--wsl)中的桌面 Qt 系统库；仅使用终端时可直接加 `--headless` |
 | WSL 没有窗口 | 图形显示不可用时从终端操作。启用 WSLg 或配置图形显示后重启可打开窗口 |
 | 设备离线或浏览器未出画面 | 确认模拟器显示「在线」且未占用其他会话。打开「设备日志」，按同一连接的 `hconn` 查看视频订阅和首个关键帧发送记录 |
 | 微信端画面方向与配置不符 | 核对启动日志里的 `voip.camera_rotation`，刷新手机小程序的设备列表，再发起新通话 |

@@ -59,20 +59,34 @@ cd xiaotai-sim/device-sim-py
 
 ### Ubuntu x64 / Windows Subsystem for Linux (WSL)
 
+**Terminal / headless SSH (recommended)**
+
+No X11, XCB, or OpenGL libraries are needed (`ffmpeg` is optional for converting received media to WAV/MP4 and transcoding audio for recognition; `libopus0` is optional for Ogg/Opus compression in the AI voice recorder):
+
 ```bash
 sudo apt update
-sudo apt install -y git python3 python3-venv libgl1 libegl1 libxkbcommon-x11-0 \
-  libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
+sudo apt install -y git python3 python3-venv
+sudo apt install -y ffmpeg libopus0   # Optional media dependencies
 git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
 cd xiaotai-sim/device-sim-py
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt &&
-  ./.venv/bin/python device_sim_main.py
+  ./.venv/bin/python device_sim_main.py --headless
+```
+
+**Desktop Qt window / Lua apps**
+
+To open the desktop Qt window or build and run Lua apps from source, install the Qt system libraries and `build-essential`, then start without `--headless`:
+
+```bash
+sudo apt install -y build-essential libgl1 libegl1 libxkbcommon-x11-0 \
+  libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
+./.venv/bin/python device_sim_main.py
 ```
 
 Windows and macOS use your computer's camera, microphone, and speakers by default. Grant camera and microphone access on first launch. To use the sample media, append `--file-media` to the launch command.
 
-Ubuntu and WSL use sample media by default. The simulator opens a Qt window if a graphical display is available and runs in the terminal otherwise. Pass `--headless` to start in the terminal.
+Ubuntu and WSL use sample media files only (local camera and microphone flags such as `--with-mic` and `--with-camera` are not supported). The simulator opens a Qt window when a graphical display and Qt system libraries are available; even without `--headless`, it automatically falls back to terminal mode if the display is unavailable or Qt system libraries are missing.
 
 ## Link the device and view live video
 

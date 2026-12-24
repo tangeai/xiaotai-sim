@@ -560,6 +560,92 @@ class DeviceSimulatorTests(unittest.TestCase):
         self.assertIn("偶数", err.getvalue())
         discovery.assert_not_called()
 
+    def test_linux_desktop_probe_failure_falls_back_with_consistent_locale(self):
+        class FakeDesktopUnavailable(RuntimeError):
+            pass
+
+        fake_desktop = mock.Mock(
+            DesktopUnavailable=FakeDesktopUnavailable,
+            launch=mock.Mock(
+                side_effect=FakeDesktopUnavailable(
+                    "Could not initialize the Qt graphical display (libxcb-cursor0; SIGABRT (-6))."
+                )
+            ),
+        )
+        stderr_en = io.StringIO()
+        with mock.patch.object(device_sim_main.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"LANG": "en_US.UTF-8"}, clear=True), \
+                mock.patch.dict("sys.modules", {"desktop_ui": fake_desktop}), \
+                redirect_stderr(stderr_en):
+            device_sim_main._try_launch_desktop([])
+        en_output = stderr_en.getvalue()
+        self.assertIn("libxcb-cursor0", en_output)
+        self.assertIn("Continuing in terminal mode with sample media files.", en_output)
+        self.assertNotIn("使用终端", en_output)
+
+        fake_desktop_zh = mock.Mock(
+            DesktopUnavailable=FakeDesktopUnavailable,
+            launch=mock.Mock(side_effect=RuntimeError("无法初始化 Qt 图形界面（SIGABRT (-6)）。")),
+        )
+        stderr_zh = io.StringIO()
+        with mock.patch.object(device_sim_main.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"LANG": "zh_CN.UTF-8"}, clear=True), \
+                mock.patch.dict("sys.modules", {"desktop_ui": fake_desktop_zh}), \
+                redirect_stderr(stderr_zh):
+            device_sim_main._try_launch_desktop([])
+        zh_output = stderr_zh.getvalue()
+        self.assertIn("SIGABRT (-6)", zh_output)
+        self.assertIn("使用终端和模拟音视频文件继续运行。", zh_output)
+        self.assertNotIn("Continuing in terminal mode", zh_output)
+
+        with mock.patch.object(device_sim_main.sys, "platform", "win32"), \
+                mock.patch.dict(os.environ, {"LANG": "en_US.UTF-8"}, clear=True), \
+                mock.patch.dict("sys.modules", {"desktop_ui": fake_desktop}), \
+                self.assertRaisesRegex(SystemExit, "libxcb-cursor0"):
+            device_sim_main._try_launch_desktop([])
+
+    def test_linux_peripheral_flags_report_clear_unsupported_message(self):
+        cases = [
+            ["--with-mic"],
+            ["--with-camera"],
+            ["--headless", "--with-mic"],
+            ["--mic-device", "1"],
+            ["--speaker-device", "2"],
+            ["--camera-index", "0"],
+            ["--mic-key", "wasapi::mic::0"],
+            ["--speaker-key", "wasapi::spk::0"],
+            ["--camera-key", "dshow::cam::0"],
+            ["--up-video-file", device_sim_main.camera_source_uri(0)],
+        ]
+        for flags in cases:
+            with self.subTest(flags=flags), \
+                    mock.patch.object(device_sim_main.sys, "platform", "linux"), \
+                    mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py", *flags]), \
+                    mock.patch.object(device_sim_main, "fetch_services") as discovery, \
+                    redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as raised:
+                device_sim_main.main()
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("Linux 暂不支持本机麦克风/摄像头外设采集", err.getvalue())
+            self.assertNotIn("--file-media 不能与外设参数同时使用", err.getvalue())
+            discovery.assert_not_called()
+
+    def test_list_cameras_on_linux_explains_file_media_mode(self):
+        import media_devices
+
+        out = io.StringIO()
+        with mock.patch.object(device_sim_main.sys, "platform", "linux"), \
+                mock.patch.object(media_devices.sys, "platform", "linux"), \
+                mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py", "--list-cameras"]), \
+                mock.patch.object(device_sim_main, "fetch_services") as discovery, \
+                redirect_stdout(out):
+            device_sim_main.main()
+        rendered = out.getvalue()
+        self.assertIn("Linux 暂不支持本机摄像头枚举与采集", rendered)
+        self.assertIn("模拟视频文件", rendered)
+        self.assertNotIn("检查系统相机权限", rendered)
+        discovery.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

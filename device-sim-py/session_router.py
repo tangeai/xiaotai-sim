@@ -271,6 +271,7 @@ class TerminalController:
         "r": "reject",
         "h": "hangup",
         "e": "exit",
+        "quit": "exit",
         "ct": "contact",
     }
 
@@ -912,6 +913,6 @@ class TerminalController:
             f"{y}[terminal]               ct add|accept|reject|del <device_id>{r}",
             f"{y}[terminal]               ct remark <peer_id> [备注]          {r}",
             "[terminal]   mic on/off / volume 0–100",
-            f"{y}[terminal]   room / help / exit                             {r}",
+            f"{y}[terminal]   room / help / exit / quit                      {r}",
             f"{y}[terminal] ╚══════════════════════════════════════════════════╝{r}",
         ))

@@ -59,20 +59,34 @@ cd xiaotai-sim/device-sim-py
 
 ### Ubuntu x64 / WSL
 
+**纯命令行 / SSH 无界面（推荐）**
+
+无需安装 X11 / XCB / OpenGL 图形库，只需基础工具（可选 `ffmpeg` 用于自动转 WAV/MP4 与音频识别转码，`libopus0` 用于 AI 录音笔 Ogg/Opus 压缩）：
+
 ```bash
 sudo apt update
-sudo apt install -y git python3 python3-venv libgl1 libegl1 libxkbcommon-x11-0 \
-  libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
+sudo apt install -y git python3 python3-venv
+sudo apt install -y ffmpeg libopus0   # 可选媒体依赖
 git clone https://github.com/tangeai/xiaotai-sim.git --depth 1
 cd xiaotai-sim/device-sim-py
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt &&
-  ./.venv/bin/python device_sim_main.py
+  ./.venv/bin/python device_sim_main.py --headless
+```
+
+**桌面 Qt 窗口 / Lua 应用**
+
+如需打开桌面窗口或从源码编译运行 Lua 应用，在启动前补充安装 Qt 系统库与 `build-essential`，并去掉 `--headless`：
+
+```bash
+sudo apt install -y build-essential libgl1 libegl1 libxkbcommon-x11-0 \
+  libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1
+./.venv/bin/python device_sim_main.py
 ```
 
 Windows 和 macOS 默认使用本机外设。首次启动请允许访问相机和麦克风。桌面版无法打开默认相机时会保留麦克风，并改用随包视频；命令行显式指定 `--with-camera` 时会报告初始化错误。想用测试素材时，在启动命令末尾加 `--file-media`。
 
-Ubuntu 和 WSL 默认使用模拟音视频。图形显示可用时会打开 Qt 窗口，否则在终端运行。也可以加 `--headless` 直接从终端启动。
+Ubuntu 和 WSL 仅使用模拟音视频文件模式（不支持 `--with-mic` / `--with-camera` 等本机外设参数）。图形显示和 Qt 系统库均可用时会打开 Qt 窗口；即使不加 `--headless`，图形显示不可用或缺少 Qt 系统库时也会自动回退到命令行模式。
 
 ## 绑定设备并查看实时画面
 

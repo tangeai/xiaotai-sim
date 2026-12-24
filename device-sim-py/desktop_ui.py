@@ -44,8 +44,12 @@ CALL_ERRORS = {
 }
 
 
-class DesktopUnavailable(Exception):
+class DesktopUnavailable(RuntimeError):
     """The desktop dependencies or display are unavailable."""
+
+
+_HEADLESS_QPA_PLATFORMS = frozenset({"offscreen", "minimal", "minimalegl"})
+_QT_PLATFORM_PROBE_TIMEOUT_SEC = 5.0
 
 
 ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "assets"
@@ -1333,10 +1337,110 @@ def _open_window(controller):
     return engine
 
 
+def _format_qt_probe_failure(returncode: int, stderr_text: str) -> str:
+    lines = [line.strip() for line in (stderr_text or "").splitlines() if line.strip()]
+    key_patterns = (
+        "libxcb-cursor0",
+        "xcb-cursor0",
+        "wl_display",
+        "cannot open shared object file",
+        "could not connect to display",
+        "could not load the qt platform plugin",
+        "importerror",
+        "oserror",
+    )
+    skip_prefixes = (
+        "available platform plugins are:",
+        "this application failed to start because",
+    )
+    selected = []
+    for line in lines:
+        lower = line.lower()
+        if any(lower.startswith(prefix) for prefix in skip_prefixes):
+            continue
+        if any(pattern in lower for pattern in key_patterns):
+            cleaned = line.removeprefix("qt.qpa.plugin:").strip()
+            if cleaned and cleaned not in selected:
+                selected.append(cleaned)
+        if len(selected) >= 2:
+            break
+    if not selected:
+        for line in lines:
+            lower = line.lower()
+            if any(lower.startswith(prefix) for prefix in skip_prefixes):
+                continue
+            cleaned = line.removeprefix("qt.qpa.plugin:").strip()
+            if cleaned:
+                selected.append(cleaned)
+                break
+    code_hint = f"SIGABRT ({returncode})" if returncode in (-6, 134) else f"exit {returncode}"
+    detail = "; ".join(selected)
+    if detail:
+        if len(detail) > 240:
+            detail = detail[:237] + "..."
+        return f"{detail}; {code_hint}"
+    return code_hint
+
+
+def _probe_linux_qt_platform(timeout: float = _QT_PLATFORM_PROBE_TIMEOUT_SEC):
+    """Run a short-lived child process to verify Qt QGuiApplication can initialize on Linux."""
+    if getattr(sys, "frozen", False):
+        command = [sys.executable, "--probe-qt-platform"]
+    else:
+        probe_code = (
+            "import resource\n"
+            "try:\n"
+            "    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
+            "except Exception:\n"
+            "    pass\n"
+            "from PySide6.QtGui import QGuiApplication\n"
+            "app = QGuiApplication(['probe'])\n"
+            "app.quit()\n"
+        )
+        command = [sys.executable, "-c", probe_code]
+    return subprocess.run(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def ensure_linux_qt_display(tr=None):
+    """Ensure Linux has a usable Qt graphical display before constructing QGuiApplication."""
+    if not sys.platform.startswith("linux"):
+        return
+    if tr is None:
+        tr = translator(desktop_language())
+    if not any(os.getenv(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM")):
+        raise DesktopUnavailable(tr("当前没有可用的图形显示。"))
+    qpa = (os.getenv("QT_QPA_PLATFORM") or "").strip().lower()
+    if qpa in _HEADLESS_QPA_PLATFORMS:
+        return
+    try:
+        proc = _probe_linux_qt_platform()
+    except subprocess.TimeoutExpired as exc:
+        raise DesktopUnavailable(tr("Qt 图形显示探测超时。")) from exc
+    except OSError as exc:
+        raise DesktopUnavailable(
+            tr("无法初始化 Qt 图形界面（{detail}）。", detail=str(exc))
+        ) from exc
+    if proc.returncode != 0:
+        stderr_text = (
+            proc.stderr.decode("utf-8", errors="replace")
+            if isinstance(proc.stderr, (bytes, bytearray))
+            else str(proc.stderr or "")
+        )
+        detail = _format_qt_probe_failure(proc.returncode, stderr_text)
+        raise DesktopUnavailable(
+            tr("无法初始化 Qt 图形界面（{detail}）。", detail=detail)
+        )
+
+
 def launch(args):
-    if (sys.platform.startswith("linux")
-            and not any(os.getenv(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"))):
-        raise DesktopUnavailable(translator(desktop_language())("当前没有可用的图形显示。"))
+    ensure_linux_qt_display()
     app = QGuiApplication([sys.argv[0]])
     app.setQuitOnLastWindowClosed(False)
     controller = DeviceController(args, desktop_language())

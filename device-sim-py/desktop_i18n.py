@@ -241,6 +241,9 @@ _ENGLISH = {
     "缺少 Qt 图形组件，请安装 requirements.txt 中的依赖。":
         "Install the dependencies in requirements.txt to open the Qt window.",
     "当前没有可用的图形显示。": "No graphical display is available.",
+    "无法初始化 Qt 图形界面（{detail}）。": "Could not initialize the Qt graphical display ({detail}).",
+    "Qt 图形显示探测超时。": "Timed out while checking the Qt graphical display.",
+    "{reason}使用终端和模拟音视频文件继续运行。": "{reason} Continuing in terminal mode with sample media files.",
     "无法加载 Qt 界面。": "Could not load the Qt interface.",
     "收到无法读取的设备状态。": "Could not read a device status message.",
     "音频": "Audio",
