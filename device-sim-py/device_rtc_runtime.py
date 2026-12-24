@@ -15,8 +15,13 @@ import threading
 import time
 
 from app_paths import user_data_dir
-from camera_video_source import describe_video_source, probe_video_aspect_ratio
+from camera_video_source import (
+    describe_video_source,
+    probe_video_aspect_ratio,
+    stream_camera_profile,
+)
 from desktop_events import emit
+import media_diag
 from media_formats import DEFAULT_AI_DOWN_AUDIO_FORMAT
 from media_source import FileMediaSource
 from rtc_ai_session import AiCallState
@@ -62,6 +67,7 @@ class RuntimeConfig:
     ai_up_audio_file: str = ""
     file_media: bool = False
     voip_up_video_format: str = "h264"
+    stream_video_size: str = ""
 
 
 def _device_report_metadata() -> dict:
@@ -292,7 +298,8 @@ class DeviceRtcRuntime:
         self.terminal = TerminalController(
             self.arbiter, self.voip, self.ai, self.call,
             video_capable=bool(config.up_video_file), room=self.room, recognition=self.recognition,
-            creds_file=creds_file, log_control=self._terminal_log_level)
+            creds_file=creds_file, log_control=self._terminal_log_level,
+            media_diag_control=media_diag.handle_command)
 
     def _terminal_log_level(self, args):
         from device_flow import set_log_level
@@ -421,6 +428,10 @@ class DeviceRtcRuntime:
             self._shutdown = True
 
         first_error = None
+        try:
+            media_diag.stop_periodic()
+        except BaseException as exc:
+            first_error = exc
         if getattr(self, "audio_recognizer", None) is not None:
             try:
                 self.audio_recognizer.shutdown()
@@ -471,6 +482,9 @@ class DeviceRtcRuntime:
         if lease is not None:
             self.arbiter.finish(SessionKind.ROOM, lease.generation)
 
+    def _stream_camera_profile(self):
+        return stream_camera_profile(self.config.stream_video_size)
+
     def _start_stream(self) -> None:
         c = self.config
         generation = self._activate_runtime(
@@ -479,11 +493,13 @@ class DeviceRtcRuntime:
             echo = self.stream.configure_talkback(
                 True, c.down_media_dir, c.device_id,
                 playback=c.hardware_audio)
+            video_profile = self._stream_camera_profile()
             self.stream.start_service(
                 lambda: FileMediaSource(
                     c.up_video_file, c.up_audio_file,
                     audio_format=c.up_audio_format,
-                    video_format=c.up_video_format, hardware_audio=c.hardware_audio, echo=echo),
+                    video_format=c.up_video_format, hardware_audio=c.hardware_audio, echo=echo,
+                    video_profile=video_profile),
             )
         except BaseException:
             self._deactivate_runtime(
@@ -495,7 +511,7 @@ class DeviceRtcRuntime:
         """在首次启动时打印实际媒体源，便于确认参数覆盖。"""
         c = self.config
         video_source = describe_video_source(
-            c.up_video_file, c.up_video_format)
+            c.up_video_file, c.up_video_format, profile=self._stream_camera_profile())
         if c.hardware_audio:
             print(
                 f"[device] 媒体配置: 视频={video_source}，"
@@ -620,7 +636,8 @@ class DeviceRtcRuntime:
         }
         presentation = _stream_presentation_env()
         if "aspect_ratio" not in presentation:
-            aspect_ratio = probe_video_aspect_ratio(c.up_video_file, c.up_video_format)
+            aspect_ratio = probe_video_aspect_ratio(
+                c.up_video_file, c.up_video_format, profile=self._stream_camera_profile())
             if aspect_ratio is not None:
                 stream["aspect_ratio"] = aspect_ratio
         stream.update(presentation)

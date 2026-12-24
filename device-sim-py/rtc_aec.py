@@ -7,6 +7,7 @@ import threading
 import time
 
 from audio_resampler import AudioResampler
+import media_diag
 
 
 def _env_flag(name: str, default: bool = True) -> bool:
@@ -54,6 +55,8 @@ class AcousticEchoCanceller:
         self._output_delay_ms = 0.0
         self._input_delay_ms = 0.0
         self._has_stream_timing = False
+        self.last_delay_ms = 0
+        media_diag.record_aec_state(enabled=True, delay_ms=0)
 
     def _frame(self, pcm):
         return self._audio_frame(pcm, self.sample_rate, 1, self.samples)
@@ -148,6 +151,7 @@ class AcousticEchoCanceller:
             num_subframes = len(pcm) // self.frame_bytes
             result = bytearray()
 
+            last_delay_ms = 0
             if self._has_stream_timing:
                 if adc_time is not None:
                     frame_adc_time = float(adc_time)
@@ -170,6 +174,7 @@ class AcousticEchoCanceller:
                         0,
                         min(self.max_delay_ms, round((render_lead_sec + capture_age_sec) * 1000.0)),
                     )
+                    last_delay_ms = delay_ms
                     frame = self._frame(bytearray(pcm[offset:offset + self.frame_bytes]))
                     self._apm.set_stream_delay_ms(delay_ms)
                     self._apm.process_stream(frame)
@@ -180,12 +185,15 @@ class AcousticEchoCanceller:
                     delay_ms = max(0, min(self.max_delay_ms, round((now - self._last_render_time) * 1000)))
                 else:
                     delay_ms = 0
+                last_delay_ms = delay_ms
                 for offset in range(0, len(pcm), self.frame_bytes):
                     frame = self._frame(bytearray(pcm[offset:offset + self.frame_bytes]))
                     self._apm.set_stream_delay_ms(delay_ms)
                     self._apm.process_stream(frame)
                     result.extend(frame.data.cast("B"))
-            return bytes(result)
+            self.last_delay_ms = last_delay_ms
+        media_diag.record_aec_delay(last_delay_ms)
+        return bytes(result)
 
     def close(self):
         with self._lock:
@@ -197,6 +205,7 @@ class AcousticEchoCanceller:
             self._last_render_time = None
             self._render_lead_sec = 0.0
             self._has_stream_timing = False
+        media_diag.record_aec_state(enabled=False)
 
 
 def create_desktop_aec(info, warn, sample_rate=16000):

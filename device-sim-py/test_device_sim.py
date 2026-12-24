@@ -514,6 +514,52 @@ class DeviceSimulatorTests(unittest.TestCase):
         validate_codecs.assert_called_once_with("alaw_8khz", "opus_16khz")
         set_level.assert_called_once_with("debug")
 
+    def test_stream_video_size_cli_and_env_override(self):
+        from camera_video_source import CameraProfile
+        import media_devices
+
+        cams = [media_devices.MediaDevice("dshow::c0", "Cam0", "Cam0", 0, "DirectShow", True)]
+
+        # CLI --stream-video-size 640x360 passes scaled profile to validate_camera_source.
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "platform", "win32"), \
+                mock.patch.object(device_sim_main.sys, "argv", [
+                    "device_sim_main.py", "--with-camera", "--stream-video-size", "640x360",
+                ]), \
+                mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
+                mock.patch("media_devices.list_cameras", return_value=cams), \
+                mock.patch.object(device_sim_main, "validate_camera_source") as cam_val, \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                self.assertRaisesRegex(RuntimeError, "discovery"):
+            device_sim_main.main()
+        cam_val.assert_called_once_with(0, profile=CameraProfile(640, 360, 500_000, 30))
+
+        # Env STREAM_VIDEO_SIZE=848x480 works without CLI flag.
+        with mock.patch.dict(os.environ, {"STREAM_VIDEO_SIZE": "848x480"}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "platform", "win32"), \
+                mock.patch.object(device_sim_main.sys, "argv", [
+                    "device_sim_main.py", "--with-camera",
+                ]), \
+                mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
+                mock.patch("media_devices.list_cameras", return_value=cams), \
+                mock.patch.object(device_sim_main, "validate_camera_source") as cam_val, \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                self.assertRaisesRegex(RuntimeError, "discovery"):
+            device_sim_main.main()
+        cam_val.assert_called_once_with(0, profile=CameraProfile(848, 480, 800_000, 30))
+
+        # Invalid size exits with argparse error before discovery.
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "argv", [
+                    "device_sim_main.py", "--file-media", "--stream-video-size", "641x360",
+                ]), \
+                mock.patch.object(device_sim_main, "fetch_services") as discovery, \
+                redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as raised:
+            device_sim_main.main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("偶数", err.getvalue())
+        discovery.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -240,6 +240,7 @@ class CameraVideoSourceTests(unittest.TestCase):
                                   *command[command.index("-vf"):]], **kwargs)
 
                 with patch("camera_video_source.sys", SimpleNamespace(platform="darwin")), \
+                        patch("camera_video_source.probe_macos_avfoundation_modes", return_value=[]), \
                         patch("camera_video_source.subprocess.Popen", side_effect=capture_fixture):
                     source = CameraVideoSource(0, profile=WECHAT_CAMERA, rotation=rotation)
                     try:
@@ -291,6 +292,7 @@ class CameraVideoSourceTests(unittest.TestCase):
 
         raw_yuv420p = bytes(range(12))
         with patch("camera_video_source.shutil.which", return_value="/opt/homebrew/bin/ffmpeg"), \
+                patch("camera_video_source.probe_macos_avfoundation_modes", return_value=[]), \
                 patch("camera_video_source.subprocess.Popen") as popen:
             process = popen.return_value
             process.stdout = io.BytesIO(raw_yuv420p)
@@ -328,6 +330,7 @@ class CameraVideoSourceTests(unittest.TestCase):
         from camera_video_source import CameraProfile, _MacCameraCapture
 
         with patch("camera_video_source.shutil.which", return_value="ffmpeg"), \
+                patch("camera_video_source.probe_macos_avfoundation_modes", return_value=[]), \
                 patch("camera_video_source.subprocess.Popen") as popen:
             capture = _MacCameraCapture(0, CameraProfile(4, 2, 1000))
             capture.interrupt()
@@ -358,6 +361,7 @@ class CameraVideoSourceTests(unittest.TestCase):
         try:
             with patch("camera_video_source.sys", SimpleNamespace(platform="darwin")), \
                     patch("camera_video_source.shutil.which", return_value="ffmpeg"), \
+                    patch("camera_video_source.probe_macos_avfoundation_modes", return_value=[]), \
                     patch("camera_video_source.subprocess.Popen", return_value=child), \
                     patch.object(_MacCameraCapture, "read", capture_read):
                 source = CameraVideoSource(0, profile=profile, av_module=_fake_av())
@@ -541,6 +545,7 @@ class CameraVideoSourceTests(unittest.TestCase):
             return stream.read(size)
 
         with patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.probe_macos_avfoundation_modes", return_value=[]), \
                 patch("camera_video_source.subprocess.Popen", side_effect=fake_popen), \
                 patch("camera_video_source.time.monotonic", side_effect=fake_monotonic), \
                 patch("camera_video_source._read_exact", side_effect=fake_read_exact):
@@ -666,6 +671,7 @@ class CameraVideoSourceTests(unittest.TestCase):
             return [p1, p2, p3][len(spawned_commands) - 1]
 
         with patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.probe_macos_avfoundation_modes", return_value=[]), \
                 patch("camera_video_source.subprocess.Popen", side_effect=fake_popen):
             capture = _MacCameraCapture(0, CameraProfile(4, 2, 1000))
             try:
@@ -697,6 +703,7 @@ class CameraVideoSourceTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout=b"\xff\xd8\xff\xe0jpeg\xff\xd9", stderr=b"")
 
         with patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.probe_macos_avfoundation_modes", return_value=[]), \
                 patch("camera_video_source.subprocess.run", side_effect=fake_run):
             payload = capture_macos_camera_jpeg(0, timeout=5.0)
 
@@ -741,6 +748,7 @@ class CameraVideoSourceTests(unittest.TestCase):
 
         with patch("camera_video_source.sys", SimpleNamespace(platform="darwin")), \
                 patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.probe_macos_avfoundation_modes", return_value=[]), \
                 patch("camera_video_source.subprocess.Popen", return_value=fake_proc), \
                 patch.object(av.VideoFrame, "from_ndarray", side_effect=AssertionError("should not use bgr24 from_ndarray")):
             source = CameraVideoSource(0, profile=DEFAULT_CAMERA)
@@ -1064,6 +1072,443 @@ class CameraEnumerationAndFallbackTests(unittest.TestCase):
         opener.assert_called_once_with(2, cv2_module=fake_cv2)
         self.assertEqual(img.size, (640, 480))
         self.assertFalse(fake_cv2.capture.opened)
+
+    # ── Mac mini USB UVC 精确帧率探测与选模 ──────────────────────────────────
+
+    _MAC_MINI_SUPPORTED_MODES = (
+        "[avfoundation @ 0x7885004000] Selected video size (1x1) is not supported by the device.\n"
+        "[in#0 @ 0x7885004000] Supported modes:\n"
+        "  640x360@[30.000030 30.000030]fps\n"
+        "  640x360@[25.000000 25.000000]fps\n"
+        "  640x480@[30.000030 30.000030]fps\n"
+        "  1280x720@[30.000030 30.000030]fps\n"
+        "  1280x720@[25.000000 25.000000]fps\n"
+        "  1280x720@[15.000015 15.000015]fps\n"
+        "  1280x720@[10.000000 10.000000]fps\n"
+        "  1920x1080@[30.000030 30.000030]fps\n"
+        "  1920x1080@[25.000000 25.000000]fps\n"
+        "  1920x1080@[5.000000 5.000000]fps\n"
+    )
+
+    def test_probe_and_select_macos_avfoundation_exact_uvc_framerate(self):
+        from camera_video_source import (
+            clear_macos_avfoundation_modes_cache,
+            parse_macos_avfoundation_modes,
+            probe_macos_avfoundation_modes,
+            select_macos_avfoundation_mode,
+        )
+
+        clear_macos_avfoundation_modes_cache()
+        self.addCleanup(clear_macos_avfoundation_modes_cache)
+
+        parsed = parse_macos_avfoundation_modes(self._MAC_MINI_SUPPORTED_MODES)
+        self.assertEqual(len(parsed), 10)
+        self.assertEqual(parsed[3].video_size, "1280x720")
+        self.assertEqual(parsed[3].min_fps_str, "30.000030")
+        self.assertEqual(parsed[3].max_fps_str, "30.000030")
+
+        # probe_macos_avfoundation_modes caches per (ffmpeg_bin, camera_index).
+        calls = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            return SimpleNamespace(
+                returncode=1,
+                stdout=b"",
+                stderr=self._MAC_MINI_SUPPORTED_MODES.encode("utf-8"),
+            )
+
+        with patch("camera_video_source.subprocess.run", side_effect=fake_run):
+            modes_first = probe_macos_avfoundation_modes(0, ffmpeg_bin="/opt/ffmpeg")
+            modes_second = probe_macos_avfoundation_modes(0, ffmpeg_bin="/opt/ffmpeg")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            calls[0],
+            ["/opt/ffmpeg", "-nostdin", "-hide_banner", "-f", "avfoundation", "-video_size", "1x1", "-i", "0:none"],
+        )
+        self.assertEqual(modes_first, parsed)
+        self.assertEqual(modes_second, parsed)
+
+        # Default 1280x720@30 must select exact 30.000030, NOT integer "30" (which fails AVFoundation range check).
+        self.assertEqual(
+            select_macos_avfoundation_mode(modes_first, 1280, 720, 30),
+            ("1280x720", "30.000030"),
+        )
+        # 640x360@30 exact match.
+        self.assertEqual(
+            select_macos_avfoundation_mode(modes_first, 640, 360, 30),
+            ("640x360", "30.000030"),
+        )
+        # 848x480@30 (~16:9) selects smallest >= target with same aspect: 1280x720@30.000030 (not 1920x1080).
+        self.assertEqual(
+            select_macos_avfoundation_mode(modes_first, 848, 480, 30),
+            ("1280x720", "30.000030"),
+        )
+        # WECHAT_CAMERA (320x240@15) selects 4:3 640x480@30.000030 (smallest >= target with same aspect).
+        self.assertEqual(
+            select_macos_avfoundation_mode(modes_first, WECHAT_CAMERA.width, WECHAT_CAMERA.height, WECHAT_CAMERA.fps),
+            ("640x480", "30.000030"),
+        )
+        # When only 1280x720 modes exist, WECHAT_CAMERA (320x240@15) prefers 1280x720@15.000015 over 30.000030.
+        modes_only_720p = [m for m in modes_first if m.video_size == "1280x720"]
+        self.assertEqual(
+            select_macos_avfoundation_mode(modes_only_720p, 320, 240, 15),
+            ("1280x720", "15.000015"),
+        )
+        # Continuous range [1.0, 30.000030] accepts integer "30"; 29.97 exact range uses "29.970030".
+        ranged = parse_macos_avfoundation_modes("1280x720@[1.000000 30.000030]fps\n")
+        self.assertEqual(select_macos_avfoundation_mode(ranged, 1280, 720, 30), ("1280x720", "30"))
+        ntsc = parse_macos_avfoundation_modes("1280x720@[29.970030 29.970030]fps\n")
+        self.assertEqual(select_macos_avfoundation_mode(ntsc, 1280, 720, 30), ("1280x720", "29.970030"))
+        # 25fps-only camera downgrades cleanly from 30fps to 25.000000 (not 5fps).
+        pal_only = parse_macos_avfoundation_modes(
+            "1280x720@[25.000000 25.000000]fps\n1920x1080@[5.000000 5.000000]fps\n"
+        )
+        self.assertEqual(select_macos_avfoundation_mode(pal_only, 1280, 720, 30), ("1280x720", "25.000000"))
+
+    def test_macos_capture_and_jpeg_use_probed_exact_mode_and_log_startup(self):
+        import io
+        from contextlib import redirect_stdout
+        from camera_video_source import (
+            _MacCameraCapture,
+            clear_macos_avfoundation_modes_cache,
+            parse_macos_avfoundation_modes,
+        )
+
+        clear_macos_avfoundation_modes_cache()
+        self.addCleanup(clear_macos_avfoundation_modes_cache)
+
+        modes = parse_macos_avfoundation_modes(self._MAC_MINI_SUPPORTED_MODES)
+        tiers = macos_avfoundation_input_candidates(0, profile=DEFAULT_CAMERA, probed_modes=modes)
+        self.assertEqual(tiers[0][tiers[0].index("-pixel_format") + 1], "nv12")
+        self.assertEqual(tiers[0][tiers[0].index("-video_size") + 1], "1280x720")
+        self.assertEqual(tiers[0][tiers[0].index("-framerate") + 1], "30.000030")
+        self.assertEqual(tiers[1][tiers[1].index("-pixel_format") + 1], "uyvy422")
+        self.assertEqual(tiers[1][tiers[1].index("-video_size") + 1], "1280x720")
+        self.assertEqual(tiers[1][tiers[1].index("-framerate") + 1], "30.000030")
+
+        # _MacCameraCapture launches with exact probed mode and prints negotiated mode on first frame.
+        raw_frame = bytes(range(12))
+        fake_proc = SimpleNamespace(
+            stdout=io.BytesIO(raw_frame),
+            poll=lambda: None,
+            terminate=lambda: None,
+            kill=lambda: None,
+            wait=lambda timeout=None: 0,
+        )
+        spawned = []
+        stdout = io.StringIO()
+        with patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.probe_macos_avfoundation_modes", return_value=modes), \
+                patch("camera_video_source.subprocess.Popen", side_effect=lambda cmd, **kw: (spawned.append(cmd), fake_proc)[1]), \
+                redirect_stdout(stdout):
+            cap = _MacCameraCapture(0, CameraProfile(4, 2, 1000, 30))
+            try:
+                ok, frame = cap.read()
+                self.assertTrue(ok)
+                self.assertEqual(frame, raw_frame)
+            finally:
+                cap.release()
+        self.assertIn("30.000030", spawned[0])
+        self.assertIn("[camera] macOS AVFoundation 采集已启动:", stdout.getvalue())
+        self.assertIn("30.000030fps (nv12)", stdout.getvalue())
+
+        # capture_macos_camera_jpeg also uses exact probed mode on attempt 0.
+        jpeg_cmds = []
+
+        def fake_jpeg_run(cmd, **_kwargs):
+            jpeg_cmds.append(cmd)
+            return SimpleNamespace(returncode=0, stdout=b"\xff\xd8jpeg\xff\xd9", stderr=b"")
+
+        with patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.probe_macos_avfoundation_modes", return_value=modes), \
+                patch("camera_video_source.subprocess.run", side_effect=fake_jpeg_run):
+            payload = capture_macos_camera_jpeg(0, timeout=5.0)
+        self.assertEqual(payload, b"\xff\xd8jpeg\xff\xd9")
+        self.assertEqual(len(jpeg_cmds), 1)
+        self.assertEqual(jpeg_cmds[0][jpeg_cmds[0].index("-video_size") + 1], "1280x720")
+        self.assertEqual(jpeg_cmds[0][jpeg_cmds[0].index("-framerate") + 1], "30.000030")
+
+    def test_stream_camera_profile_resolution_and_adaptive_bitrate(self):
+        from camera_video_source import parse_stream_video_size, stream_camera_profile
+
+        self.assertEqual(stream_camera_profile(""), DEFAULT_CAMERA)
+        self.assertEqual(stream_camera_profile(None), DEFAULT_CAMERA)
+        self.assertEqual(stream_camera_profile("1280x720"), DEFAULT_CAMERA)
+
+        p360 = stream_camera_profile("640x360")
+        self.assertEqual((p360.width, p360.height, p360.fps), (640, 360, 30))
+        self.assertEqual(p360.bitrate, 500_000)
+
+        p480 = stream_camera_profile("848x480")
+        self.assertEqual((p480.width, p480.height, p480.fps), (848, 480, 30))
+        self.assertEqual(p480.bitrate, 800_000)
+
+        p1080 = stream_camera_profile("1920X1080")
+        self.assertEqual((p1080.width, p1080.height, p1080.fps), (1920, 1080, 30))
+        self.assertEqual(p1080.bitrate, 2_200_000)
+
+        for bad in ("bad", "641x360", "640x361", "100x100", "4000x3000"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_stream_video_size(bad)
+
+    # ── Windows OpenCV MJPG/30fps 防静默降帧与 MSMF 择优兜底 ────────────────
+
+    def test_windows_opencv_sets_mjpg_before_size_fps_and_logs_negotiated_mode(self):
+        import io
+        from contextlib import redirect_stdout
+        import media_diag
+        from camera_video_source import decode_fourcc, open_opencv_camera_capture
+
+        def _fourcc(*chars):
+            return (
+                ord(chars[0])
+                | (ord(chars[1]) << 8)
+                | (ord(chars[2]) << 16)
+                | (ord(chars[3]) << 24)
+            )
+
+        self.assertEqual(decode_fourcc(_fourcc(*"MJPG")), "MJPG")
+        self.assertEqual(decode_fourcc(_fourcc(*"YUY2")), "YUY2")
+        self.assertEqual(decode_fourcc(0), "")
+
+        set_order = []
+
+        class _WinCap:
+            def __init__(self):
+                self.props = {}
+                self.opened = True
+
+            def isOpened(self):
+                return self.opened
+
+            def set(self, prop, value):
+                set_order.append((prop, value))
+                self.props[prop] = value
+                return True
+
+            def get(self, prop):
+                return self.props.get(prop, 0.0)
+
+            def release(self):
+                self.opened = False
+
+        cap = _WinCap()
+        fake_cv2 = SimpleNamespace(
+            CAP_DSHOW=700,
+            CAP_MSMF=1400,
+            CAP_PROP_FOURCC=6,
+            CAP_PROP_FRAME_WIDTH=3,
+            CAP_PROP_FRAME_HEIGHT=4,
+            CAP_PROP_FPS=5,
+            CAP_PROP_BUFFERSIZE=38,
+            VideoWriter_fourcc=_fourcc,
+            VideoCapture=lambda idx, backend=None: cap,
+        )
+
+        stdout = io.StringIO()
+        with patch("camera_video_source.sys", SimpleNamespace(platform="win32")), \
+                redirect_stdout(stdout):
+            opened = open_opencv_camera_capture(0, cv2_module=fake_cv2, profile=DEFAULT_CAMERA)
+        self.assertIs(opened, cap)
+        # Strict order: FOURCC -> WIDTH -> HEIGHT -> FPS -> BUFFERSIZE.
+        self.assertEqual(
+            [prop for prop, _ in set_order[:4]],
+            [fake_cv2.CAP_PROP_FOURCC, fake_cv2.CAP_PROP_FRAME_WIDTH, fake_cv2.CAP_PROP_FRAME_HEIGHT, fake_cv2.CAP_PROP_FPS],
+        )
+        self.assertEqual(set_order[0][1], _fourcc(*"MJPG"))
+        self.assertIn("[camera] Windows OpenCV(DSHOW) 采集已启动: 1280x720@30.0fps (MJPG)", stdout.getvalue())
+        self.assertEqual(media_diag.snapshot().capture_mode, "OpenCV(DSHOW) 1280x720@30.0fps (MJPG)")
+
+    def test_windows_opencv_dshow_low_fps_downgrade_falls_back_to_msmf_or_keeps_dshow(self):
+        import io
+        from contextlib import redirect_stdout
+        import media_diag
+        from camera_video_source import open_opencv_camera_capture
+
+        def _fourcc(*chars):
+            return (
+                ord(chars[0])
+                | (ord(chars[1]) << 8)
+                | (ord(chars[2]) << 16)
+                | (ord(chars[3]) << 24)
+            )
+
+        mjpg_code = _fourcc(*"MJPG")
+        yuy2_code = _fourcc(*"YUY2")
+
+        class _BackendCap:
+            def __init__(self, backend, *, fps, fourcc, opened=True):
+                self.backend = backend
+                self.opened = opened
+                self.released = False
+                self._fps = fps
+                self._fourcc = fourcc
+
+            def isOpened(self):
+                return self.opened and not self.released
+
+            def set(self, prop, value):
+                return True
+
+            def get(self, prop):
+                if prop == 3:
+                    return 1280.0
+                if prop == 4:
+                    return 720.0
+                if prop == 5:
+                    return self._fps
+                if prop == 6:
+                    return float(self._fourcc)
+                return 0.0
+
+            def release(self):
+                self.released = True
+
+        # Case 1: DSHOW downgrades to YUY2@7.5fps and holds exclusive handle;
+        # after DSHOW releases, MSMF opens at MJPG@30fps and is chosen!
+        dshow_holder = {"open": False}
+        created = []
+
+        def fake_videocapture_exclusive(idx, backend=None):
+            if backend == 700:
+                cap = _BackendCap("DSHOW", fps=7.5, fourcc=yuy2_code, opened=True)
+                orig_release = cap.release
+
+                def release_dshow():
+                    dshow_holder["open"] = False
+                    orig_release()
+
+                cap.release = release_dshow
+                dshow_holder["open"] = True
+                created.append(cap)
+                return cap
+            # MSMF fails while DSHOW is still open, succeeds after DSHOW releases.
+            cap = _BackendCap("MSMF", fps=30.0, fourcc=mjpg_code, opened=not dshow_holder["open"])
+            created.append(cap)
+            return cap
+
+        fake_cv2 = SimpleNamespace(
+            CAP_DSHOW=700,
+            CAP_MSMF=1400,
+            CAP_PROP_FOURCC=6,
+            CAP_PROP_FRAME_WIDTH=3,
+            CAP_PROP_FRAME_HEIGHT=4,
+            CAP_PROP_FPS=5,
+            CAP_PROP_BUFFERSIZE=38,
+            VideoWriter_fourcc=_fourcc,
+            VideoCapture=fake_videocapture_exclusive,
+        )
+        stdout = io.StringIO()
+        with patch("camera_video_source.sys", SimpleNamespace(platform="win32")), \
+                redirect_stdout(stdout):
+            chosen = open_opencv_camera_capture(0, cv2_module=fake_cv2, profile=DEFAULT_CAMERA)
+        self.assertEqual(chosen.backend, "MSMF")
+        self.assertTrue(created[0].released)
+        self.assertIn("Windows OpenCV(MSMF) 采集已启动: 1280x720@30.0fps (MJPG)", stdout.getvalue())
+        self.assertEqual(media_diag.snapshot().capture_mode, "OpenCV(MSMF) 1280x720@30.0fps (MJPG)")
+
+        # Case 2: Both DSHOW and MSMF return 10fps -> safely retains DSHOW without breaking.
+        dshow_cap = _BackendCap("DSHOW", fps=10.0, fourcc=yuy2_code, opened=True)
+        msmf_cap = _BackendCap("MSMF", fps=10.0, fourcc=yuy2_code, opened=True)
+        fake_cv2_same = SimpleNamespace(
+            CAP_DSHOW=700,
+            CAP_MSMF=1400,
+            CAP_PROP_FOURCC=6,
+            CAP_PROP_FRAME_WIDTH=3,
+            CAP_PROP_FRAME_HEIGHT=4,
+            CAP_PROP_FPS=5,
+            CAP_PROP_BUFFERSIZE=38,
+            VideoWriter_fourcc=_fourcc,
+            VideoCapture=lambda idx, backend=None: dshow_cap if backend == 700 else msmf_cap,
+        )
+        with patch("camera_video_source.sys", SimpleNamespace(platform="win32")), \
+                redirect_stdout(io.StringIO()):
+            kept = open_opencv_camera_capture(0, cv2_module=fake_cv2_same, profile=DEFAULT_CAMERA)
+        self.assertIs(kept, dshow_cap)
+        self.assertFalse(dshow_cap.released)
+        self.assertTrue(msmf_cap.released)
+
+    # ── TiRTC 动态码率自适应（防抖 / 15% 阈值 / VBV 重配 / 强制 IDR）────────
+
+    def test_camera_video_source_dynamic_bitrate_debounce_threshold_and_idr(self):
+        import media_diag
+        from camera_video_source import stream_camera_profile, video_bitrate_bounds
+
+        self.assertEqual(video_bitrate_bounds(DEFAULT_CAMERA), (400_000, 1_500_000, 1_200_000))
+        p360 = stream_camera_profile("640x360")
+        self.assertEqual(video_bitrate_bounds(p360), (170_000, 620_000, 500_000))
+
+        now = [100.0]
+        created_codecs = []
+
+        class _TrackedCodec(_FakeCodecContext):
+            def __init__(self, name):
+                self.name = name
+                self.options = {}
+                created_codecs.append(self)
+
+            def open(self):
+                self.opened = True
+
+            def encode(self, frame):
+                return [_FakePacket(frame.pict_type == "I")]
+
+        fake_av = SimpleNamespace(
+            CodecContext=SimpleNamespace(create=lambda name, _mode: _TrackedCodec(name)),
+            VideoFrame=SimpleNamespace(from_ndarray=lambda image, format="bgr24": _FakeFrame(image)),
+            video=SimpleNamespace(frame=SimpleNamespace(PictureType=SimpleNamespace(I="I", NONE="NONE"))),
+        )
+
+        media_diag.reset()
+        source = CameraVideoSource(
+            0, profile=DEFAULT_CAMERA, cv2_module=_FakeCv2(), av_module=fake_av, clock=lambda: now[0]
+        )
+        try:
+            self.assertEqual(len(created_codecs), 1)
+            self.assertEqual(source.current_bitrate_bps, 1_200_000)
+            _, key0 = source.next_frame(force_key=True)
+            self.assertTrue(key0)
+
+            # <15% change (1200k -> 1100k = 8.3%) is ignored; no encoder rebuild.
+            self.assertFalse(source.update_bitrate(1_100_000))
+            _, key1 = source.next_frame(force_key=False)
+            self.assertFalse(key1)
+            self.assertEqual(len(created_codecs), 1)
+
+            # >=15% drop (1200k -> 600k) triggers encoder rebuild with scaled VBV and forced IDR.
+            self.assertTrue(source.update_bitrate(600_000))
+            _, key2 = source.next_frame(force_key=False)
+            self.assertTrue(key2)
+            self.assertEqual(len(created_codecs), 2)
+            self.assertEqual(source.current_bitrate_bps, 600_000)
+            self.assertEqual(created_codecs[-1].bit_rate, 600_000)
+            params = created_codecs[-1].options["x264-params"].split(":")
+            self.assertIn("vbv-maxrate=750", params)
+            self.assertIn("vbv-bufsize=500", params)
+
+            snap = media_diag.snapshot()
+            self.assertEqual(snap.encode_target_bitrate_kbps, 600)
+            self.assertEqual(snap.bwe_update_count, 1)
+            self.assertEqual((snap.bwe_last_from_kbps, snap.bwe_last_to_kbps), (1200, 600))
+
+            # Within 1.5s debounce interval: queued, NOT rebuilt yet.
+            now[0] = 100.8
+            self.assertTrue(source.update_bitrate(2_000_000))  # clamped to max 1_500_000
+            _, key3 = source.next_frame(force_key=False)
+            self.assertFalse(key3)
+            self.assertEqual(len(created_codecs), 2)
+            self.assertEqual(source.current_bitrate_bps, 600_000)
+
+            # Once >= 1.5s elapses, queued target (clamped to 1500k) applies with forced IDR.
+            now[0] = 101.6
+            _, key4 = source.next_frame(force_key=False)
+            self.assertTrue(key4)
+            self.assertEqual(len(created_codecs), 3)
+            self.assertEqual(source.current_bitrate_bps, 1_500_000)
+            self.assertEqual(created_codecs[-1].bit_rate, 1_500_000)
+        finally:
+            source.close()
 
 
 if __name__ == "__main__":

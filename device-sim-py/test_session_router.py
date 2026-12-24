@@ -219,7 +219,7 @@ class TerminalControllerTests(unittest.TestCase):
             "wifi-change", 'wifi-set "Home WiFi" "test-password"', "wifi-clear", "wificlear",
             "ntp-show", "ntp-set time.example.com", "ntp-reset", "task-diag",
             "voice-config 300", "voice-diag 5", "voice-test self-test", "face-animation off",
-            "media-diag show", "video-submit show", "audio-trace status", "audio-capture status",
+            "video-submit show", "audio-trace status", "audio-capture status",
             "camera-snapshot", "video-capture", "downlink-capture", "ota-check", "ota-status",
         )
         terminal = TerminalController(mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
@@ -238,6 +238,44 @@ class TerminalControllerTests(unittest.TestCase):
                         terminal.execute(prefix + command, stop_event)
                     self.assertEqual(output.getvalue(), f"[terminal] 模拟器不支持此命令：{name}\n")
         self.assertFalse(stop_event.is_set())
+
+    def test_media_diag_commands_routed_and_listed_in_help(self):
+        import media_diag
+
+        self.addCleanup(media_diag.stop_periodic)
+        terminal = TerminalController(mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock())
+        stop_event = threading.Event()
+
+        with redirect_stdout(io.StringIO()) as help_out:
+            terminal.execute("help", stop_event)
+        help_text = help_out.getvalue()
+        fw_idx = help_text.index("固件命令（模拟器会提示不支持）")
+        diag_idx = help_text.index("media-diag show")
+        self.assertLess(diag_idx, fw_idx)
+
+        for cmd in ("media-diag show", "ap_cmd media-diag show"):
+            with self.subTest(cmd=cmd), redirect_stdout(io.StringIO()) as out:
+                terminal.execute(cmd, stop_event)
+            text = out.getvalue()
+            self.assertIn("[media-diag] ═══ 音视频实时诊断报告", text)
+            self.assertIn("摄像头采集", text)
+            self.assertIn("视频编码", text)
+            self.assertIn("网络发送", text)
+            self.assertIn("音频链路", text)
+
+        with redirect_stdout(io.StringIO()) as out:
+            terminal.execute("media-diag on 2", stop_event)
+        self.assertIn("已开启周期诊断输出（每 2 秒）", out.getvalue())
+        self.assertTrue(media_diag.is_periodic_running())
+
+        with redirect_stdout(io.StringIO()) as out:
+            terminal.execute("media-diag off", stop_event)
+        self.assertIn("已关闭周期诊断输出", out.getvalue())
+        self.assertFalse(media_diag.is_periodic_running())
+
+        with redirect_stdout(io.StringIO()) as out:
+            terminal.execute("media-diag reset", stop_event)
+        self.assertIn("统计计数器已重置", out.getvalue())
 
     def test_serial_provisioning_preserves_client_id_and_can_clear_credentials(self):
         with tempfile.TemporaryDirectory() as directory:

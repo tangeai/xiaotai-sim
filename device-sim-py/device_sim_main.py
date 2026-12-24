@@ -166,6 +166,7 @@ import device_flow
 from camera_video_source import (
     camera_source_uri,
     is_camera_source,
+    stream_camera_profile,
     validate_camera_source,
 )
 from media_formats import (
@@ -415,6 +416,9 @@ def main():
     media.add_argument("--up-video-format", default=os.getenv("UP_VIDEO_FORMAT", "h264"),
                        choices=VIDEO_FORMAT_CHOICES,
                        help="上行视频格式（默认 h264）")
+    media.add_argument("--stream-video-size", default=os.getenv("STREAM_VIDEO_SIZE", ""),
+                       help="实时流摄像头输出分辨率（如 1280x720、848x480、640x360，默认 1280x720；"
+                            "也可用 STREAM_VIDEO_SIZE 环境变量覆盖）")
     media.add_argument("--voip-up-video-format", default="h264", choices=("h264", "mjpeg"),
                        help="微信视频上行编码（默认 h264）")
     media.add_argument("--down-video-format", default=os.getenv("DOWN_VIDEO_FORMAT", "h264"),
@@ -563,6 +567,10 @@ def main():
         parser.error("--camera-index 不能小于 0")
     if args.with_camera and args.up_video_format != "h264":
         parser.error("--with-camera 要求 --up-video-format=h264")
+    try:
+        stream_profile = stream_camera_profile(args.stream_video_size)
+    except ValueError as exc:
+        parser.error(str(exc))
     from ai_audio_codec import resolve_default_ai_up_audio_format
     ai_up = resolve_default_ai_up_audio_format(
         with_mic=args.with_mic,
@@ -693,7 +701,10 @@ def main():
             resolved_camera_index = cam_res.device.index if cam_res.device is not None else 0
             active_camera_name = cam_res.device.display_name if cam_res.device is not None else ""
         try:
-            validate_camera_source(resolved_camera_index)
+            if args.stream_video_size.strip():
+                validate_camera_source(resolved_camera_index, profile=stream_profile)
+            else:
+                validate_camera_source(resolved_camera_index)
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
             if not (sys.platform in ("darwin", "win32") and use_default_peripherals
                     and os.environ.get(WORKER_ENV) == "1"
@@ -817,6 +828,7 @@ def main():
             up_video_format=args.up_video_format,
             voip_up_video_format=args.voip_up_video_format,
             down_video_format=args.down_video_format,
+            stream_video_size=args.stream_video_size,
             hardware_audio=args.with_mic, file_media=args.file_media, log_level=args.log_level,
         ),
         _rtc_stream, _rtc_voip, _ai_mod, _rtc_call, creds_file=args.creds_file,

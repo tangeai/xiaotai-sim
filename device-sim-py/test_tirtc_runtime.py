@@ -620,6 +620,80 @@ class TiRtcRuntimeTests(unittest.TestCase):
             set_level.assert_called_with(8)
             runtime.stop()
 
+    def test_video_bitrate_params_binding_and_on_update_bitrate_routing(self):
+        import rtc_stream
+
+        # 1. SDK 2.6.3 exposes TiRtcConnSetVideoBitrateParams; wrapper degrades cleanly if absent.
+        self.assertTrue(callable(tirtc_runtime.sdk.TiRtcConnSetVideoBitrateParams))
+        with mock.patch.object(tirtc_runtime.sdk, "TiRtcConnSetVideoBitrateParams", None):
+            self.assertEqual(
+                tirtc_runtime.sdk.set_video_bitrate_params(ctypes.c_void_p(0x10), 11, 400_000, 1_500_000, 1_200_000),
+                0,
+            )
+
+        # 2. TiRtcRuntime mounts on_update_bitrate and routes only to active service & generation.
+        runtime = tirtc_runtime.TiRtcRuntime()
+        received = []
+        stream_cbs = tirtc_runtime.sdk.TIRTCCALLBACKS()
+        stream_cbs.on_conn_accepted = tirtc_runtime.sdk.OnConnAcceptCB(lambda _h: None)
+        stream_cbs.on_update_bitrate = tirtc_runtime.sdk.OnUpdateBitrateCB(
+            lambda h, sid, bps: received.append((ctypes.cast(h, ctypes.c_void_p).value, sid, bps))
+        )
+        runtime.register_service(
+            tirtc_runtime.ServiceKind.STREAM,
+            stream_cbs,
+            accepts_inbound=True,
+        )
+        runtime._test_mark_started()
+        gen = runtime.activate(tirtc_runtime.ServiceKind.STREAM)
+        sdk_cbs = runtime._build_callbacks()
+        self.assertTrue(bool(sdk_cbs.on_update_bitrate))
+
+        hconn = ctypes.c_void_p(0x9001)
+        runtime._on_conn_accepted(hconn)
+        runtime._on_update_bitrate(hconn, tirtc_runtime.sdk.VIDEO_STREAM_ID, 750_000)
+        self.assertEqual(received, [(0x9001, tirtc_runtime.sdk.VIDEO_STREAM_ID, 750_000)])
+
+        # After deactivation, late bitrate callbacks are dropped.
+        runtime.deactivate(tirtc_runtime.ServiceKind.STREAM, gen)
+        runtime._on_update_bitrate(hconn, tirtc_runtime.sdk.VIDEO_STREAM_ID, 500_000)
+        self.assertEqual(len(received), 1)
+
+        # configure_video_bitrate forwards to sdk.set_video_bitrate_params.
+        with mock.patch.object(tirtc_runtime.sdk, "set_video_bitrate_params", return_value=0) as setter:
+            rc = runtime.configure_video_bitrate(hconn, 11, 400_000, 1_500_000, 1_200_000)
+        self.assertEqual(rc, 0)
+        setter.assert_called_once_with(hconn, 11, 400_000, 1_500_000, 1_200_000)
+
+        # 3. rtc_stream routes multi-viewer on_update_bitrate using the bottleneck (min) viewer estimate.
+        old_conns = rtc_stream._connections.copy()
+        old_source = rtc_stream._active_source
+        fake_source = mock.Mock()
+        fake_source.video_bitrate_bounds.return_value = (400_000, 1_500_000, 1_200_000)
+        try:
+            rtc_stream._connections.clear()
+            rtc_stream._connections[0xA1] = rtc_stream._StreamConnection(pending=False, send_video_subscribed=True)
+            rtc_stream._connections[0xA2] = rtc_stream._StreamConnection(pending=False, send_video_subscribed=True)
+            rtc_stream._active_source = fake_source
+
+            with mock.patch.object(tirtc_runtime.sdk, "set_video_bitrate_params", return_value=0) as setter:
+                rtc_stream._configure_connection_video_bitrate(0xA1, fake_source)
+                rtc_stream._configure_connection_video_bitrate(0xA1, fake_source)  # idempotent
+            setter.assert_called_once()
+            self.assertEqual(setter.call_args.args[1:], (11, 400_000, 1_500_000, 1_200_000))
+
+            rtc_stream.callback_guard().start()
+            cbs = rtc_stream.runtime_callbacks()
+            cbs.on_update_bitrate(ctypes.c_void_p(0xA1), 11, 900_000)
+            cbs.on_update_bitrate(ctypes.c_void_p(0xA2), 11, 600_000)
+            self.assertEqual(fake_source.update_video_bitrate.call_args_list[-2].args, (900_000,))
+            self.assertEqual(fake_source.update_video_bitrate.call_args_list[-1].args, (600_000,))
+        finally:
+            rtc_stream._connections.clear()
+            rtc_stream._connections.update(old_conns)
+            rtc_stream._active_source = old_source
+            rtc_stream.callback_guard().close()
+
 
 if __name__ == "__main__":
     unittest.main()
