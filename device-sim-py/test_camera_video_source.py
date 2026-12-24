@@ -824,39 +824,48 @@ class CameraVideoSourceTests(unittest.TestCase):
             VideoFrame=_FakeVideoFrame,
             video=SimpleNamespace(frame=SimpleNamespace(PictureType=SimpleNamespace(I="I"))),
         )
-        source = CameraVideoSource(0, profile=CameraProfile(320, 240, 200_000, 25), cv2_module=_CV2(), av_module=fake_av)
+        source = CameraVideoSource(0, profile=CameraProfile(320, 240, 200_000, 5), cv2_module=_CV2(), av_module=fake_av)
         try:
             # First frame is already ready.
             _, is_key = source.next_frame(force_key=True)
             self.assertTrue(is_key)
             self.assertEqual(encoded_values[-1], (10, True))
 
-            # force_key=True returns immediately even when no new frame has arrived yet.
+            # force_key=True returns immediately even when no new frame has arrived yet
+            # (far below the 200ms frame interval at 5fps).
             t0 = time.monotonic()
             _, is_key2 = source.next_frame(force_key=True)
             self.assertTrue(is_key2)
-            self.assertLess(time.monotonic() - t0, 0.03)
+            self.assertLess(time.monotonic() - t0, 0.1)
             self.assertEqual(encoded_values[-1], (10, True))
 
-            # Non-key frame waits for new frame 2 instead of immediately re-encoding frame 1.
+            # Non-key frame waits on _frame_ready for new frame 2 instead of immediately re-encoding frame 1.
+            waiting = threading.Event()
+            orig_wait = source._frame_ready.wait
+
+            def tracked_wait(timeout=None):
+                waiting.set()
+                return orig_wait(timeout)
+
             result_holder = []
-            reader = threading.Thread(target=lambda: result_holder.append(source.next_frame(force_key=False)))
-            reader.start()
-            time.sleep(0.01)
-            self.assertEqual(result_holder, [])
-            allow_second.set()
-            reader.join(timeout=1.0)
+            with patch.object(source._frame_ready, "wait", side_effect=tracked_wait):
+                reader = threading.Thread(target=lambda: result_holder.append(source.next_frame(force_key=False)))
+                reader.start()
+                self.assertTrue(waiting.wait(timeout=1.0))
+                self.assertEqual(result_holder, [])
+                allow_second.set()
+                reader.join(timeout=1.0)
             self.assertFalse(reader.is_alive())
             self.assertTrue(second_delivered.is_set())
             self.assertEqual(encoded_values[-1], (90, False))
 
-            # When capture stalls beyond one frame interval, next_frame falls back cleanly without hanging.
+            # When capture stalls beyond one frame interval (200ms), next_frame falls back cleanly without hanging.
             t1 = time.monotonic()
             _, is_key3 = source.next_frame(force_key=False)
             elapsed = time.monotonic() - t1
             self.assertFalse(is_key3)
-            self.assertGreaterEqual(elapsed, 0.025)
-            self.assertLess(elapsed, 0.3)
+            self.assertGreaterEqual(elapsed, 0.15)
+            self.assertLess(elapsed, 1.0)
         finally:
             stop_capture.set()
             allow_second.set()
