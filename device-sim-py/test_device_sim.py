@@ -116,6 +116,131 @@ class DeviceSimulatorTests(unittest.TestCase):
         listing.assert_called_once_with()
         discovery.assert_not_called()
 
+    def test_probe_devices_json_and_list_cameras_exit_without_discovery(self):
+        payload = {
+            "cameras": [{"key": "dshow::cam0", "name": "XiaoMi WebCam", "display_name": "XiaoMi WebCam", "index": 0, "hostapi": "DirectShow", "is_default": True}],
+            "mics": [{"key": "wasapi::麦克风阵列 (2- 适用于数字麦克风的英特尔® 智音技术)::0", "name": "麦克风阵列 (2- 适用于数字麦克风的英特尔® 智音技术)", "display_name": "麦克风阵列 (2- 适用于数字麦克风的英特尔® 智音技术)", "index": 9, "hostapi": "Windows WASAPI", "is_default": True}],
+            "speakers": [{"key": "wasapi::扬声器 (2- Realtek™ Audio)::0", "name": "扬声器 (2- Realtek™ Audio)", "display_name": "扬声器 (2- Realtek™ Audio)", "index": 8, "hostapi": "Windows WASAPI", "is_default": True}],
+            "defaults": {"camera": {"key": "dshow::cam0", "name": "XiaoMi WebCam", "display_name": "XiaoMi WebCam", "index": 0, "hostapi": "DirectShow", "is_default": True}, "mic": None, "speaker": None},
+        }
+        out = io.StringIO()
+        with mock.patch("media_devices.probe_devices_payload", return_value=payload), \
+                mock.patch.object(device_sim_main, "fetch_services") as discovery, \
+                mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py", "--probe-devices-json"]), \
+                redirect_stdout(out):
+            device_sim_main.main()
+        raw_output = out.getvalue()
+        # Pure ASCII JSON prevents Windows cp936/GBK pipe garbling or UnicodeEncodeError.
+        self.assertTrue(raw_output.isascii())
+        self.assertEqual(json.loads(raw_output), payload)
+        discovery.assert_not_called()
+
+        with mock.patch("media_devices.print_cameras") as cam_list, \
+                mock.patch.object(device_sim_main, "fetch_services") as discovery, \
+                mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py", "--list-cameras"]):
+            device_sim_main.main()
+        cam_list.assert_called_once_with()
+        discovery.assert_not_called()
+
+    def test_cli_explicit_indices_override_saved_peripheral_keys(self):
+        import media_devices
+
+        cams = [
+            media_devices.MediaDevice("dshow::c0", "Built-in Cam", "Built-in Cam", 0, "DirectShow", True),
+            media_devices.MediaDevice("dshow::c1", "USB Cam", "USB Cam", 1, "DirectShow", False),
+        ]
+        mics = [
+            media_devices.MediaDevice("wasapi::Mic A::0", "Mic A", "Mic A", 2, "Windows WASAPI", True),
+            media_devices.MediaDevice("wasapi::Mic B::0", "Mic B", "Mic B", 3, "Windows WASAPI", False),
+        ]
+        spks = [
+            media_devices.MediaDevice("wasapi::Spk A::0", "Spk A", "Spk A", 4, "Windows WASAPI", True),
+            media_devices.MediaDevice("wasapi::Spk B::0", "Spk B", "Spk B", 5, "Windows WASAPI", False),
+        ]
+
+        # 1) Saved keys select non-default devices and emit friendly names + stable speaker key.
+        with mock.patch.dict(os.environ, {device_sim_main.WORKER_ENV: "1"}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "platform", "win32"), \
+                mock.patch.object(device_sim_main.sys, "argv", [
+                    "device_sim_main.py",
+                    "--camera-key", "dshow::c1",
+                    "--mic-key", "wasapi::Mic B::0",
+                    "--speaker-key", "wasapi::Spk B::0",
+                ]), \
+                mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
+                mock.patch.dict("sys.modules", {"rtc_ai_hw": mock.Mock()}), \
+                mock.patch("ai_audio_codec.validate_live_codecs"), \
+                mock.patch("media_devices.list_cameras", return_value=cams), \
+                mock.patch("media_devices.list_audio_devices", return_value=media_devices.AudioDevices(mics, spks)), \
+                mock.patch("audio_device.configure_audio_devices") as audio_cfg, \
+                mock.patch.object(device_sim_main, "validate_camera_source") as cam_val, \
+                mock.patch.object(device_sim_main, "emit") as emit, \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                self.assertRaisesRegex(RuntimeError, "discovery"):
+            device_sim_main.main()
+        audio_cfg.assert_called_once_with(3, 5)
+        cam_val.assert_called_once_with(1)
+        media = next(c.kwargs["media"] for c in emit.call_args_list if "media" in c.kwargs)
+        self.assertEqual(media["mic_name"], "Mic B")
+        self.assertEqual(media["speaker_name"], "Spk B")
+        self.assertEqual(media["camera_name"], "USB Cam")
+        ring = next(c.kwargs["ringtone_speaker"] for c in emit.call_args_list if "ringtone_speaker" in c.kwargs)
+        self.assertEqual(ring, "wasapi::Spk B::0")
+
+        # 2) Explicit CLI indices take strict precedence over saved keys.
+        with mock.patch.dict(os.environ, {device_sim_main.WORKER_ENV: "1"}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "platform", "win32"), \
+                mock.patch.object(device_sim_main.sys, "argv", [
+                    "device_sim_main.py",
+                    "--camera-index", "0", "--camera-key", "dshow::c1",
+                    "--mic-device", "2", "--mic-key", "wasapi::Mic B::0",
+                    "--speaker-device", "4", "--speaker-key", "wasapi::Spk B::0",
+                ]), \
+                mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
+                mock.patch.dict("sys.modules", {"rtc_ai_hw": mock.Mock()}), \
+                mock.patch("ai_audio_codec.validate_live_codecs"), \
+                mock.patch("media_devices.list_cameras", return_value=cams), \
+                mock.patch("media_devices.list_audio_devices", return_value=media_devices.AudioDevices(mics, spks)), \
+                mock.patch("audio_device.configure_audio_devices") as audio_cfg, \
+                mock.patch.object(device_sim_main, "validate_camera_source") as cam_val, \
+                mock.patch.object(device_sim_main, "emit") as emit, \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                self.assertRaisesRegex(RuntimeError, "discovery"):
+            device_sim_main.main()
+        audio_cfg.assert_called_once_with(2, 4)
+        cam_val.assert_called_once_with(0)
+        media = next(c.kwargs["media"] for c in emit.call_args_list if "media" in c.kwargs)
+        self.assertEqual(media["mic_name"], "Mic A")
+        self.assertEqual(media["camera_name"], "Built-in Cam")
+
+        # 3) Unplugged saved keys safely fall back to system default (None / default camera 0).
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {device_sim_main.WORKER_ENV: "1"}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "platform", "win32"), \
+                mock.patch.object(device_sim_main.sys, "argv", [
+                    "device_sim_main.py",
+                    "--camera-key", "dshow::missing",
+                    "--mic-key", "wasapi::Missing Mic::0",
+                    "--speaker-key", "wasapi::Missing Spk::0",
+                ]), \
+                mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
+                mock.patch.dict("sys.modules", {"rtc_ai_hw": mock.Mock()}), \
+                mock.patch("ai_audio_codec.validate_live_codecs"), \
+                mock.patch("media_devices.list_cameras", return_value=cams), \
+                mock.patch("media_devices.list_audio_devices", return_value=media_devices.AudioDevices(mics, spks)), \
+                mock.patch("audio_device.configure_audio_devices") as audio_cfg, \
+                mock.patch.object(device_sim_main, "validate_camera_source") as cam_val, \
+                mock.patch.object(device_sim_main, "emit") as emit, \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                redirect_stdout(out), \
+                self.assertRaisesRegex(RuntimeError, "discovery"):
+            device_sim_main.main()
+        audio_cfg.assert_called_once_with(None, None)
+        cam_val.assert_called_once_with(0)
+        ring = next(c.kwargs["ringtone_speaker"] for c in emit.call_args_list if "ringtone_speaker" in c.kwargs)
+        self.assertIsNone(ring)
+        self.assertIn("回退", out.getvalue())
+
     def test_audio_selection_requires_hardware_mode(self):
         with mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py", "--file-media", "--mic-device", "1"]), \
                 redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as raised:

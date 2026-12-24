@@ -32,6 +32,12 @@ ApplicationWindow {
     palette.highlightedText: "#ffffff"
     palette.mid: "#cdd7d0"
 
+    readonly property bool hasSelectablePeripherals: !window.state.fileMedia && (
+        (window.state.cameras ? window.state.cameras.length > 1 : false) ||
+        (window.state.mics ? window.state.mics.length > 1 : false) ||
+        (window.state.speakers ? window.state.speakers.length > 1 : false)
+    )
+
     component PanelButton: ActionButton {
         implicitHeight: window.compactHeight ? 26 : 32
         topInset: window.compactHeight ? 1 : 2
@@ -68,6 +74,37 @@ ApplicationWindow {
                 font.weight: Font.DemiBold
             }
             Item { Layout.fillWidth: true }
+            Button {
+                id: peripheralsButton
+                objectName: "peripheralsButton"
+                visible: window.hasSelectablePeripherals
+                implicitHeight: 32
+                topInset: 0
+                bottomInset: 0
+                leftPadding: 14
+                rightPadding: 14
+                topPadding: 0
+                bottomPadding: 0
+                font.pixelSize: 13
+                text: window.device.text("外设设置")
+                onClicked: peripheralsDialog.openWithCurrent()
+                contentItem: Label {
+                    text: peripheralsButton.text
+                    font: peripheralsButton.font
+                    color: peripheralsButton.enabled ? window.ink : "#687b70"
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Rectangle {
+                    implicitHeight: 32
+                    radius: 16
+                    color: !peripheralsButton.enabled ? "#ebefec" :
+                           peripheralsButton.down ? "#d5e7da" :
+                           peripheralsButton.hovered ? "#e4efe6" : "#f0f4f0"
+                    border.width: 1
+                    border.color: peripheralsButton.visualFocus ? window.accent : "#d9e4da"
+                }
+            }
             Rectangle {
                 implicitWidth: connection.implicitWidth + 24
                 implicitHeight: 32
@@ -371,27 +408,41 @@ ApplicationWindow {
                                     }
                                 }
                             }
-                            RowLayout {
+                            Item {
                                 Layout.fillWidth: true
-                                spacing: 6
+                                implicitHeight: mediaStatusRow.implicitHeight
                                 visible: !!(window.state.audio || window.state.video)
-                                Label {
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
-                                    Layout.preferredWidth: 1
-                                    text: window.state.audio
-                                    elide: Text.ElideMiddle
-                                    color: window.quiet
-                                    font.pixelSize: 12
+                                RowLayout {
+                                    id: mediaStatusRow
+                                    anchors.fill: parent
+                                    spacing: 6
+                                    Label {
+                                        objectName: "mediaAudioLabel"
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        Layout.preferredWidth: 1
+                                        text: window.state.audio
+                                        elide: Text.ElideMiddle
+                                        color: window.quiet
+                                        font.pixelSize: 12
+                                    }
+                                    Label {
+                                        objectName: "mediaVideoLabel"
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        Layout.preferredWidth: 1
+                                        text: window.state.video
+                                        elide: Text.ElideMiddle
+                                        color: window.quiet
+                                        font.pixelSize: 12
+                                    }
                                 }
-                                Label {
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
-                                    Layout.preferredWidth: 1
-                                    text: window.state.video
-                                    elide: Text.ElideMiddle
-                                    color: window.quiet
-                                    font.pixelSize: 12
+                                MouseArea {
+                                    objectName: "mediaStatusClickArea"
+                                    anchors.fill: parent
+                                    enabled: window.hasSelectablePeripherals
+                                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: peripheralsDialog.openWithCurrent()
                                 }
                             }
                             RowLayout {
@@ -608,5 +659,333 @@ ApplicationWindow {
             wrapMode: Text.WordWrap
         }
         onAccepted: window.device.useMedia(kind, file)
+    }
+
+    component PeripheralComboBox: ComboBox {
+        id: combo
+        Layout.fillWidth: true
+        implicitHeight: 36
+        textRole: "label"
+        font.pixelSize: 13
+        contentItem: Label {
+            leftPadding: 12
+            rightPadding: 28
+            text: combo.displayText
+            font: combo.font
+            color: combo.enabled ? window.ink : "#687b70"
+            verticalAlignment: Text.AlignVCenter
+            elide: Text.ElideRight
+        }
+        indicator: Label {
+            x: combo.width - width - 10
+            y: (combo.height - height) / 2
+            text: "▾"
+            font.pixelSize: 12
+            color: window.quiet
+        }
+        background: Rectangle {
+            implicitHeight: 36
+            radius: 9
+            color: !combo.enabled ? "#ebefec" :
+                   combo.hovered ? "#f4f8f5" : "#ffffff"
+            border.width: 1
+            border.color: (combo.activeFocus || combo.popup.visible) ? window.accent : "#d4dfd6"
+        }
+        delegate: ItemDelegate {
+            width: combo.width
+            implicitHeight: 34
+            highlighted: combo.highlightedIndex === index
+            contentItem: Label {
+                text: modelData.label
+                font.pixelSize: 13
+                color: highlighted ? "#154f3c" : window.ink
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+            }
+            background: Rectangle {
+                color: highlighted ? "#e5f3e9" : (hovered ? "#f2f6f3" : "transparent")
+            }
+        }
+        popup: Popup {
+            y: combo.height + 4
+            width: combo.width
+            implicitHeight: Math.min(contentItem.implicitHeight + 8, 220)
+            padding: 4
+            contentItem: ListView {
+                clip: true
+                implicitHeight: contentHeight
+                model: combo.popup.visible ? combo.delegateModel : null
+                currentIndex: combo.highlightedIndex
+                ScrollIndicator.vertical: ScrollIndicator { }
+            }
+            background: Rectangle {
+                radius: 10
+                color: "#fbfcfa"
+                border.width: 1
+                border.color: "#dce5dd"
+            }
+        }
+    }
+
+    Dialog {
+        id: peripheralsDialog
+        objectName: "peripheralsDialog"
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(460, window.width - 48)
+        padding: 0
+        topPadding: 0
+        bottomPadding: 0
+        leftPadding: 0
+        rightPadding: 0
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        property string draftCameraKey: ""
+        property string draftMicKey: ""
+        property string draftSpeakerKey: ""
+
+        readonly property var cameraList: window.state.cameras || []
+        readonly property var micList: window.state.mics || []
+        readonly property var speakerList: window.state.speakers || []
+        readonly property bool showCamera: cameraList.length > 1
+        readonly property bool showMic: micList.length > 1
+        readonly property bool showSpeaker: speakerList.length > 1
+        readonly property bool busy: !!window.state.pending ||
+            (!!window.state.owner && window.state.owner !== "stream")
+        readonly property string effectiveCameraKey: effectiveKey(window.state.savedCameraKey, cameraList)
+        readonly property string effectiveMicKey: effectiveKey(window.state.savedMicKey, micList)
+        readonly property string effectiveSpeakerKey: effectiveKey(window.state.savedSpeakerKey, speakerList)
+        readonly property bool changed:
+            (showCamera && draftCameraKey !== effectiveCameraKey) ||
+            (showMic && draftMicKey !== effectiveMicKey) ||
+            (showSpeaker && draftSpeakerKey !== effectiveSpeakerKey)
+        readonly property bool canSave: changed && !window.state.stopping && !busy && !window.state.peripheralsRefreshing
+
+        function effectiveKey(savedKey, list) {
+            if (!savedKey || !list || list.length <= 1)
+                return "";
+            for (var i = 0; i < list.length; ++i) {
+                if (list[i].key === savedKey)
+                    return savedKey;
+            }
+            return "";
+        }
+
+        function buildOptions(list, defaultName) {
+            var defaultText = defaultName
+                ? window.device.text("跟随系统默认（当前：{name}）").replace("{name}", defaultName)
+                : window.device.text("跟随系统默认");
+            var options = [{ key: "", label: defaultText }];
+            if (list) {
+                for (var i = 0; i < list.length; ++i) {
+                    options.push({ key: list[i].key, label: list[i].displayName });
+                }
+            }
+            return options;
+        }
+
+        function indexForKey(options, key) {
+            if (!options || !key)
+                return 0;
+            for (var i = 0; i < options.length; ++i) {
+                if (options[i].key === key)
+                    return i;
+            }
+            return 0;
+        }
+
+        function openWithCurrent() {
+            draftCameraKey = effectiveCameraKey;
+            draftMicKey = effectiveMicKey;
+            draftSpeakerKey = effectiveSpeakerKey;
+            open();
+        }
+
+        Connections {
+            target: window.device
+            function onChanged() {
+                if (!peripheralsDialog.opened)
+                    return;
+                peripheralsDialog.draftCameraKey = peripheralsDialog.effectiveKey(
+                    peripheralsDialog.draftCameraKey, peripheralsDialog.cameraList);
+                peripheralsDialog.draftMicKey = peripheralsDialog.effectiveKey(
+                    peripheralsDialog.draftMicKey, peripheralsDialog.micList);
+                peripheralsDialog.draftSpeakerKey = peripheralsDialog.effectiveKey(
+                    peripheralsDialog.draftSpeakerKey, peripheralsDialog.speakerList);
+            }
+        }
+
+        Overlay.modal: Rectangle {
+            color: "#4d182823"
+        }
+
+        background: Rectangle {
+            radius: 18
+            color: "#fbfcfa"
+            border.width: 1
+            border.color: "#dce5dd"
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 0
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.margins: 20
+                Layout.bottomMargin: 16
+                spacing: 14
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    Label {
+                        text: window.device.text("外设设置")
+                        font.pixelSize: 16
+                        font.weight: Font.DemiBold
+                        color: window.ink
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        text: window.device.text("仅在检测到多个同类设备时显示；切换后将重新启动模拟设备。")
+                        font.pixelSize: 12
+                        color: window.quiet
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                ColumnLayout {
+                    objectName: "cameraSelectorRow"
+                    visible: peripheralsDialog.showCamera
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Label {
+                        text: window.device.text("摄像头")
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                        color: window.ink
+                    }
+                    PeripheralComboBox {
+                        id: cameraComboBox
+                        objectName: "cameraComboBox"
+                        model: peripheralsDialog.buildOptions(
+                            peripheralsDialog.cameraList, window.state.defaultCameraName)
+                        currentIndex: peripheralsDialog.indexForKey(model, peripheralsDialog.draftCameraKey)
+                        onActivated: (idx) => {
+                            if (idx >= 0 && idx < model.length)
+                                peripheralsDialog.draftCameraKey = model[idx].key;
+                        }
+                    }
+                }
+
+                ColumnLayout {
+                    objectName: "micSelectorRow"
+                    visible: peripheralsDialog.showMic
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Label {
+                        text: window.device.text("麦克风")
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                        color: window.ink
+                    }
+                    PeripheralComboBox {
+                        id: micComboBox
+                        objectName: "micComboBox"
+                        model: peripheralsDialog.buildOptions(
+                            peripheralsDialog.micList, window.state.defaultMicName)
+                        currentIndex: peripheralsDialog.indexForKey(model, peripheralsDialog.draftMicKey)
+                        onActivated: (idx) => {
+                            if (idx >= 0 && idx < model.length)
+                                peripheralsDialog.draftMicKey = model[idx].key;
+                        }
+                    }
+                }
+
+                ColumnLayout {
+                    objectName: "speakerSelectorRow"
+                    visible: peripheralsDialog.showSpeaker
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Label {
+                        text: window.device.text("扬声器")
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                        color: window.ink
+                    }
+                    PeripheralComboBox {
+                        id: speakerComboBox
+                        objectName: "speakerComboBox"
+                        model: peripheralsDialog.buildOptions(
+                            peripheralsDialog.speakerList, window.state.defaultSpeakerName)
+                        currentIndex: peripheralsDialog.indexForKey(model, peripheralsDialog.draftSpeakerKey)
+                        onActivated: (idx) => {
+                            if (idx >= 0 && idx < model.length)
+                                peripheralsDialog.draftSpeakerKey = model[idx].key;
+                        }
+                    }
+                }
+
+                Label {
+                    objectName: "peripheralsSingleHint"
+                    visible: !peripheralsDialog.showCamera && !peripheralsDialog.showMic && !peripheralsDialog.showSpeaker
+                    Layout.fillWidth: true
+                    text: window.device.text("当前各类外设均不超过 1 台，将自动使用系统默认设备。")
+                    font.pixelSize: 12
+                    color: window.quiet
+                    wrapMode: Text.WordWrap
+                }
+
+                Label {
+                    objectName: "peripheralsBusyLabel"
+                    visible: peripheralsDialog.busy
+                    Layout.fillWidth: true
+                    text: window.device.text("请先结束当前会话")
+                    font.pixelSize: 12
+                    color: window.quiet
+                    wrapMode: Text.WordWrap
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 1
+                color: "#e4ebe5"
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.leftMargin: 20
+                Layout.rightMargin: 20
+                Layout.topMargin: 12
+                Layout.bottomMargin: 14
+                spacing: 8
+
+                ActionButton {
+                    objectName: "refreshPeripheralsButton"
+                    enabled: !window.state.peripheralsRefreshing
+                    text: window.device.text(window.state.peripheralsRefreshing ? "刷新中…" : "刷新设备")
+                    onClicked: window.device.refreshPeripherals()
+                }
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    objectName: "cancelPeripheralsButton"
+                    text: window.device.text("取消")
+                    onClicked: peripheralsDialog.close()
+                }
+                ActionButton {
+                    objectName: "savePeripheralsButton"
+                    highlighted: true
+                    enabled: peripheralsDialog.canSave
+                    text: window.device.text("保存并重启")
+                    onClicked: {
+                        var nextCam = peripheralsDialog.showCamera ? peripheralsDialog.draftCameraKey : window.state.savedCameraKey;
+                        var nextMic = peripheralsDialog.showMic ? peripheralsDialog.draftMicKey : window.state.savedMicKey;
+                        var nextSpk = peripheralsDialog.showSpeaker ? peripheralsDialog.draftSpeakerKey : window.state.savedSpeakerKey;
+                        if (window.device.applyPeripherals(nextCam, nextMic, nextSpk))
+                            peripheralsDialog.close();
+                    }
+                }
+            }
+        }
     }
 }

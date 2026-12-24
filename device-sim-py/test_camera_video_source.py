@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 
 from fractions import Fraction
+import os
+from pathlib import Path
 from types import SimpleNamespace
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -18,6 +21,7 @@ from camera_video_source import (
     CAMERA_FPS,
     CAMERA_HEIGHT,
     CAMERA_WIDTH,
+    CameraProfile,
     WECHAT_CAMERA,
     CameraVideoSource,
     _as_annexb,
@@ -25,6 +29,7 @@ from camera_video_source import (
     camera_source_uri,
     describe_video_source,
     is_camera_source,
+    open_video_source,
 )
 
 
@@ -410,6 +415,214 @@ class CameraVideoSourceTests(unittest.TestCase):
         )
         with self.assertRaises(RuntimeError):
             _as_annexb(b"invalid")
+
+    def _write_circle_h264(self, path: str, width: int, height: int, *,
+                           sar: Fraction = Fraction(1), center_ratio=(0.25, 0.5),
+                           radius: int = 70) -> None:
+        x, y = np.meshgrid(np.arange(width), np.arange(height))
+        cx, cy = width * center_ratio[0], height * center_ratio[1]
+        mask = ((x - cx) * float(sar)) ** 2 + (y - cy) ** 2 <= radius ** 2
+        image = np.repeat(np.where(mask, 255, 64).astype(np.uint8)[:, :, None], 3, axis=2)
+
+        codec = av.CodecContext.create("libx264", "w")
+        codec.width = width
+        codec.height = height
+        codec.sample_aspect_ratio = sar
+        codec.pix_fmt = "yuv420p"
+        codec.time_base = Fraction(1, CAMERA_FPS)
+        codec.framerate = Fraction(CAMERA_FPS, 1)
+        codec.max_b_frames = 0
+        codec.options = {
+            "preset": "ultrafast",
+            "tune": "zerolatency",
+            "x264-params": "repeat-headers=1:annexb=1",
+        }
+        codec.open()
+        frame = av.VideoFrame.from_ndarray(image, format="bgr24").reformat(format="yuv420p")
+        frame.pts = 0
+        frame.time_base = codec.time_base
+        with open(path, "wb") as target:
+            for packet in list(codec.encode(frame)) + list(codec.encode(None)):
+                target.write(_as_annexb(bytes(packet)))
+
+    def test_transcoded_video_file_preserves_display_aspect_ratio(self):
+        profile_16x9 = CameraProfile(320, 180, 200_000)
+        cases = [
+            # 16:9 -> 4:3 (1280x720 -> 320x240) letterbox, H.264 and MJPEG
+            ("16x9_to_4x3_h264", (1280, 720), Fraction(1), (0.5, 0.5), 140,
+             WECHAT_CAMERA, 0, "h264", (320, 240), (320, 180), (160, 120)),
+            ("16x9_to_4x3_mjpeg", (1280, 720), Fraction(1), (0.5, 0.5), 140,
+             WECHAT_CAMERA, 0, "mjpeg", (320, 240), (320, 180), (160, 120)),
+            # 4:3 -> 16:9 (640x480 -> 320x180) pillarbox
+            ("4x3_to_16x9_h264", (640, 480), Fraction(1), (0.5, 0.5), 100,
+             profile_16x9, 0, "h264", (320, 180), (240, 180), (160, 90)),
+            # Same ratio scaled (640x480 -> 320x240): no black bars
+            ("same_ratio_scaled", (640, 480), Fraction(1), (0.25, 0.5), 70,
+             WECHAT_CAMERA, 0, "h264", (320, 240), (320, 240), (80, 120)),
+            # Same exact dimensions (320x240 -> 320x240): no scaling, no black bars
+            ("same_dimensions", (320, 240), Fraction(1), (0.5, 0.5), 50,
+             WECHAT_CAMERA, 0, "h264", (320, 240), (320, 240), (160, 120)),
+            # Non-1:1 SAR (480x360 with SAR=4:3 -> display 16:9 -> 320x240 letterbox)
+            ("anamorphic_sar_4_3", (480, 360), Fraction(4, 3), (0.25, 0.5), 70,
+             WECHAT_CAMERA, 0, "h264", (320, 240), (320, 180), (80, 120)),
+            # Rotated output (360x640, rotation=90 -> 240x320)
+            ("rotated_90", (360, 640), Fraction(1), (0.25, 0.5), 70,
+             WECHAT_CAMERA, 90, "h264", (240, 320), (240, 135), (120, 126)),
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            for (name, size, sar, center_ratio, radius,
+                 profile, rotation, out_fmt, encoded_size, content_size, center) in cases:
+                with self.subTest(case=name):
+                    src_path = os.path.join(root, f"{name}.h264")
+                    self._write_circle_h264(
+                        src_path, size[0], size[1], sar=sar,
+                        center_ratio=center_ratio, radius=radius)
+                    source = open_video_source(
+                        src_path, out_fmt, profile=profile,
+                        rotation=rotation, input_format="h264")
+                    try:
+                        self._assert_circle(source, out_fmt, encoded_size, content_size, center)
+                    finally:
+                        source.close()
+
+            # MJPEG 16:9 -> H.264 4:3 letterbox
+            with self.subTest(case="mjpeg_16x9_to_4x3_h264"):
+                mjpeg_path = os.path.join(root, "circle_16x9.mjpeg")
+                w, h = 640, 360
+                x, y = np.meshgrid(np.arange(w), np.arange(h))
+                mask = (x - w / 2) ** 2 + (y - h / 2) ** 2 <= 70 ** 2
+                rgb = np.repeat(np.where(mask, 255, 64).astype(np.uint8)[:, :, None], 3, axis=2)
+                with open(mjpeg_path, "wb") as out:
+                    Image.fromarray(rgb, mode="RGB").save(out, format="JPEG")
+                source = open_video_source(
+                    mjpeg_path, "h264", profile=WECHAT_CAMERA, rotation=0, input_format="mjpeg")
+                try:
+                    self._assert_circle(source, "h264", (320, 240), (320, 180), (160, 120))
+                finally:
+                    source.close()
+
+    def test_transcoded_repo_16x9_asset_has_symmetric_letterbox_and_unit_sar(self):
+        asset = Path(__file__).resolve().parent.parent / "assets" / "video.h264"
+        self.assertTrue(asset.is_file())
+        source = open_video_source(
+            str(asset), "h264", profile=WECHAT_CAMERA, rotation=0, input_format="h264")
+        decoder = av.CodecContext.create("h264", "r")
+        decoded = []
+        try:
+            for index in range(5):
+                payload, is_key = source.next_frame(force_key=(index == 0))
+                if index == 0:
+                    self.assertTrue(is_key)
+                decoded.extend(decoder.decode(av.Packet(payload)))
+            decoded.extend(decoder.decode(None))
+        finally:
+            source.close()
+        self.assertGreaterEqual(len(decoded), 4)
+        frame = decoded[3]
+        self.assertEqual((frame.width, frame.height), (320, 240))
+        self.assertEqual(decoder.sample_aspect_ratio, Fraction(1))
+        pixels = frame.to_ndarray(format="gray")
+        # 1280x720 -> 320x180 centered in 320x240 leaves 30px black bars top and bottom.
+        self.assertLessEqual(int(pixels[:28, :].max()), 24)
+        self.assertLessEqual(int(pixels[-28:, :].max()), 24)
+        self.assertGreater(int(pixels[35:-35, :].max()), 150)
+
+
+class CameraEnumerationAndFallbackTests(unittest.TestCase):
+    def test_windows_dshow_mock_preserves_index_order_and_deduplicates_names(self):
+        import media_devices
+
+        raw = [
+            ("Integrated Camera", r"\\?\usb#vid_04f2&pid_b6d0#0001"),
+            ("USB Webcam", r"\\?\usb#vid_046d&pid_0825#0001"),
+            ("USB Webcam", r"\\?\usb#vid_046d&pid_0825#0002"),
+            ("OBS Virtual Camera", ""),
+        ]
+        with patch.object(media_devices, "_enumerate_windows_dshow_raw", return_value=raw):
+            cameras = media_devices.list_cameras(platform="win32")
+
+        self.assertEqual([c.index for c in cameras], [0, 1, 2, 3])
+        self.assertEqual(
+            [c.display_name for c in cameras],
+            ["Integrated Camera", "USB Webcam", "USB Webcam #2", "OBS Virtual Camera"],
+        )
+        self.assertEqual(cameras[0].key, r"dshow::\\?\usb#vid_04f2&pid_b6d0#0001")
+        self.assertEqual(cameras[1].key, r"dshow::\\?\usb#vid_046d&pid_0825#0001")
+        self.assertEqual(cameras[2].key, r"dshow::\\?\usb#vid_046d&pid_0825#0002")
+        self.assertEqual(cameras[3].key, "dshow-name::OBS Virtual Camera::0")
+        self.assertEqual([c.is_default for c in cameras], [True, False, False, False])
+
+    def test_macos_avfoundation_filters_capture_screen_and_stops_at_audio(self):
+        import media_devices
+
+        sample_stderr = (
+            "[AVFoundation indev @ 0x13b604e80] AVFoundation video devices:\n"
+            "[AVFoundation indev @ 0x13b604e80] [0] FaceTime HD Camera\n"
+            "[AVFoundation indev @ 0x13b604e80] [1] Capture screen 0\n"
+            "[AVFoundation indev @ 0x13b604e80] [2] Capture screen 1\n"
+            "[AVFoundation indev @ 0x13b604e80] [3] Logitech Brio\n"
+            "[AVFoundation indev @ 0x13b604e80] AVFoundation audio devices:\n"
+            "[AVFoundation indev @ 0x13b604e80] [0] MacBook Pro Microphone\n"
+        )
+        proc = SimpleNamespace(returncode=1, stdout=b"", stderr=sample_stderr.encode("utf-8"))
+        with patch.object(media_devices.shutil, "which", return_value="/opt/homebrew/bin/ffmpeg"), \
+                patch.object(media_devices.subprocess, "run", return_value=proc):
+            cameras = media_devices.list_cameras(platform="darwin")
+
+        self.assertEqual([(c.index, c.display_name, c.key, c.is_default) for c in cameras], [
+            (0, "FaceTime HD Camera", "avfoundation::FaceTime HD Camera::0", True),
+            (3, "Logitech Brio", "avfoundation::Logitech Brio::0", False),
+        ])
+
+    def test_macos_single_camera_plus_capture_screen_counts_as_one(self):
+        import media_devices
+
+        sample_stderr = (
+            "[AVFoundation indev @ 0x13b604e80] AVFoundation video devices:\n"
+            "[AVFoundation indev @ 0x13b604e80] [0] FaceTime HD Camera\n"
+            "[AVFoundation indev @ 0x13b604e80] [1] Capture screen 0\n"
+            "[AVFoundation indev @ 0x13b604e80] AVFoundation audio devices:\n"
+            "[AVFoundation indev @ 0x13b604e80] [0] MacBook Pro Microphone\n"
+        )
+        cameras = media_devices.parse_macos_avfoundation_cameras(sample_stderr)
+        self.assertEqual(len(cameras), 1)
+        self.assertEqual(cameras[0].display_name, "FaceTime HD Camera")
+
+    def test_resolve_saved_device_handles_single_matched_and_unplugged_fallback(self):
+        import media_devices
+
+        cam0 = media_devices.MediaDevice("dshow::cam0", "Built-in", "Built-in", 0, "DirectShow", True)
+        cam1 = media_devices.MediaDevice("dshow::cam1", "USB Cam", "USB Cam", 1, "DirectShow", False)
+
+        # Single device always uses default even if an old key was saved.
+        single = media_devices.resolve_saved_device("dshow::cam1", [cam0], kind_label="摄像头")
+        self.assertTrue(single.used_default)
+        self.assertEqual(single.device, cam0)
+
+        # Multiple devices with matching saved key picks saved device.
+        matched = media_devices.resolve_saved_device("dshow::cam1", [cam0, cam1], kind_label="摄像头")
+        self.assertFalse(matched.used_default)
+        self.assertEqual(matched.device, cam1)
+
+        # Multiple devices with unplugged saved key falls back to default and logs warning.
+        logs = []
+        fallback = media_devices.resolve_saved_device(
+            "dshow::unplugged", [cam0, cam1], kind_label="摄像头", log=logs.append,
+        )
+        self.assertTrue(fallback.used_default)
+        self.assertEqual(fallback.fallback_reason, "not_found")
+        self.assertEqual(fallback.device, cam0)
+        self.assertTrue(any("回退" in line for line in logs))
+
+    def test_image_recognition_uses_shared_camera_capture_helper(self):
+        import image_recognition
+
+        fake_cv2 = _FakeCv2()
+        with patch("camera_video_source.open_opencv_camera_capture", return_value=fake_cv2.capture) as opener:
+            img = image_recognition._grab_camera_image(2, cv2_module=fake_cv2)
+        opener.assert_called_once_with(2, cv2_module=fake_cv2)
+        self.assertEqual(img.size, (640, 480))
+        self.assertFalse(fake_cv2.capture.opened)
 
 
 if __name__ == "__main__":

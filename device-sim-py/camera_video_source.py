@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from fractions import Fraction
 import math
+import os
 import shutil
 import subprocess
 from typing import NamedTuple
@@ -39,6 +40,74 @@ DEFAULT_CAMERA = CameraProfile(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_BIT_RATE)
 WECHAT_CAMERA = CameraProfile(320, 240, 200_000)
 
 
+def macos_avfoundation_input_args(camera_index: int) -> list[str]:
+    """Return shared FFmpeg AVFoundation input arguments for a camera index."""
+    return ["-f", "avfoundation", "-framerate", "30", "-i", f"{camera_index}:none"]
+
+
+def capture_macos_camera_jpeg(camera_index: int, *, timeout: float = 10.0) -> bytes:
+    """Capture a single MJPEG frame from a macOS AVFoundation camera via FFmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("macOS 摄像头拍照需要 FFmpeg，请先运行 brew install ffmpeg")
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                *macos_avfoundation_input_args(camera_index),
+                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"摄像头 {camera_index} 采集超时，请检查系统相机权限") from None
+    if proc.returncode != 0 or not proc.stdout:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"摄像头 {camera_index} 采集失败：{detail or '请检查相机权限'}")
+    return proc.stdout
+
+
+def open_opencv_camera_capture(
+    camera_index: int,
+    *,
+    cv2_module=None,
+    profile: CameraProfile | None = None,
+):
+    """Open a local camera via OpenCV (preferring DirectShow on Windows, then default backend)."""
+    if cv2_module is None:
+        import cv2 as cv2_module
+    backend = getattr(cv2_module, "CAP_DSHOW", None) if sys.platform == "win32" else None
+    capture = (
+        cv2_module.VideoCapture(camera_index, backend)
+        if backend is not None
+        else cv2_module.VideoCapture(camera_index)
+    )
+    if not capture.isOpened():
+        capture.release()
+        # 部分本机摄像头只在 OpenCV 默认的 MSMF 后端可用。
+        capture = cv2_module.VideoCapture(camera_index)
+    if not capture.isOpened():
+        capture.release()
+        raise RuntimeError(
+            f"无法打开摄像头 {camera_index}；请检查设备编号和系统相机权限"
+        )
+    if profile is not None:
+        fourcc = getattr(cv2_module, "VideoWriter_fourcc", None)
+        if callable(fourcc):
+            capture.set(cv2_module.CAP_PROP_FOURCC, fourcc(*"MJPG"))
+        capture.set(cv2_module.CAP_PROP_FRAME_WIDTH, profile.width)
+        capture.set(cv2_module.CAP_PROP_FRAME_HEIGHT, profile.height)
+        capture.set(cv2_module.CAP_PROP_FPS, CAMERA_FPS)
+        buffer_size = getattr(cv2_module, "CAP_PROP_BUFFERSIZE", None)
+        if buffer_size is not None:
+            capture.set(buffer_size, 1)
+    return capture
+
+
 class _MacCameraCapture:
     """Read BGR frames from AVFoundation in a separate FFmpeg process."""
 
@@ -58,7 +127,7 @@ class _MacCameraCapture:
         )
         self.process = subprocess.Popen(
             [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning",
-             "-f", "avfoundation", "-framerate", "30", "-i", f"{camera_index}:none",
+             *macos_avfoundation_input_args(camera_index),
              "-vf", filters,
              "-pix_fmt", "bgr24", "-threads", "1", "-f", "rawvideo", "pipe:1"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -123,6 +192,91 @@ def describe_video_source(source: str, video_format: str = "h264", *, profile=DE
     return f"{source or '未启用'} ({video_format})"
 
 
+def _valid_sar(sar) -> Fraction | None:
+    if sar is None:
+        return None
+    if hasattr(sar, "numerator") and hasattr(sar, "denominator"):
+        if sar.numerator > 0 and sar.denominator > 0:
+            return Fraction(sar.numerator, sar.denominator)
+        return None
+    if isinstance(sar, (int, float)) and math.isfinite(sar) and sar > 0:
+        return Fraction(sar)
+    return None
+
+
+def _fit_size(width: int, height: int, sample_aspect_ratio,
+              target_width: int, target_height: int) -> tuple[int, int]:
+    sar = _valid_sar(sample_aspect_ratio)
+    display_aspect = Fraction(width, height) * sar if sar is not None else Fraction(width, height)
+    fit_width = max(1, round(min(target_width, target_height * display_aspect)))
+    fit_height = max(1, round(min(target_height, target_width / display_aspect)))
+    return fit_width, fit_height
+
+
+def _container_display_aspect_ratio(container) -> float | None:
+    if not container.streams.video:
+        return None
+    stream = container.streams.video[0]
+    ctx = stream.codec_context
+    width, height = ctx.width or 0, ctx.height or 0
+    sar = _valid_sar(ctx.sample_aspect_ratio)
+    frame_rotation = 0
+    try:
+        frame = next(container.decode(video=0), None)
+    except Exception:
+        frame = None
+    if frame is not None:
+        if frame.width > 0 and frame.height > 0:
+            width, height = frame.width, frame.height
+        frame_rotation = getattr(frame, "rotation", 0) or 0
+        decoded_sar = _valid_sar(ctx.sample_aspect_ratio)
+        if decoded_sar is not None:
+            sar = decoded_sar
+    if width <= 0 or height <= 0:
+        return None
+    aspect = Fraction(width, height)
+    if sar is not None:
+        aspect *= sar
+    if abs(int(frame_rotation)) % 180 == 90:
+        aspect = 1 / aspect
+    value = float(aspect)
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def probe_video_aspect_ratio(source: str, video_format: str = "h264", *,
+                             profile: CameraProfile = DEFAULT_CAMERA,
+                             rotation: int = 0) -> float | None:
+    """探测视频源的真实显示宽高比（含 SAR）；无法探测时返回 None。"""
+    if not source:
+        return None
+    if is_camera_source(source):
+        width, height = profile.frame_size(rotation)
+        return width / height
+    if not os.path.isfile(source):
+        return None
+    try:
+        import av
+    except ImportError:
+        return None
+    av_format = {
+        "h264": "h264",
+        "h265": "hevc",
+        "mjpeg": "mjpeg",
+    }.get((video_format or "").strip().lower())
+    candidates: list[str | None] = [None]
+    if av_format:
+        candidates.append(av_format)
+    for fmt in candidates:
+        try:
+            with av.open(source, format=fmt) as container:
+                ratio = _container_display_aspect_ratio(container)
+                if ratio is not None:
+                    return ratio
+        except Exception:
+            continue
+    return None
+
+
 def open_video_source(source: str, video_format: str, *, profile=DEFAULT_CAMERA, rotation=0, input_format=None):
     """打开视频源；为文件指定 input_format 时按目标配置转码。"""
     if is_camera_source(source):
@@ -130,7 +284,7 @@ def open_video_source(source: str, video_format: str, *, profile=DEFAULT_CAMERA,
             raise ValueError("摄像头视频源支持 h264 或 mjpeg")
         return CameraVideoSource(camera_index_from_uri(source), profile=profile, video_format=video_format, rotation=rotation)
     if input_format:
-        return _TranscodedVideoFile(source, input_format, video_format, profile)
+        return _TranscodedVideoFile(source, input_format, video_format, profile, rotation=rotation)
     return VideoFileReader(source, video_format)
 
 
@@ -193,7 +347,7 @@ def _open_video_encoder(av, video_format, profile, rotation=0):
 class _TranscodedVideoFile:
     """Decode and re-encode one frame at a time, looping the source on EOF."""
 
-    def __init__(self, path, input_format, video_format, profile):
+    def __init__(self, path, input_format, video_format, profile, rotation=0):
         import av
 
         self._av = av
@@ -201,14 +355,51 @@ class _TranscodedVideoFile:
         self._input_format = "hevc" if input_format == "h265" else input_format
         self._video_format = video_format
         self._profile = profile
-        self._codec = _open_video_encoder(av, video_format, profile)
+        self._rotation = rotation
+        self._codec = None
+        self._container = None
+        self._stream = None
+        self._frames = None
         self._pending = deque()
         self._frame_index = 0
-        self._open_file()
+        try:
+            self._codec = _open_video_encoder(av, video_format, profile, rotation)
+            self._open_file()
+        except BaseException:
+            self.close()
+            raise
 
     def _open_file(self):
         self._container = self._av.open(self._path, format=self._input_format)
+        self._stream = self._container.streams.video[0]
         self._frames = self._container.decode(video=0)
+
+    def _fit_frame(self, frame):
+        target_width, target_height = self._profile.frame_size()
+        sar = self._stream.codec_context.sample_aspect_ratio
+        fit_width, fit_height = _fit_size(
+            frame.width, frame.height, sar, target_width, target_height)
+        if (fit_width, fit_height) == (target_width, target_height) and not self._rotation:
+            if (frame.width, frame.height) == (target_width, target_height) and frame.format.name == self._codec.pix_fmt:
+                return frame
+            return frame.reformat(target_width, target_height, format=self._codec.pix_fmt)
+
+        import numpy as np
+
+        if (frame.width, frame.height) != (fit_width, fit_height):
+            image = frame.reformat(fit_width, fit_height, format="bgr24").to_ndarray()
+        else:
+            image = frame.to_ndarray(format="bgr24")
+        if (fit_width, fit_height) != (target_width, target_height):
+            canvas = np.zeros((target_height, target_width, 3), dtype=image.dtype)
+            top = (target_height - fit_height) // 2
+            left = (target_width - fit_width) // 2
+            canvas[top:top + fit_height, left:left + fit_width] = image
+            image = canvas
+        if self._rotation:
+            image = np.rot90(image, -(self._rotation // 90)).copy()
+        return self._av.VideoFrame.from_ndarray(image, format="bgr24").reformat(
+            format=self._codec.pix_fmt)
 
     def next_frame(self, force_key=False):
         if force_key:
@@ -221,7 +412,7 @@ class _TranscodedVideoFile:
                 frame = next(self._frames, None)
                 if frame is None:
                     raise ValueError(f"视频文件没有可转码的帧: {self._path}")
-            frame = frame.reformat(self._profile.width, self._profile.height, format=self._codec.pix_fmt)
+            frame = self._fit_frame(frame)
             frame.pts = self._frame_index
             frame.time_base = self._codec.time_base
             frame.pict_type = (self._av.video.frame.PictureType.I if force_key
@@ -236,7 +427,14 @@ class _TranscodedVideoFile:
         return self._pending.popleft()
 
     def close(self):
-        self._container.close()
+        container, self._container = self._container, None
+        if container is not None:
+            container.close()
+        codec, self._codec = self._codec, None
+        if codec is not None:
+            close_codec = getattr(codec, "close", None)
+            if callable(close_codec):
+                close_codec()
 
 
 class CameraVideoSource:
@@ -283,32 +481,11 @@ class CameraVideoSource:
         cv2 = self._cv2
         if cv2 is None:
             return _MacCameraCapture(self.camera_index, self.profile)
-        backend = getattr(cv2, "CAP_DSHOW", None) if sys.platform == "win32" else None
-        capture = (
-            cv2.VideoCapture(self.camera_index, backend)
-            if backend is not None
-            else cv2.VideoCapture(self.camera_index)
+        return open_opencv_camera_capture(
+            self.camera_index,
+            cv2_module=cv2,
+            profile=self.profile,
         )
-        if not capture.isOpened():
-            capture.release()
-            # 部分 本机摄像头只在 OpenCV 默认的 MSMF 后端可用。
-            capture = cv2.VideoCapture(self.camera_index)
-        if not capture.isOpened():
-            capture.release()
-            raise RuntimeError(
-                f"无法打开摄像头 {self.camera_index}；请检查设备编号和系统相机权限"
-            )
-
-        fourcc = getattr(cv2, "VideoWriter_fourcc", None)
-        if callable(fourcc):
-            capture.set(cv2.CAP_PROP_FOURCC, fourcc(*"MJPG"))
-        capture.set(cv2.CAP_PROP_FRAME_WIDTH, self.profile.width)
-        capture.set(cv2.CAP_PROP_FRAME_HEIGHT, self.profile.height)
-        capture.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
-        buffer_size = getattr(cv2, "CAP_PROP_BUFFERSIZE", None)
-        if buffer_size is not None:
-            capture.set(buffer_size, 1)
-        return capture
 
     def _capture_loop(self) -> None:
         failures = 0
@@ -406,9 +583,8 @@ class CameraVideoSource:
     def _fit_opencv_frame(self, image, sample_aspect_ratio):
         height, width = image.shape[:2]
         target_width, target_height = self.profile.frame_size()
-        display_aspect = width / height * sample_aspect_ratio
-        fit_width = max(1, round(min(target_width, target_height * display_aspect)))
-        fit_height = max(1, round(min(target_height, target_width / display_aspect)))
+        fit_width, fit_height = _fit_size(
+            width, height, sample_aspect_ratio, target_width, target_height)
         if (width, height) != (fit_width, fit_height):
             image = self._cv2.resize(image, (fit_width, fit_height), interpolation=self._cv2.INTER_LINEAR)
         if (fit_width, fit_height) == (target_width, target_height):

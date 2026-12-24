@@ -219,7 +219,18 @@ _ENGLISH = {
     "正在获取验证码语音…": "Loading pairing code audio…",
     "无法播报验证码，请使用屏幕上的数字。": "Couldn't play the pairing code. Use the digits on the screen.",
     "摄像头 {index}": "Camera {index}",
+    "摄像头": "Camera",
     "麦克风": "Microphone",
+    "扬声器": "Speaker",
+    "外设设置": "Devices",
+    "仅在检测到多个同类设备时显示；切换后将重新启动模拟设备。":
+        "Shown only when multiple devices are detected. Saving restarts the simulator.",
+    "跟随系统默认": "System Default",
+    "跟随系统默认（当前：{name}）": "System Default (Current: {name})",
+    "刷新设备": "Refresh",
+    "刷新中…": "Refreshing…",
+    "当前各类外设均不超过 1 台，将自动使用系统默认设备。":
+        "Only one device per category is available. System defaults will be used.",
     "纯音频": "Audio only",
     "{title}\n音频　{audio}\n视频　{video}": "{title}\nAudio  {audio}\nVideo  {video}",
     "等待重新连接": "Waiting to reconnect",

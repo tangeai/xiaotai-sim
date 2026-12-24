@@ -9,12 +9,13 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QSettings, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QImage
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickImageProvider
@@ -74,6 +75,74 @@ def _worker_command(args):
             str(Path(__file__).with_name("device_sim_main.py")), *args]
 
 
+def _probe_peripherals(timeout=10.0):
+    """Run a short-lived worker probe to refresh camera/audio lists without PortAudio cache lag."""
+    command = _worker_command(["--probe-devices-json"])
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "timeout": timeout,
+        "check": False,
+        "env": env,
+    }
+    if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run(command, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    text = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                data = json.loads(line)
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                continue
+    return None
+
+
+def _normalize_peripheral_items(raw_items):
+    items = []
+    for entry in raw_items or ():
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("key") or "").strip()
+        name = str(entry.get("name") or "").strip()
+        display_name = str(entry.get("displayName") or entry.get("display_name") or name).strip()
+        if not key or not display_name:
+            continue
+        items.append({
+            "key": key,
+            "name": name or display_name,
+            "displayName": display_name,
+            "index": int(entry.get("index", 0)),
+            "hostapi": str(entry.get("hostapi") or ""),
+            "isDefault": bool(entry.get("isDefault", entry.get("is_default", False))),
+        })
+    return items
+
+
+def _default_peripheral_name(items, default_entry=None):
+    if isinstance(default_entry, dict):
+        name = str(default_entry.get("displayName") or default_entry.get("display_name")
+                   or default_entry.get("name") or "").strip()
+        if name:
+            return name
+    for item in items:
+        if item.get("isDefault"):
+            return item["displayName"]
+    return items[0]["displayName"] if items else ""
+
+
 def _default_audio_rec_state():
     return dict(
         audioRecState="idle", audioRecServiceChecked=False,
@@ -113,6 +182,7 @@ class DeviceController(QObject):
     logChanged = Signal()
     playbackFinished = Signal(object, str)
     ringtoneError = Signal(str)
+    peripheralsProbed = Signal(object)
     quitRequested = Signal()
 
     def __init__(self, args, language):
@@ -123,6 +193,10 @@ class DeviceController(QObject):
         self._settings = QSettings("TangeAI", "XiaoTai-Sim")
         saved_codec = self._settings.value("voip/upVideoFormat", "", type=str)
         self._voip_video_override = saved_codec if saved_codec in VOIP_UPLINK_CODECS else ""
+        self._camera_key = str(self._settings.value("media/cameraKey", "", type=str) or "").strip()
+        self._mic_key = str(self._settings.value("media/micKey", "", type=str) or "").strip()
+        self._speaker_key = str(self._settings.value("media/speakerKey", "", type=str) or "").strip()
+        self._probe_in_flight = False
         self._state = dict(online=False, status=self.tr("正在启动"), page="home",
                            pending="", owner="", binding="", code="", remaining=-1,
                            fileMedia=self.file_media, audio="", video="", muted=False,
@@ -131,6 +205,12 @@ class DeviceController(QObject):
                            roomFeedback="", voiceNote="", canReplay=False, preview="",
                            running=False, stopping=False, aiCaption="", ringing="", callerName="",
                            callFeedback="", callFeedbackDetail="",
+                           cameras=[], mics=[], speakers=[],
+                           defaultCameraName="", defaultMicName="", defaultSpeakerName="",
+                           savedCameraKey=self._camera_key, savedMicKey=self._mic_key,
+                           savedSpeakerKey=self._speaker_key,
+                           activeMicName="", activeSpeakerName="", activeCameraName="",
+                           hasSelectablePeripherals=False, peripheralsRefreshing=False,
                            recorderState="idle", recorderServiceEnabled=False,
                            recorderServiceChecked=False, recorderServiceReason="",
                            recorderBytes=0, recorderMaxBytes=5 << 20, recorderDuration=0.0,
@@ -162,6 +242,7 @@ class DeviceController(QObject):
         self.ringtoneError.connect(self._append)
         self._play_cancel = threading.Event()
         self.playbackFinished.connect(self._on_playback_finished)
+        self.peripheralsProbed.connect(self._on_peripherals_probed, Qt.ConnectionType.QueuedConnection)
 
         self._video_dir = tempfile.TemporaryDirectory(prefix="xiaotai-video-")
         self.video_path = Path(self._video_dir.name) / "frame.png"
@@ -221,7 +302,18 @@ class DeviceController(QObject):
         return self.tr(message)
 
     def _set(self, **fields):
-        if not self._disposed and any(self._state[key] != value for key, value in fields.items()):
+        if self._disposed:
+            return
+        if (any(k in fields for k in ("fileMedia", "cameras", "mics", "speakers"))
+                and "hasSelectablePeripherals" not in fields):
+            file_media = fields.get("fileMedia", self._state["fileMedia"])
+            cameras = fields.get("cameras", self._state["cameras"])
+            mics = fields.get("mics", self._state["mics"])
+            speakers = fields.get("speakers", self._state["speakers"])
+            fields["hasSelectablePeripherals"] = (
+                not file_media and (len(cameras) > 1 or len(mics) > 1 or len(speakers) > 1)
+            )
+        if any(self._state[key] != value for key, value in fields.items()):
             self._state.update(fields)
             # QML may reevaluate bindings and invoke slots from a notification.
             # Let the worker output handler or QML slot return first.
@@ -279,7 +371,7 @@ class DeviceController(QObject):
         self._set(online=False, pending="", owner="", page="home", binding="fetching" if rebinding else "",
                   code="", remaining=-1, muted=False, volume=100, contacts=[], contactsReady=False,
                   roomFeedback="", preview="", audio="", video="", running=True, stopping=False,
-                  hasVideo=False,
+                  hasVideo=False, activeMicName="", activeSpeakerName="", activeCameraName="",
                   callFeedback="", callFeedbackDetail="",
                   recorderState="idle", recorderServiceEnabled=False,
                   recorderServiceChecked=False, recorderServiceReason="",
@@ -288,12 +380,21 @@ class DeviceController(QObject):
                   **_default_audio_rec_state(),
                   **_default_image_rec_state(),
                   status=self.tr("等待绑定" if rebinding else "正在启动"))
+        if not self._state["fileMedia"]:
+            self.refreshPeripherals()
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert(WORKER_ENV, "1")
         environment.insert(FRAME_ENV, str(self.video_path))
         environment.insert("PYTHONIOENCODING", "utf-8")
         self._process.setProcessEnvironment(environment)
         args = list(self.args)
+        if not self.file_media:
+            if self._camera_key:
+                args.extend(("--camera-key", self._camera_key))
+            if self._mic_key:
+                args.extend(("--mic-key", self._mic_key))
+            if self._speaker_key:
+                args.extend(("--speaker-key", self._speaker_key))
         if self._voip_video_override:
             args.extend(("--voip-up-video-format", self._voip_video_override))
         program, *args = _worker_command(args)
@@ -434,6 +535,8 @@ class DeviceController(QObject):
     def restart(self):
         if self._state["stopping"]:
             return
+        if not self._state["fileMedia"]:
+            self.refreshPeripherals()
         if self._state["running"]:
             self.setTalk(False)
             self._restart_pending = True
@@ -607,6 +710,69 @@ class DeviceController(QObject):
         self._settings.setValue("voip/upVideoFormat", codec)
         self._voip_video_override = codec
         self._set(voipUpVideoFormat=codec)
+        self.restart()
+        return True
+
+    def _apply_peripheral_snapshot(self, payload):
+        if not isinstance(payload, dict):
+            payload = {}
+        cameras = _normalize_peripheral_items(payload.get("cameras"))
+        mics = _normalize_peripheral_items(payload.get("mics"))
+        speakers = _normalize_peripheral_items(payload.get("speakers"))
+        defaults = payload.get("defaults") if isinstance(payload.get("defaults"), dict) else {}
+        self._set(
+            cameras=cameras,
+            mics=mics,
+            speakers=speakers,
+            defaultCameraName=_default_peripheral_name(cameras, defaults.get("camera")),
+            defaultMicName=_default_peripheral_name(mics, defaults.get("mic")),
+            defaultSpeakerName=_default_peripheral_name(speakers, defaults.get("speaker")),
+        )
+
+    @Slot()
+    def refreshPeripherals(self):
+        if self._disposed or self._closing or self._state["fileMedia"]:
+            self._probe_in_flight = False
+            self._set(peripheralsRefreshing=False, hasSelectablePeripherals=False)
+            return
+        if self._probe_in_flight:
+            return
+        self._probe_in_flight = True
+        self._set(peripheralsRefreshing=True)
+
+        def probe():
+            payload = _probe_peripherals()
+            if not self._disposed:
+                self.peripheralsProbed.emit(payload)
+
+        threading.Thread(target=probe, daemon=True, name="peripheral-probe").start()
+
+    @Slot(object)
+    def _on_peripherals_probed(self, payload):
+        self._probe_in_flight = False
+        if self._disposed:
+            return
+        if isinstance(payload, dict):
+            self._apply_peripheral_snapshot(payload)
+        self._set(peripheralsRefreshing=False)
+
+    @Slot(str, str, str, result=bool)
+    def applyPeripherals(self, camera_key, mic_key, speaker_key):
+        if (self._state["fileMedia"] or self._state["stopping"]
+                or self._state["pending"] or self._state["owner"] not in ("", "stream")):
+            return False
+        cam = str(camera_key or "").strip()
+        mic = str(mic_key or "").strip()
+        spk = str(speaker_key or "").strip()
+        if (cam, mic, spk) == (self._camera_key, self._mic_key, self._speaker_key):
+            return False
+        self._settings.setValue("media/cameraKey", cam)
+        self._settings.setValue("media/micKey", mic)
+        self._settings.setValue("media/speakerKey", spk)
+        self._camera_key = cam
+        self._mic_key = mic
+        self._speaker_key = spk
+        self._set(savedCameraKey=cam, savedMicKey=mic, savedSpeakerKey=spk)
         self.restart()
         return True
 
@@ -937,11 +1103,17 @@ class DeviceController(QObject):
         if "media" in data:
             media = data["media"]
             audio, video = media["audio"], media["video"]
+            mic_name = str(media.get("mic_name") or "").strip()
+            speaker_name = str(media.get("speaker_name") or "").strip()
+            camera_name = str(media.get("camera_name") or "").strip()
             if video.startswith("camera://"):
-                video_label = self.tr("摄像头 {index}", index=video.removeprefix("camera://"))
+                video_label = camera_name or self.tr("摄像头 {index}", index=video.removeprefix("camera://"))
             else:
                 video_label = Path(video).name or self.tr("纯音频")
-            self._set(audio=self.tr("麦克风") if audio is None else Path(audio).name, video=video_label,
+            audio_label = (mic_name or self.tr("麦克风")) if audio is None else Path(audio).name
+            self._set(audio=audio_label, video=video_label,
+                      activeMicName=mic_name, activeSpeakerName=speaker_name,
+                      activeCameraName=camera_name,
                       hasVideo=bool(video),
                       voipUpVideoFormat=media.get("voip_up_video_format", self._state["voipUpVideoFormat"]))
         if "online" in data and not state["stopping"]:
