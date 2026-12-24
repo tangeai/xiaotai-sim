@@ -606,7 +606,11 @@ def resolve_audio_output_index(
 
 
 def print_cameras(*, platform: str | None = None) -> None:
-    cameras = list_cameras(platform=platform)
+    target_platform = sys.platform if platform is None else platform
+    if target_platform.startswith("linux"):
+        print("[camera] Linux 暂不支持本机摄像头枚举与采集，运行模拟器时默认使用模拟视频文件")
+        return
+    cameras = list_cameras(platform=target_platform)
     print("[camera] 摄像头设备（编号用于 --camera-index）")
     if not cameras:
         print("[camera] 未发现可用摄像头，请连接设备或检查系统相机权限后重试")

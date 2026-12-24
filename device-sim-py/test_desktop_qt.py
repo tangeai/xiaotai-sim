@@ -112,9 +112,84 @@ class QtDesktopTests(unittest.TestCase):
         from desktop_ui import DesktopUnavailable, launch
 
         with patch("desktop_ui.sys.platform", "linux"), patch.dict("os.environ", {}, clear=True), \
+                patch("desktop_ui._probe_linux_qt_platform") as probe, \
                 patch("desktop_ui.QGuiApplication") as app, self.assertRaises(DesktopUnavailable):
             launch([])
+        probe.assert_not_called()
         app.assert_not_called()
+
+    def test_linux_qt_probe_failure_raises_runtime_error_without_starting_qt(self):
+        import subprocess
+        from types import SimpleNamespace
+        from desktop_ui import DesktopUnavailable, launch
+
+        failed_proc = SimpleNamespace(
+            returncode=-6,
+            stderr=(
+                b"qt.qpa.plugin: From 6.5.0, xcb-cursor0 or libxcb-cursor0 is needed to load the Qt xcb platform plugin.\n"
+                b'qt.qpa.plugin: Could not load the Qt platform plugin "xcb" in "" even though it was found.\n'
+            ),
+        )
+        with patch("desktop_ui.sys.platform", "linux"), \
+                patch.dict("os.environ", {"DISPLAY": ":99", "LANG": "en_US.UTF-8"}, clear=True), \
+                patch("desktop_ui._probe_linux_qt_platform", return_value=failed_proc) as probe, \
+                patch("desktop_ui.QGuiApplication") as app, \
+                self.assertRaises(RuntimeError) as raised:
+            launch([])
+        probe.assert_called_once()
+        app.assert_not_called()
+        self.assertIsInstance(raised.exception, DesktopUnavailable)
+        self.assertIn("libxcb-cursor0", str(raised.exception))
+        self.assertIn("SIGABRT (-6)", str(raised.exception))
+
+        with patch("desktop_ui.sys.platform", "linux"), \
+                patch.dict("os.environ", {"WAYLAND_DISPLAY": "wayland-0", "LANG": "zh_CN.UTF-8"}, clear=True), \
+                patch("desktop_ui._probe_linux_qt_platform",
+                      side_effect=subprocess.TimeoutExpired("probe", 5.0)) as probe, \
+                patch("desktop_ui.QGuiApplication") as app, \
+                self.assertRaises(RuntimeError) as raised:
+            launch([])
+        probe.assert_called_once()
+        app.assert_not_called()
+        self.assertIsInstance(raised.exception, DesktopUnavailable)
+        self.assertIn("超时", str(raised.exception))
+
+    def test_headless_qpa_and_non_linux_skip_linux_qt_probe(self):
+        from desktop_ui import ensure_linux_qt_display
+
+        for qpa in ("offscreen", "minimal", "minimalegl"):
+            with self.subTest(qpa=qpa), \
+                    patch("desktop_ui.sys.platform", "linux"), \
+                    patch.dict("os.environ", {"QT_QPA_PLATFORM": qpa}, clear=True), \
+                    patch("desktop_ui._probe_linux_qt_platform") as probe:
+                ensure_linux_qt_display()
+            probe.assert_not_called()
+
+        for platform_name in ("win32", "darwin"):
+            with self.subTest(platform=platform_name), \
+                    patch("desktop_ui.sys.platform", platform_name), \
+                    patch.dict("os.environ", {"DISPLAY": ":99"}, clear=True), \
+                    patch("desktop_ui._probe_linux_qt_platform") as probe:
+                ensure_linux_qt_display()
+            probe.assert_not_called()
+
+    def test_lua_preview_exits_cleanly_when_linux_qt_probe_fails(self):
+        import io
+        from contextlib import redirect_stderr
+        import lua_preview
+        from desktop_ui import DesktopUnavailable
+
+        stderr = io.StringIO()
+        with patch("lua_preview.sys.platform", "linux"), \
+                patch("desktop_ui.ensure_linux_qt_display",
+                      side_effect=DesktopUnavailable("无法初始化 Qt 图形界面（libxcb-cursor0; SIGABRT (-6)）。")), \
+                patch("lua_preview.QApplication") as app, \
+                redirect_stderr(stderr):
+            code = lua_preview.launch(Path("demo.lua"), Path("."), False, None)
+        self.assertEqual(code, 1)
+        app.assert_not_called()
+        self.assertIn("Lua 模拟需要图形显示环境", stderr.getvalue())
+        self.assertIn("libxcb-cursor0", stderr.getvalue())
 
     def wait_until(self, condition):
         from PySide6.QtTest import QTest

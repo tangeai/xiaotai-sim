@@ -41,7 +41,7 @@ _EXPECTED_MACHINES = {
 if _MACHINE not in _EXPECTED_MACHINES[_PLATFORM]:
     sys.exit(
         f"[tirtc] 当前机器架构为 {_MACHINE}，仓库内置的是 {_PLATFORM} SDK。"
-        "请下载与目标系统和架构匹配的 TiRTC SDK，并放入 device-sim/sdk/<platform>/<version>/。"
+        "请下载与目标系统和架构匹配的 TiRTC SDK，并放入 xiaotai-sim/sdk/<platform>/<version>/。"
     )
 
 _SDK_VERSION = os.environ.get("TIRTC_SDK_VERSION", DEFAULT_SDK_VERSION).strip()
