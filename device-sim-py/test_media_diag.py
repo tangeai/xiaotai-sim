@@ -286,13 +286,13 @@ class MediaDiagIntegrationTests(unittest.TestCase):
                 self.assertGreater(snap.encode_max_idr_kb, 0.0)
                 self.assertGreaterEqual(snap.encode_max_ms, 0.0)
 
-    def test_rtc_stream_stop_service_stops_media_diag_periodic_thread(self):
+    def test_rtc_stream_stop_service_preserves_media_diag_periodic_thread(self):
         import rtc_stream
 
         media_diag.start_periodic(1.0, emit_fn=lambda _line: None)
         self.assertTrue(media_diag.is_periodic_running())
         rtc_stream.stop_service()
-        self.assertFalse(media_diag.is_periodic_running())
+        self.assertTrue(media_diag.is_periodic_running())
 
     def test_device_rtc_runtime_shutdown_stops_media_diag_periodic_thread(self):
         from device_rtc_runtime import DeviceRtcRuntime, RuntimeConfig

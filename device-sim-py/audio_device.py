@@ -41,6 +41,9 @@ DEFAULT_JITTER_BUFFER_MS = 60
 DEFAULT_HIGH_WATER_MS = 180
 DEFAULT_TARGET_WATER_MS = 60
 DEFAULT_FADE_MS = 4
+DEFAULT_MAX_BUFFER_WAIT_MS = 80
+DEFAULT_UNDERFLOW_GRACE_MS = 80
+DEFAULT_UNDERFLOW_GRACE_MAX_MS = 180
 
 # ── 设备选择关键词 ────────────────────────────────────────────────────────
 _MIC_PREFER = [
@@ -613,20 +616,53 @@ class PlaybackJitterBuffer:
         jitter_buffer_ms: float = DEFAULT_JITTER_BUFFER_MS,
         high_water_ms: float = DEFAULT_HIGH_WATER_MS,
         target_water_ms: float = DEFAULT_TARGET_WATER_MS,
+        *,
+        max_buffer_wait_ms: "float | None" = None,
+        underflow_grace_ms: "float | None" = None,
+        clock=time.monotonic,
     ):
         self.jitter_buffer_ms = max(0.0, float(jitter_buffer_ms))
         self.high_water_ms = max(self.jitter_buffer_ms, float(high_water_ms))
         self.target_water_ms = min(self.high_water_ms, max(0.0, float(target_water_ms)))
+        self.max_buffer_wait_ms = (
+            max(0.0, float(max_buffer_wait_ms))
+            if max_buffer_wait_ms is not None
+            else max(self.jitter_buffer_ms, float(DEFAULT_MAX_BUFFER_WAIT_MS))
+        )
+        self._underflow_grace_ms = (
+            max(0.0, float(underflow_grace_ms))
+            if underflow_grace_ms is not None
+            else None
+        )
+        self._clock = clock
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._frames: "deque[tuple[bytes, int, float]]" = deque()
         self._buffered_ms = 0.0
         self._buffering = self.jitter_buffer_ms > 0.0
+        self._buffering_since: "float | None" = None
+        self._last_frame_ms = 0.0
         self._dropped = 0
         self._closed = False
         self._splice_occurred = False
         self._flushed = False
         self._need_resume_fade = True
+
+    def underflow_wait_sec(self) -> float:
+        """Grace wait duration (seconds) before declaring underflow while playing."""
+        with self._lock:
+            if self._underflow_grace_ms is not None:
+                return self._underflow_grace_ms / 1000.0
+            frame_based_ms = (
+                self._last_frame_ms * 2.0 + 40.0
+                if self._last_frame_ms > 0.0
+                else 0.0
+            )
+            grace_ms = min(
+                float(DEFAULT_UNDERFLOW_GRACE_MAX_MS),
+                max(float(DEFAULT_UNDERFLOW_GRACE_MS), frame_based_ms),
+            )
+            return grace_ms / 1000.0
 
     @property
     def buffered_ms(self) -> float:
@@ -659,8 +695,11 @@ class PlaybackJitterBuffer:
         with self._cond:
             if self._closed:
                 return 0
+            if self._buffering and self._buffering_since is None:
+                self._buffering_since = self._clock()
             self._frames.append((data, int(source_rate), frame_ms))
             self._buffered_ms += frame_ms
+            self._last_frame_ms = frame_ms
             if self._buffered_ms > self.high_water_ms:
                 while len(self._frames) > 1 and self._buffered_ms > self.target_water_ms:
                     _, _, old_ms = self._frames.popleft()
@@ -669,10 +708,14 @@ class PlaybackJitterBuffer:
                     dropped_now += 1
                 if dropped_now > 0 and not self._buffering:
                     self._splice_occurred = True
+            exited_buffering = False
             if self._buffering and self._buffered_ms >= self.jitter_buffer_ms:
                 self._buffering = False
+                self._buffering_since = None
                 self._need_resume_fade = True
-            self._cond.notify_all()
+                exited_buffering = True
+            if not self._buffering or exited_buffering:
+                self._cond.notify_all()
         return dropped_now
 
     def pop(self, timeout: float = 0.01) -> "tuple[bytes | None, int, str]":
@@ -688,21 +731,54 @@ class PlaybackJitterBuffer:
                 return None, 0, "flushed"
 
             if self._buffering:
-                if self._buffered_ms < self.jitter_buffer_ms and timeout > 0:
-                    self._cond.wait(timeout=timeout)
-                    if self._closed:
-                        return None, 0, "closed"
-                    if self._flushed:
-                        self._flushed = False
-                        return None, 0, "flushed"
-                if self._buffered_ms < self.jitter_buffer_ms:
-                    return None, 0, "buffering"
-                self._buffering = False
-                self._need_resume_fade = True
+                deadline = self._clock() + timeout if timeout > 0 else None
+                while self._buffering and not self._closed and not self._flushed:
+                    if self._buffered_ms >= self.jitter_buffer_ms:
+                        self._buffering = False
+                        self._buffering_since = None
+                        self._need_resume_fade = True
+                        break
+                    release_at = (
+                        self._buffering_since + self.max_buffer_wait_ms / 1000.0
+                        if (self._frames and self._buffering_since is not None)
+                        else None
+                    )
+                    now = self._clock()
+                    if release_at is not None and now >= release_at:
+                        self._buffering = False
+                        self._buffering_since = None
+                        self._need_resume_fade = True
+                        break
+                    if deadline is None:
+                        return None, 0, "buffering"
+                    wait_until = (
+                        min(deadline, release_at)
+                        if release_at is not None
+                        else deadline
+                    )
+                    remaining = wait_until - now
+                    if remaining <= 0:
+                        if release_at is not None and now >= release_at:
+                            self._buffering = False
+                            self._buffering_since = None
+                            self._need_resume_fade = True
+                            break
+                        return None, 0, "buffering"
+                    self._cond.wait(timeout=remaining)
+                if self._closed:
+                    return None, 0, "closed"
+                if self._flushed:
+                    self._flushed = False
+                    return None, 0, "flushed"
 
             if not self._frames:
                 if timeout > 0:
-                    self._cond.wait(timeout=timeout)
+                    deadline = self._clock() + timeout
+                    while not self._frames and not self._closed and not self._flushed:
+                        remaining = deadline - self._clock()
+                        if remaining <= 0:
+                            break
+                        self._cond.wait(timeout=remaining)
                     if self._closed:
                         return None, 0, "closed"
                     if self._flushed:
@@ -710,6 +786,7 @@ class PlaybackJitterBuffer:
                         return None, 0, "flushed"
                 if not self._frames:
                     self._buffering = self.jitter_buffer_ms > 0.0
+                    self._buffering_since = None
                     self._splice_occurred = False
                     self._need_resume_fade = True
                     return None, 0, "underflow"
@@ -731,6 +808,7 @@ class PlaybackJitterBuffer:
             self._frames.clear()
             self._buffered_ms = 0.0
             self._buffering = self.jitter_buffer_ms > 0.0
+            self._buffering_since = None
             self._splice_occurred = False
             self._need_resume_fade = True
             if was_playing:
@@ -742,6 +820,7 @@ class PlaybackJitterBuffer:
             self._closed = True
             self._frames.clear()
             self._buffered_ms = 0.0
+            self._buffering_since = None
             self._cond.notify_all()
 
 
@@ -764,6 +843,8 @@ class SpeakerPlayback:
         high_water_ms: float = DEFAULT_HIGH_WATER_MS,
         target_water_ms: float = DEFAULT_TARGET_WATER_MS,
         fade_ms: float = DEFAULT_FADE_MS,
+        max_buffer_wait_ms: "float | None" = None,
+        underflow_grace_ms: "float | None" = None,
     ):
         if not HAS_SD:
             raise RuntimeError("sounddevice 未安装，无法使用扬声器")
@@ -781,6 +862,8 @@ class SpeakerPlayback:
             jitter_buffer_ms=jitter_buffer_ms,
             high_water_ms=high_water_ms,
             target_water_ms=target_water_ms,
+            max_buffer_wait_ms=max_buffer_wait_ms,
+            underflow_grace_ms=underflow_grace_ms,
         )
         self._fade_ms = max(0.0, float(fade_ms))
         self._volume_smoother = desktop_sound.GainSmoother()
@@ -834,7 +917,11 @@ class SpeakerPlayback:
         with self._stream:
             self._opened.set()
             while not self._stop_event.is_set():
-                wait_sec = 0.010 if self._jitter_buffer.is_buffering else 0.005
+                wait_sec = (
+                    0.010
+                    if self._jitter_buffer.is_buffering
+                    else self._jitter_buffer.underflow_wait_sec()
+                )
                 data, source_rate, event = self._jitter_buffer.pop(timeout=wait_sec)
                 if event == "closed":
                     break

@@ -890,3 +890,90 @@ class QtDesktopTests(unittest.TestCase):
             self.assertEqual(len(device.state["cameras"]), 2)
         finally:
             device.dispose()
+
+    def test_window_activation_triggers_cooldown_throttled_silent_peripheral_refresh(self):
+        from PySide6.QtCore import QObject, QProcess
+        from PySide6.QtTest import QTest
+
+        import desktop_ui
+        from desktop_ui import DeviceController, _open_window
+
+        single_probe = {
+            "cameras": [{"key": "dshow::cam0", "name": "Built-in Camera", "display_name": "Built-in Camera", "index": 0, "hostapi": "DirectShow", "is_default": True}],
+            "mics": [{"key": "wasapi::Built-in Mic::0", "name": "Built-in Mic", "display_name": "Built-in Mic", "index": 1, "hostapi": "Windows WASAPI", "is_default": True}],
+            "speakers": [{"key": "wasapi::Built-in Speaker::0", "name": "Built-in Speaker", "display_name": "Built-in Speaker", "index": 2, "hostapi": "Windows WASAPI", "is_default": True}],
+            "defaults": {
+                "camera": {"key": "dshow::cam0", "display_name": "Built-in Camera"},
+                "mic": {"key": "wasapi::Built-in Mic::0", "display_name": "Built-in Mic"},
+                "speaker": {"key": "wasapi::Built-in Speaker::0", "display_name": "Built-in Speaker"},
+            },
+        }
+        hotplug_probe = {
+            "cameras": [
+                {"key": "dshow::cam0", "name": "Built-in Camera", "display_name": "Built-in Camera", "index": 0, "hostapi": "DirectShow", "is_default": True},
+                {"key": "dshow::cam1", "name": "USB Webcam", "display_name": "USB Webcam", "index": 1, "hostapi": "DirectShow", "is_default": False},
+            ],
+            "mics": single_probe["mics"],
+            "speakers": single_probe["speakers"],
+            "defaults": single_probe["defaults"],
+        }
+
+        now = [100.0]
+        probe_calls = []
+
+        def fake_probe():
+            probe_calls.append(now[0])
+            return single_probe if len(probe_calls) == 1 else hotplug_probe
+
+        store = {}
+        settings = Mock()
+        settings.value.side_effect = lambda key, default="", type=str: store.get(key, default)
+        settings.setValue.side_effect = lambda key, val: store.__setitem__(key, val)
+
+        with patch("desktop_ui.sys.platform", "win32"), \
+                patch("desktop_ui.QSettings", return_value=settings), \
+                patch("desktop_ui._probe_peripherals", side_effect=fake_probe), \
+                patch("desktop_ui.time.monotonic", side_effect=lambda: now[0]), \
+                patch("desktop_ui.PERIPHERAL_ACTIVATE_REFRESH_COOLDOWN_SEC", 8.0), \
+                patch("desktop_ui._worker_command",
+                      side_effect=lambda _args: [sys.executable, "-u", "-c", WORKER, "online"]):
+            device = DeviceController([], "en")
+            engine = _open_window(device)
+            window = engine.rootObjects()[0]
+            try:
+                periph_btn = window.findChild(QObject, "peripheralsButton")
+                # Before start() (not running), activation refresh is suppressed.
+                self.assertFalse(device.refreshPeripheralsOnActivate())
+                self.assertEqual(len(probe_calls), 0)
+
+                # Startup performs initial probe -> 1 camera, button stays hidden.
+                device.start()
+                self.wait_until(lambda: device.state["online"] and not device.state["peripheralsRefreshing"])
+                QTest.qWait(20)
+                self.assertEqual(len(probe_calls), 1)
+                self.assertFalse(device.state["hasSelectablePeripherals"])
+                self.assertFalse(periph_btn.property("visible"))
+
+                # Repeated activation within 8s cooldown is throttled.
+                now[0] = 104.0
+                self.assertFalse(device.refreshPeripheralsOnActivate())
+                self.assertEqual(len(probe_calls), 1)
+
+                # After cooldown elapses, activation triggers silent refresh and discovers USB camera.
+                now[0] = 109.0
+                self.assertTrue(device.refreshPeripheralsOnActivate())
+                self.wait_until(lambda: device.state["hasSelectablePeripherals"] and not device.state["peripheralsRefreshing"])
+                QTest.qWait(20)
+                self.assertEqual(len(probe_calls), 2)
+                self.assertTrue(periph_btn.property("visible"))
+
+                # Immediate re-activation after hotplug refresh is throttled again.
+                now[0] = 112.0
+                self.assertFalse(device.refreshPeripheralsOnActivate())
+                self.assertEqual(len(probe_calls), 2)
+
+                window.close()
+                self.wait_until(lambda: device._process.state() == QProcess.ProcessState.NotRunning)
+            finally:
+                del window, engine
+                device.dispose()

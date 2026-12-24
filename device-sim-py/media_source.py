@@ -32,6 +32,10 @@ class MediaSource(ABC):
         del target_bps
         return False
 
+    def release_mic(self) -> None:
+        """在无音频订阅时释放硬件麦克风；默认无操作。"""
+        return None
+
     @abstractmethod
     def get_audio_format(self):
         """返回上行音频格式描述。"""
@@ -53,6 +57,10 @@ class MediaSource(ABC):
         """返回 (帧数据, is_key_frame)。"""
 
     @abstractmethod
+    def release_mic(self) -> None:
+        if self._mic is not None:
+            self._mic.release_mic()
+
     def close(self) -> None:
         """释放底层资源。"""
 
@@ -158,6 +166,10 @@ class FileMediaSource(MediaSource):
             # change together.
             self._audio_reader.seek_duration(selected_index * VIDEO_FRAME_MS)
         return result
+
+    def release_mic(self) -> None:
+        if self._mic is not None:
+            self._mic.release_mic()
 
     def close(self) -> None:
         try:

@@ -54,6 +54,7 @@ APP_ICON = ASSETS / "app-icon.png"
 ANSI = re.compile(r"\x1b\]8;;.*?\x1b\\|\x1b\[[0-9;]*[A-Za-z]")
 UI_LOG_MAX_LINES = 500
 UI_LOG_REFRESH_INTERVAL_MS = 150
+PERIPHERAL_ACTIVATE_REFRESH_COOLDOWN_SEC = 8.0
 SESSIONS = {"ai": "AI 对话", "voip": "微信通话", "call": "设备通话",
             "room": "多人对讲", "recognition": "声音识别"}
 VOIP_UPLINK_CODECS = ("h264", "mjpeg")
@@ -199,6 +200,7 @@ class DeviceController(QObject):
         self._mic_key = str(self._settings.value("media/micKey", "", type=str) or "").strip()
         self._speaker_key = str(self._settings.value("media/speakerKey", "", type=str) or "").strip()
         self._probe_in_flight = False
+        self._last_peripheral_probe_at = 0.0
         self._state = dict(online=False, status=self.tr("正在启动"), page="home",
                            pending="", owner="", binding="", code="", remaining=-1,
                            fileMedia=self.file_media, audio="", video="", muted=False,
@@ -740,6 +742,7 @@ class DeviceController(QObject):
         if self._probe_in_flight:
             return
         self._probe_in_flight = True
+        self._last_peripheral_probe_at = time.monotonic()
         self._set(peripheralsRefreshing=True)
 
         def probe():
@@ -749,9 +752,24 @@ class DeviceController(QObject):
 
         threading.Thread(target=probe, daemon=True, name="peripheral-probe").start()
 
+    @Slot(result=bool)
+    def refreshPeripheralsOnActivate(self):
+        """Silently refresh peripherals when window regains focus, throttled by cooldown."""
+        if (self._disposed or self._closing or self._state["fileMedia"]
+                or not self._state["running"] or self._state["stopping"]
+                or self._probe_in_flight):
+            return False
+        now = time.monotonic()
+        if (self._last_peripheral_probe_at > 0.0
+                and now - self._last_peripheral_probe_at < PERIPHERAL_ACTIVATE_REFRESH_COOLDOWN_SEC):
+            return False
+        self.refreshPeripherals()
+        return True
+
     @Slot(object)
     def _on_peripherals_probed(self, payload):
         self._probe_in_flight = False
+        self._last_peripheral_probe_at = time.monotonic()
         if self._disposed:
             return
         if isinstance(payload, dict):

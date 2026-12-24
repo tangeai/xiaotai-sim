@@ -166,6 +166,21 @@ def clear_macos_avfoundation_modes_cache() -> None:
         _MACOS_MODES_CACHE.clear()
 
 
+def invalidate_macos_avfoundation_modes_cache(
+    camera_index: int,
+    *,
+    ffmpeg_bin: str | None = None,
+) -> None:
+    """Invalidate cached macOS AVFoundation modes for a specific camera index."""
+    with _MACOS_MODES_CACHE_LOCK:
+        if ffmpeg_bin is not None:
+            _MACOS_MODES_CACHE.pop((ffmpeg_bin, int(camera_index)), None)
+        else:
+            stale = [key for key in _MACOS_MODES_CACHE if key[1] == int(camera_index)]
+            for key in stale:
+                _MACOS_MODES_CACHE.pop(key, None)
+
+
 def parse_macos_avfoundation_modes(output: str) -> list[MacOSAvfoundationMode]:
     """Parse FFmpeg AVFoundation 'Supported modes:' lines, preserving exact FPS strings."""
     modes: list[MacOSAvfoundationMode] = []
@@ -573,6 +588,32 @@ def _format_opencv_mode_detail(
     return head
 
 
+_WINDOWS_OPENCV_REOPEN_DELAY_SEC = 0.05
+_WINDOWS_OPENCV_BACKEND_CACHE: dict[tuple[int, int, int, int], str] = {}
+_WINDOWS_OPENCV_BACKEND_CACHE_LOCK = threading.Lock()
+
+
+def clear_windows_opencv_backend_cache() -> None:
+    """Clear the process-local cache of winning Windows OpenCV camera backends."""
+    with _WINDOWS_OPENCV_BACKEND_CACHE_LOCK:
+        _WINDOWS_OPENCV_BACKEND_CACHE.clear()
+
+
+def _wait_before_opencv_reopen() -> None:
+    delay = float(_WINDOWS_OPENCV_REOPEN_DELAY_SEC)
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _safe_release_capture(capture) -> None:
+    if capture is None:
+        return
+    try:
+        capture.release()
+    except Exception:
+        pass
+
+
 def open_opencv_camera_capture(
     camera_index: int,
     *,
@@ -582,83 +623,108 @@ def open_opencv_camera_capture(
     """Open a local camera via OpenCV (preferring DirectShow on Windows, with MSMF fallback)."""
     if cv2_module is None:
         import cv2 as cv2_module
-    dshow_backend = getattr(cv2_module, "CAP_DSHOW", None) if sys.platform == "win32" else None
-    msmf_backend = getattr(cv2_module, "CAP_MSMF", None) if sys.platform == "win32" else None
-
-    backend_name = "DSHOW" if dshow_backend is not None else "OpenCV"
-    capture = (
-        cv2_module.VideoCapture(camera_index, dshow_backend)
-        if dshow_backend is not None
-        else cv2_module.VideoCapture(camera_index)
+    is_win32 = sys.platform == "win32"
+    dshow_backend = getattr(cv2_module, "CAP_DSHOW", None) if is_win32 else None
+    msmf_backend = getattr(cv2_module, "CAP_MSMF", None) if is_win32 else None
+    cache_key = (
+        (int(camera_index), int(profile.width), int(profile.height), int(profile.fps))
+        if (is_win32 and profile is not None and dshow_backend is not None and msmf_backend is not None)
+        else None
     )
-    if not capture.isOpened():
-        capture.release()
-        # 部分本机摄像头只在 OpenCV 默认的 MSMF 后端可用。
-        backend_name = "MSMF" if sys.platform == "win32" else "OpenCV"
-        capture = (
-            cv2_module.VideoCapture(camera_index, msmf_backend)
-            if msmf_backend is not None
+
+    def _open_backend(backend):
+        cap = (
+            cv2_module.VideoCapture(camera_index, backend)
+            if backend is not None
             else cv2_module.VideoCapture(camera_index)
         )
-    if not capture.isOpened():
-        capture.release()
-        raise RuntimeError(
-            f"无法打开摄像头 {camera_index}；请检查设备编号和系统相机权限"
-        )
+        try:
+            if not cap.isOpened():
+                _safe_release_capture(cap)
+                return None, None
+            neg = _configure_opencv_capture(cap, cv2_module, profile)
+            return cap, neg
+        except BaseException:
+            _safe_release_capture(cap)
+            raise
 
-    negotiated = _configure_opencv_capture(capture, cv2_module, profile)
+    capture = None
+    negotiated = None
+    backend_name = "OpenCV"
 
-    # On Windows, if DirectShow silently downgraded to <15fps / YUY2, compare CAP_MSMF
-    # and pick whichever backend yields higher framerate without breaking working cameras.
-    if (
-        sys.platform == "win32"
-        and backend_name == "DSHOW"
-        and msmf_backend is not None
-        and profile is not None
-        and _is_dshow_low_fps_downgrade(*negotiated, profile)
-    ):
-        msmf_cap = cv2_module.VideoCapture(camera_index, msmf_backend)
-        released_dshow = False
-        if not msmf_cap.isOpened():
-            msmf_cap.release()
-            # DirectShow often holds an exclusive handle on UVC cameras; release briefly to probe MSMF.
-            capture.release()
-            released_dshow = True
-            msmf_cap = cv2_module.VideoCapture(camera_index, msmf_backend)
-        if msmf_cap.isOpened():
-            msmf_negotiated = _configure_opencv_capture(msmf_cap, cv2_module, profile)
-            if _is_better_opencv_negotiation(msmf_negotiated, negotiated):
-                if not released_dshow:
-                    capture.release()
+    cached_name = None
+    if cache_key is not None:
+        with _WINDOWS_OPENCV_BACKEND_CACHE_LOCK:
+            cached_name = _WINDOWS_OPENCV_BACKEND_CACHE.get(cache_key)
+
+    if cached_name in ("DSHOW", "MSMF"):
+        cached_backend = dshow_backend if cached_name == "DSHOW" else msmf_backend
+        try:
+            capture, negotiated = _open_backend(cached_backend)
+        except BaseException:
+            with _WINDOWS_OPENCV_BACKEND_CACHE_LOCK:
+                _WINDOWS_OPENCV_BACKEND_CACHE.pop(cache_key, None)
+            raise
+        if capture is not None:
+            backend_name = cached_name
+        else:
+            with _WINDOWS_OPENCV_BACKEND_CACHE_LOCK:
+                _WINDOWS_OPENCV_BACKEND_CACHE.pop(cache_key, None)
+            _wait_before_opencv_reopen()
+
+    if capture is None:
+        backend_name = "DSHOW" if dshow_backend is not None else "OpenCV"
+        capture, negotiated = _open_backend(dshow_backend)
+        if capture is None and is_win32:
+            if dshow_backend is not None:
+                _wait_before_opencv_reopen()
+            # 部分本机摄像头只在 OpenCV 默认的 MSMF 后端可用。
+            backend_name = "MSMF"
+            capture, negotiated = _open_backend(msmf_backend)
+        if capture is None:
+            raise RuntimeError(
+                f"无法打开摄像头 {camera_index}；请检查设备编号和系统相机权限"
+            )
+
+        # On Windows, if DirectShow silently downgraded to <15fps / YUY2, release DSHOW first,
+        # pause briefly for driver release, then probe CAP_MSMF and keep the better backend.
+        if (
+            is_win32
+            and backend_name == "DSHOW"
+            and msmf_backend is not None
+            and profile is not None
+            and _is_dshow_low_fps_downgrade(*negotiated, profile)
+        ):
+            dshow_negotiated = negotiated
+            _safe_release_capture(capture)
+            capture = None
+            _wait_before_opencv_reopen()
+            msmf_cap, msmf_negotiated = _open_backend(msmf_backend)
+            if msmf_cap is not None and _is_better_opencv_negotiation(msmf_negotiated, dshow_negotiated):
                 capture = msmf_cap
                 negotiated = msmf_negotiated
                 backend_name = "MSMF"
             else:
-                msmf_cap.release()
-                if released_dshow:
-                    capture = cv2_module.VideoCapture(camera_index, dshow_backend)
-                    if capture.isOpened():
-                        negotiated = _configure_opencv_capture(capture, cv2_module, profile)
-                    else:
-                        capture.release()
-                        capture = cv2_module.VideoCapture(camera_index, msmf_backend)
-                        if not capture.isOpened():
-                            capture.release()
-                            raise RuntimeError(
-                                f"无法打开摄像头 {camera_index}；请检查设备编号和系统相机权限"
-                            )
-                        negotiated = _configure_opencv_capture(capture, cv2_module, profile)
-                        backend_name = "MSMF"
-        else:
-            msmf_cap.release()
-            if released_dshow:
-                capture = cv2_module.VideoCapture(camera_index, dshow_backend)
-                if not capture.isOpened():
-                    capture.release()
-                    raise RuntimeError(
-                        f"无法打开摄像头 {camera_index}；请检查设备编号和系统相机权限"
-                    )
-                negotiated = _configure_opencv_capture(capture, cv2_module, profile)
+                if msmf_cap is not None:
+                    _safe_release_capture(msmf_cap)
+                    _wait_before_opencv_reopen()
+                capture, dshow_neg2 = _open_backend(dshow_backend)
+                if capture is not None:
+                    negotiated = dshow_neg2
+                    backend_name = "DSHOW"
+                else:
+                    _wait_before_opencv_reopen()
+                    capture, msmf_neg2 = _open_backend(msmf_backend)
+                    if capture is None:
+                        raise RuntimeError(
+                            f"无法打开摄像头 {camera_index}；请检查设备编号和系统相机权限"
+                        )
+                    negotiated = msmf_neg2
+                    backend_name = "MSMF"
+
+        if cache_key is not None and backend_name in ("DSHOW", "MSMF"):
+            with _WINDOWS_OPENCV_BACKEND_CACHE_LOCK:
+                _WINDOWS_OPENCV_BACKEND_CACHE[cache_key] = backend_name
 
     actual_w, actual_h, actual_fps, actual_fourcc = negotiated
     if profile is not None:
@@ -757,6 +823,14 @@ class _MacCameraCapture:
             f"format=yuv420p,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
         )
         probed_modes = probe_macos_avfoundation_modes(camera_index, ffmpeg_bin=ffmpeg)
+        has_probed_mode = bool(
+            probed_modes
+            and select_macos_avfoundation_mode(
+                probed_modes, profile.width, profile.height, profile.fps
+            ) is not None
+        )
+        self._probed_candidate_count = 2 if has_probed_mode else 0
+        self._cache_invalidated = False
         self._candidates = macos_avfoundation_input_candidates(
             camera_index, profile=profile, probed_modes=probed_modes
         )
@@ -833,6 +907,15 @@ class _MacCameraCapture:
                 raise RuntimeError("FFmpeg 摄像头采集已结束，请检查上方日志和系统相机权限")
             self._close_process(process, force_kill=timed_out)
             self._candidate_index += 1
+            if (
+                self._probed_candidate_count > 0
+                and not self._cache_invalidated
+                and self._candidate_index >= self._probed_candidate_count
+            ):
+                self._cache_invalidated = True
+                invalidate_macos_avfoundation_modes_cache(
+                    self._camera_index, ffmpeg_bin=self._ffmpeg
+                )
             next_process = self._spawn_candidate(self._candidate_index)
             with self._process_lock:
                 if self._interrupted:
@@ -1251,9 +1334,10 @@ class CameraVideoSource:
         self._pending_packets = deque()
         self._frame_index = 0
         self._bitrate_lock = threading.Lock()
-        self._min_bitrate_bps, self._max_bitrate_bps, self._current_bitrate_bps = (
+        self._min_bitrate_bps, self._max_bitrate_bps, self._initial_bitrate_bps = (
             video_bitrate_bounds(profile)
         )
+        self._current_bitrate_bps = self._initial_bitrate_bps
         self._pending_bitrate_bps: "int | None" = None
         self._last_bitrate_update_ts: "float | None" = None
         try:
@@ -1353,7 +1437,7 @@ class CameraVideoSource:
 
     def bitrate_bounds(self) -> tuple[int, int, int]:
         """Return (min_bps, max_bps, start_bps) for dynamic bitrate adaptation."""
-        return (self._min_bitrate_bps, self._max_bitrate_bps, self._current_bitrate_bps)
+        return (self._min_bitrate_bps, self._max_bitrate_bps, self._initial_bitrate_bps)
 
     @property
     def current_bitrate_bps(self) -> int:

@@ -50,7 +50,15 @@ ApplicationWindow {
     }
 
     onClosing: device.close()
-    onActiveChanged: if (!active && device) device.setTalk(false)
+    onActiveChanged: {
+        if (!device)
+            return;
+        if (!active) {
+            device.setTalk(false);
+        } else if (!peripheralsDialog.opened) {
+            device.refreshPeripheralsOnActivate();
+        }
+    }
 
     header: Rectangle {
         height: window.compactHeight ? 52 : 68

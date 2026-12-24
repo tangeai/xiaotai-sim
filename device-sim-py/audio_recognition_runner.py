@@ -15,6 +15,8 @@ import time
 from typing import Callable
 import wave
 
+from audio_resampler import AudioResampler
+
 AUDIO_DIRECT_MAX_BYTES = 5 << 20
 AUDIO_DIRECT_MAX_SECONDS = 60
 AUDIO_ASR_DEFAULT_OGG_BYTES = 8 << 20
@@ -113,8 +115,18 @@ def _pcm16_to_wav(pcm: bytes, sample_rate: int = _SAMPLE_RATE, channels: int = _
     return buf.getvalue()
 
 
+def _resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int, channels: int = 1) -> bytes:
+    if not pcm or src_rate == dst_rate:
+        return pcm
+    resampler = AudioResampler(src_rate, dst_rate, channels=channels)
+    try:
+        return resampler.process(pcm)
+    finally:
+        resampler.close()
+
+
 def _resample_wav_stdlib(raw: bytes, target_rate: int = _SAMPLE_RATE, target_channels: int = _CHANNELS) -> bytes | None:
-    """Convert uncompressed 8/16/24/32-bit WAV to 16-bit PCM WAV using stdlib wave+audioop."""
+    """Convert uncompressed 8/16/24/32-bit WAV to 16-bit PCM WAV using anti-aliasing AudioResampler."""
     try:
         with wave.open(io.BytesIO(raw), "rb") as w:
             if w.getcomptype() != "NONE":
@@ -137,7 +149,7 @@ def _resample_wav_stdlib(raw: bytes, target_rate: int = _SAMPLE_RATE, target_cha
     elif channels == 1 and target_channels == 2:
         pcm = audioop.tostereo(pcm, 2, 1.0, 1.0)
     if rate != target_rate:
-        pcm, _ = audioop.ratecv(pcm, 2, target_channels, rate, target_rate, None)
+        pcm = _resample_pcm16(pcm, rate, target_rate, channels=target_channels)
     return _pcm16_to_wav(pcm, sample_rate=target_rate, channels=target_channels)
 
 
@@ -352,7 +364,7 @@ def prepare_audio_file_for_pipeline(
             if pcm_channels == 2:
                 pcm_bytes = audioop.tomono(pcm_bytes, 2, 0.5, 0.5)
             if pcm_sample_rate != _SAMPLE_RATE:
-                pcm_bytes, _ = audioop.ratecv(pcm_bytes, 2, 1, pcm_sample_rate, _SAMPLE_RATE, None)
+                pcm_bytes = _resample_pcm16(pcm_bytes, pcm_sample_rate, _SAMPLE_RATE, channels=1)
             wav_bytes = _pcm16_to_wav(pcm_bytes, _SAMPLE_RATE, _CHANNELS)
             dur = len(pcm_bytes) / _BYTES_PER_SECOND
             if dur < 1.0:

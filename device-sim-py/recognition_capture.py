@@ -216,6 +216,17 @@ class MicPcmSource:
         _close(stream)
 
 
+def _resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int, channels: int = 1) -> bytes:
+    if not pcm or src_rate == dst_rate:
+        return pcm
+    from audio_resampler import AudioResampler
+    resampler = AudioResampler(src_rate, dst_rate, channels=channels)
+    try:
+        return resampler.process(pcm)
+    finally:
+        resampler.close()
+
+
 class FilePcmSource:
     """Simulated real-time PCM source backed by a local audio file (--file-media)."""
 
@@ -251,19 +262,19 @@ class FilePcmSource:
             if src_channels == 2:
                 pcm = audioop.tomono(pcm, 2, 0.5, 0.5)
             if src_rate != self.target_rate:
-                pcm, _ = audioop.ratecv(pcm, 2, 1, src_rate, self.target_rate, None)
+                pcm = _resample_pcm16(pcm, src_rate, self.target_rate, channels=1)
             self._pcm = pcm or bytes(self._chunk_bytes)
         elif "alaw" in self.audio_format or path.suffix.lower() in (".g711a", ".alaw"):
             src_rate = 16000 if "16k" in self.audio_format else 8000
             pcm = alaw_decode(raw)
             if src_rate != self.target_rate:
-                pcm, _ = audioop.ratecv(pcm, 2, 1, src_rate, self.target_rate, None)
+                pcm = _resample_pcm16(pcm, src_rate, self.target_rate, channels=1)
             self._pcm = pcm or bytes(self._chunk_bytes)
         elif "pcm" in self.audio_format or path.suffix.lower() == ".pcm":
             src_rate = 8000 if "8k" in self.audio_format else 16000
             pcm = raw[: len(raw) - (len(raw) % 2)]
             if src_rate != self.target_rate:
-                pcm, _ = audioop.ratecv(pcm, 2, 1, src_rate, self.target_rate, None)
+                pcm = _resample_pcm16(pcm, src_rate, self.target_rate, channels=1)
             self._pcm = pcm or bytes(self._chunk_bytes)
         else:
             self._pcm = bytes(self.target_rate * self.channels * 2)
