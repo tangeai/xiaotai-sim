@@ -12,6 +12,7 @@ from call_type_policy import CallTypeError, VideoUnavailableError, resolve_call_
 from desktop_events import emit, emit_contacts
 from device_credentials import apply_serial_identity, parse_credentials_command
 from endpoint_settings import handle_endpoint_command
+import media_diag
 from session_arbiter import IncomingDecision
 from session_coordinator import SessionKind
 from terminal_ui import print_box
@@ -255,7 +256,7 @@ class TerminalController:
         ("wifi-change", "wifi-set <SSID> <密码>", "wifi-clear", "wificlear"),
         ("ntp-show", "ntp-set <域名或IPv4地址>", "ntp-reset"),
         ("task-diag", "voice-config <50..990>", "voice-diag [5..30]", "voice-test self-test"),
-        ("face-animation [on|off]", "media-diag on|off|show|reset", "video-submit pause|resume|show"),
+        ("face-animation [on|off]", "video-submit pause|resume|show"),
         ("audio-trace arm|stop|status|dump|clear", "audio-capture arm|stop|status|dump|clear"),
         ("camera-snapshot", "video-capture", "downlink-capture"),
         ("ota-check", "ota-status"),
@@ -280,7 +281,8 @@ class TerminalController:
         return ""
 
     def __init__(self, arbiter, voip, ai, call, video_capable: bool = True, room=None,
-                 recognition=None, creds_file=None, log_control=None):
+                 recognition=None, creds_file=None, log_control=None,
+                 media_diag_control=None):
         self.recognition = recognition
         self.room = room
         self.arbiter = arbiter
@@ -297,6 +299,9 @@ class TerminalController:
         self.restart_requested = False
         self.creds_file = creds_file
         self.log_control = log_control
+        self.media_diag_control = (
+            media_diag.handle_command if media_diag_control is None else media_diag_control
+        )
 
     def run_cmd_loop(self, stop_event) -> None:
         self._print_help()
@@ -328,6 +333,8 @@ class TerminalController:
                         self._commands_outstanding -= 1
                     commands.task_done()
         finally:
+            if self.media_diag_control is media_diag.handle_command:
+                media_diag.stop_periodic()
             reader.join(timeout=0.5)
             with self._command_state_lock:
                 self._commands_outstanding = 0
@@ -524,6 +531,12 @@ class TerminalController:
             return
         if name == "log-level" and self.log_control is not None:
             print(f"[terminal] {self.log_control(line.split()[1:])}", flush=True)
+            return
+        if name == "media-diag" and self.media_diag_control is not None:
+            response = self.media_diag_control(line.split()[1:])
+            if response:
+                prefix = "" if response.startswith("[media-diag]") else "[terminal] "
+                print(f"{prefix}{response}", flush=True)
             return
         firmware_only_message = self.firmware_only_message(name)
         if firmware_only_message:
@@ -875,6 +888,7 @@ class TerminalController:
             f"{y}[terminal] ╔══════════════════════════════════════════════════╗{r}",
             "[terminal]   version / status / call-status / ai-start / ai-stop",
             "[terminal]   log-level / log-level app <0..4> / log-level tirtc <0..17>",
+            "[terminal]   media-diag show / media-diag on [秒数] / media-diag off / media-diag reset",
             '[terminal]   wechat-call ["联系人名称"] / device-call "联系人名称"',
             "[terminal]   call-answer / wechat-answer / device-answer / call-hangup",
             "[terminal]   room-status / room-sync / room-join 房间号 [密码] / room-leave",

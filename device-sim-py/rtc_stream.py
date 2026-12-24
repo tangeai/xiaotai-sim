@@ -25,6 +25,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 from callback_work_queue import CallbackWorkQueue
+import media_diag
 from media_source import MediaSource, VIDEO_FRAME_MS
 from sdk_callback_guard import SdkCallbackGuard, join_worker_before_uninit
 import tirtc_sdk as sdk
@@ -33,6 +34,7 @@ from tirtc_sdk import (
     OnEventCB, OnConnAcceptCB, OnConnErrCB, OnDisconnCB,
     OnAudioCB, OnVideoCB, OnMsgCB, OnCmdCB, OnKeyFrameCB,
     OnSubVideoCB, OnUnsubVideoCB, OnSubAudioCB, OnUnsubAudioCB,
+    OnUpdateBitrateCB,
     TIRTC_EVENT_SYS_STARTED, TIRTC_EVENT_SYS_STOPPED,
     TIRTC_OPT_SERVICE_ENDPOINT, TIRTC_OPT_MAX_SEND_BUFFER,
     TIRTC_OPT_DEVICE_SECRET_KEY,
@@ -76,6 +78,8 @@ class _StreamConnection:
     busy_until_ms: int = 0
     received_video_subscription: bool = False
     consecutive_send_failures: int = 0
+    bitrate_params_configured: bool = False
+    estimated_bitrate_bps: int = 0
 
 # ── 模块状态 ──────────────────────────────────────────────────────────────────
 _state_lock   = threading.Lock()
@@ -84,6 +88,7 @@ _send_lock = threading.Lock()
 _stop_event   = threading.Event()
 _connections: dict[int, _StreamConnection] = {}
 _active_thread: threading.Thread | None = None
+_active_source: MediaSource | None = None
 _force_key_frame = threading.Event()
 _live_video = False
 _force_key_lock = threading.Lock()
@@ -210,6 +215,30 @@ def _sdk_err(fn_name, rc):
 def _request_key_frame() -> None:
     with _force_key_lock:
         _force_key_frame.set()
+    media_diag.record_keyframe_request()
+
+
+def _stream_diag_live() -> tuple[int, int]:
+    """Return (active_viewer_count, max_send_buffer_used_bytes) for media-diag."""
+    with _state_lock:
+        active_conns = tuple(
+            hconn_val for hconn_val, conn in _connections.items()
+            if not conn.pending
+        )
+    fn = getattr(sdk, "TiRtcGetSendBufferUsed", None)
+    max_used = 0
+    if callable(fn):
+        for hconn_val in active_conns:
+            try:
+                used = int(fn(ctypes.c_void_p(hconn_val)))
+                if used > max_used:
+                    max_used = used
+            except Exception:
+                pass
+    return len(active_conns), max_used
+
+
+media_diag.register_stream_live_provider(_stream_diag_live)
 
 
 def _take_key_frame_request() -> bool:
@@ -231,9 +260,49 @@ def _schedule_disconnect_after_callback(hconn_val: int) -> None:
         disconnect, name="stream-callback-disconnect")
 
 
+def _configure_connection_video_bitrate(hconn_val: int, source: MediaSource | None) -> None:
+    """Apply TiRTC SDK video bitrate params for live video streams (off SDK callback thread)."""
+    if source is None:
+        return
+    bounds_fn = getattr(source, "video_bitrate_bounds", None)
+    bounds = bounds_fn() if callable(bounds_fn) else None
+    if not (isinstance(bounds, tuple) and len(bounds) == 3):
+        return
+    with _state_lock:
+        connection = _connections.get(hconn_val)
+        if connection is None or connection.pending or connection.bitrate_params_configured:
+            return
+        connection.bitrate_params_configured = True
+    min_bps, max_bps, start_bps = bounds
+    from tirtc_runtime import process_tirtc_runtime
+    process_tirtc_runtime.configure_video_bitrate(
+        ctypes.c_void_p(hconn_val),
+        VIDEO_STREAM_ID,
+        min_bps,
+        max_bps,
+        start_bps,
+    )
+
+
+def _apply_effective_bitrate_unlocked() -> None:
+    """Forward the bottleneck viewer's BWE target to the active live video source."""
+    with _state_lock:
+        source = _active_source
+        estimates = [
+            conn.estimated_bitrate_bps
+            for conn in _connections.values()
+            if not conn.pending and conn.estimated_bitrate_bps > 0
+        ]
+    if source is None or not estimates:
+        return
+    updater = getattr(source, "update_video_bitrate", None)
+    if callable(updater):
+        updater(min(estimates))
+
+
 def _activate_connection_after_callback(hconn_val: int) -> None:
     """Activate one bounded viewer without replacing existing viewers."""
-    global _active_thread
+    global _active_thread, _active_source
     with _activation_lock:
         with _state_lock:
             connection = _connections.get(hconn_val)
@@ -264,6 +333,7 @@ def _activate_connection_after_callback(hconn_val: int) -> None:
                 current = True
                 if need_worker:
                     _stop_event.clear()
+                    _active_source = source
                     thread = threading.Thread(
                         target=_stream_worker,
                         args=(source,),
@@ -274,6 +344,7 @@ def _activate_connection_after_callback(hconn_val: int) -> None:
                     # observe an unstarted Thread object.
                     thread.start()
                     _active_thread = thread
+            active_source = _active_source
         if not current:
             if source is not None:
                 source.close()
@@ -308,6 +379,7 @@ def _activate_connection_after_callback(hconn_val: int) -> None:
             _warn(f"订阅客户端对讲音频失败 rc={audio_rc}")
         if not video_subscribed:
             _warn(f"订阅客户端下行视频失败 rc={video_rc}")
+        _configure_connection_video_bitrate(hconn_val, active_source)
         _info(
             f"实时流连接已建立 hconn={hconn_val:#x} "
             f"viewers={active_count}/{MAX_STREAM_CONNECTIONS}"
@@ -342,12 +414,14 @@ def start_service(
         )
     _talkback_work.start()
     _stop_event.clear()
+    media_diag.register_stream_live_provider(_stream_diag_live)
     _service_active = True
     _info("实时流业务已就绪，等待客户端连接")
 
 
 def stop_service() -> None:
     global _service_active, _active_thread, _talkback_work
+    media_diag.stop_periodic()
     with _activation_lock:
         if not _service_active:
             _close_talkback_playback()
@@ -401,7 +475,9 @@ def _video_catchup_limit_ms(frame_ms: float) -> float:
 
 
 def _stream_worker(source: MediaSource) -> None:
-    global _active_thread, _live_video
+    global _active_thread, _active_source, _live_video
+    with _state_lock:
+        _active_source = source
     _live_video = getattr(source, "live_video", False) is True
     live_audio = getattr(source, "live_audio", False) is True
     _log("共享推流线程启动")
@@ -421,7 +497,8 @@ def _stream_worker(source: MediaSource) -> None:
 
     def _send_to_targets(targets, fi, buf, is_video: bool,
                          is_key_frame: bool = False,
-                         elapsed_ms: int = 0) -> None:
+                         elapsed_ms: int = 0) -> int:
+        sent_ok = 0
         for hconn_val in targets:
             with _send_lock:
                 with _state_lock:
@@ -451,6 +528,7 @@ def _stream_worker(source: MediaSource) -> None:
                 if connection is None or connection.pending:
                     continue
                 if rc >= 0:
+                    sent_ok += 1
                     connection.consecutive_send_failures = 0
                     if is_video and is_key_frame:
                         if connection.video_waiting_for_key_frame:
@@ -463,6 +541,8 @@ def _stream_worker(source: MediaSource) -> None:
                         TIRTC_E_CONN_CLOSED) and not disconnect:
                     connection.consecutive_send_failures += 1
                     disconnect = connection.consecutive_send_failures >= 3
+            if rc == TIRTC_E_BUSY:
+                media_diag.record_send_busy()
             if rc == TIRTC_E_BUSY and is_video:
                 with _state_lock:
                     connection = _connections.get(hconn_val)
@@ -485,6 +565,7 @@ def _stream_worker(source: MediaSource) -> None:
                 if connection is not None:
                     _schedule_flush_talkback_if_unused()
                     sdk.TiRtcDisconnect(hconn)
+        return sent_ok
 
     def _maybe_request_busy_key_frame(targets, elapsed_ms: int) -> None:
         candidates = []
@@ -578,6 +659,8 @@ def _stream_worker(source: MediaSource) -> None:
 
     def _send_video(targets, elapsed_ms: int = 0) -> bool:
         nonlocal video_pts_ms, first_video
+        for hconn_val in targets:
+            _configure_connection_video_bitrate(hconn_val, source)
         _maybe_request_busy_key_frame(targets, elapsed_ms)
         key_requested = _take_key_frame_request()
         force_key = first_video or key_requested
@@ -598,7 +681,9 @@ def _stream_worker(source: MediaSource) -> None:
         fi.length    = len(frame_data)
 
         buf = (ctypes.c_uint8 * len(frame_data)).from_buffer_copy(frame_data)
-        _send_to_targets(targets, fi, buf, True, is_key, elapsed_ms=elapsed_ms)
+        sent_ok = _send_to_targets(targets, fi, buf, True, is_key, elapsed_ms=elapsed_ms)
+        if sent_ok > 0:
+            media_diag.record_video_send(len(frame_data))
         first_video = False
         video_pts_ms += video_frame_ms
         return True
@@ -686,6 +771,8 @@ def _stream_worker(source: MediaSource) -> None:
         with _state_lock:
             if _active_thread is threading.current_thread():
                 _active_thread = None
+            if _active_source is source:
+                _active_source = None
             _live_video = False
         _log("共享推流线程退出")
 
@@ -751,6 +838,8 @@ def _build_callbacks() -> TIRTCCALLBACKS:
             connection = _connections.pop(hconn_val, None)
         if connection is not None and not connection.received_video_subscription:
             _info(f"H5 连接结束前未收到视频订阅 hconn={hconn_val:#x} stream={VIDEO_STREAM_ID}")
+        if connection is not None and connection.estimated_bitrate_bps > 0:
+            _apply_effective_bitrate_unlocked()
         _schedule_flush_talkback_if_unused()
         return connection
 
@@ -885,6 +974,22 @@ def _build_callbacks() -> TIRTCCALLBACKS:
             if connection is not None and stream_id == AUDIO_STREAM_ID:
                 connection.send_audio_subscribed = False
 
+    def on_update_bitrate(hconn, stream_id, target_bitrate_bps):
+        if stream_id != VIDEO_STREAM_ID or target_bitrate_bps <= 0:
+            return
+        hconn_val = ctypes.cast(hconn, ctypes.c_void_p).value
+        with _state_lock:
+            connection = _connections.get(hconn_val)
+            accepted = connection is not None and not connection.pending
+            if accepted:
+                connection.estimated_bitrate_bps = int(target_bitrate_bps)
+        if accepted:
+            _log(
+                f"on_update_bitrate: hconn={hconn_val:#x} stream={stream_id} "
+                f"target={int(target_bitrate_bps) // 1000}kbps"
+            )
+            _apply_effective_bitrate_unlocked()
+
     cbs = TIRTCCALLBACKS()
     cbs.on_conn_accepted     = OnConnAcceptCB(_callback_guard.wrap(on_conn_accepted))
     cbs.on_conn_error        = OnConnErrCB(_callback_guard.wrap(on_conn_error))
@@ -898,11 +1003,13 @@ def _build_callbacks() -> TIRTCCALLBACKS:
     cbs.on_unsubscribe_video = OnUnsubVideoCB(_callback_guard.wrap(on_unsubscribe_video))
     cbs.on_subscribe_audio   = OnSubAudioCB(_callback_guard.wrap(on_subscribe_audio))
     cbs.on_unsubscribe_audio = OnUnsubAudioCB(_callback_guard.wrap(on_unsubscribe_audio))
+    cbs.on_update_bitrate    = OnUpdateBitrateCB(_callback_guard.wrap(on_update_bitrate))
     cbs._cb_refs = [
         cbs.on_event, cbs.on_conn_accepted, cbs.on_conn_error,
         cbs.on_disconnected, cbs.on_audio, cbs.on_video,
         cbs.on_message, cbs.on_command, cbs.on_request_key_frame,
         cbs.on_subscribe_video, cbs.on_unsubscribe_video,
         cbs.on_subscribe_audio, cbs.on_unsubscribe_audio,
+        cbs.on_update_bitrate,
     ]
     return cbs

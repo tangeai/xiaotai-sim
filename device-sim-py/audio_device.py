@@ -29,6 +29,7 @@ import time
 import numpy as np
 
 from audio_resampler import AudioResampler
+import media_diag
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -545,6 +546,7 @@ class MicCapture:
         )
         self._stream = stream
         self._rate = actual_rate
+        media_diag.record_mic_rate(actual_rate)
         if actual_rate != SAMPLE_RATE:
             self._resampler = AudioResampler(actual_rate, SAMPLE_RATE, channels=CHANNELS)
             print(f"[audio_device] 麦克风: 原生 {actual_rate}Hz → AudioResampler 重采样到 16kHz")
@@ -564,6 +566,7 @@ class MicCapture:
                 try:
                     pkt, overflowed = self._stream.read(frames)
                     if overflowed:
+                        media_diag.record_mic_overflow()
                         print("[audio_device] WARNING: 麦克风输入溢出", file=sys.stderr, flush=True)
                     break
                 except sd.PortAudioError:
@@ -817,6 +820,8 @@ class SpeakerPlayback:
 
         self._stream = s
         self._native_rate = actual_rate
+        media_diag.record_speaker_rate(actual_rate)
+        media_diag.register_speaker_playback(self)
         if actual_rate != SAMPLE_RATE:
             self._resampler = AudioResampler(SAMPLE_RATE, actual_rate, channels=CHANNELS)
             self._current_source_rate = SAMPLE_RATE
@@ -834,6 +839,8 @@ class SpeakerPlayback:
                 if event == "closed":
                     break
                 if event in ("underflow", "flushed"):
+                    if event == "underflow":
+                        media_diag.record_speaker_underflow()
                     if self._resampler is not None:
                         self._resampler.reset()
                     tail = desktop_sound.make_fade_out_tail(
@@ -929,6 +936,7 @@ class SpeakerPlayback:
         dropped = self._jitter_buffer.push(data, source_rate)
         if dropped:
             self._playback_dropped += dropped
+            media_diag.record_speaker_dropped(dropped)
 
     def flush(self):
         """Drop queued audio after the last remote talkback sender leaves."""

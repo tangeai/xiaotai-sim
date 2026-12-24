@@ -219,6 +219,32 @@ TiRtcGetSendBufferUsed = (
     _bind("TiRtcGetSendBufferUsed", ctypes.c_size_t, ctypes.c_void_p)
     if hasattr(_lib, "TiRtcGetSendBufferUsed") else None
 )
+TiRtcConnSetVideoBitrateParams = (
+    _bind(
+        "TiRtcConnSetVideoBitrateParams",
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint8,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    )
+    if hasattr(_lib, "TiRtcConnSetVideoBitrateParams") else None
+)
+
+
+def set_video_bitrate_params(hconn, stream_id, min_bps, max_bps, start_bps):
+    """Set per-connection dynamic video bitrate bounds when supported by the SDK."""
+    fn = TiRtcConnSetVideoBitrateParams
+    if not callable(fn):
+        return 0
+    return int(fn(
+        hconn,
+        int(stream_id),
+        max(1, int(min_bps)),
+        max(1, int(max_bps)),
+        max(1, int(start_bps)),
+    ))
 TiRtcSendVideoStream = _bind("TiRtcSendVideoStream", ctypes.c_int,
                                ctypes.c_void_p,
                                ctypes.POINTER(TIRTCFRAMEINFO),

@@ -23,6 +23,15 @@ class MediaSource(ABC):
         """返回视频源目标帧率（fps）。"""
         return 1000.0 / VIDEO_FRAME_MS
 
+    def video_bitrate_bounds(self) -> "tuple[int, int, int] | None":
+        """返回动态码率范围 (min_bps, max_bps, start_bps)；不支持时返回 None。"""
+        return None
+
+    def update_video_bitrate(self, target_bps: int) -> bool:
+        """通知实时视频编码器调整目标码率；不支持时返回 False。"""
+        del target_bps
+        return False
+
     @abstractmethod
     def get_audio_format(self):
         """返回上行音频格式描述。"""
@@ -58,7 +67,8 @@ class FileMediaSource(MediaSource):
 
     def __init__(self, video_path: str, audio_path: str,
                  audio_format: str = "alaw_8khz",
-                 video_format: str = "h264", hardware_audio: bool = False, echo=None) -> None:
+                 video_format: str = "h264", hardware_audio: bool = False, echo=None,
+                 video_profile=None) -> None:
         self._audio_format = AUDIO_FORMATS[audio_format]
         self._video_format = VIDEO_FORMATS[video_format] if video_path else None
         self._video_is_file = bool(video_path and not is_camera_source(video_path))
@@ -71,10 +81,14 @@ class FileMediaSource(MediaSource):
         try:
             self._audio_reader = None if hardware_audio else AudioFileReader(
                 audio_path, audio_format, DEFAULT_AUDIO_PKT_MS)
-            self._video_reader = (
-                open_video_source(video_path, video_format)
-                if video_path else None
-            )
+            if video_path:
+                self._video_reader = (
+                    open_video_source(video_path, video_format, profile=video_profile)
+                    if video_profile is not None
+                    else open_video_source(video_path, video_format)
+                )
+            else:
+                self._video_reader = None
         except OSError as exc:
             sys.exit(f"[media] 文件打开失败: {exc}")
         except ValueError as exc:
@@ -90,6 +104,22 @@ class FileMediaSource(MediaSource):
         if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0:
             return float(fps)
         return 1000.0 / VIDEO_FRAME_MS
+
+    def video_bitrate_bounds(self) -> "tuple[int, int, int] | None":
+        if self._video_reader is None or self._video_is_file:
+            return None
+        getter = getattr(self._video_reader, "bitrate_bounds", None)
+        if callable(getter):
+            return getter()
+        return None
+
+    def update_video_bitrate(self, target_bps: int) -> bool:
+        if self._video_reader is None or self._video_is_file:
+            return False
+        updater = getattr(self._video_reader, "update_bitrate", None)
+        if callable(updater):
+            return bool(updater(target_bps))
+        return False
 
     def get_audio_format(self):
         return self._audio_format

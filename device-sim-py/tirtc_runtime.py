@@ -25,6 +25,7 @@ from tirtc_sdk import (
     OnSubVideoCB,
     OnUnsubAudioCB,
     OnUnsubVideoCB,
+    OnUpdateBitrateCB,
     OnVideoCB,
     TIRTCCALLBACKS,
 )
@@ -483,6 +484,41 @@ class TiRtcRuntime:
         self._dispatch_void(
             "on_request_key_frame", hconn, stream_id)
 
+    def configure_video_bitrate(
+        self,
+        hconn,
+        stream_id: int,
+        min_bps: int,
+        max_bps: int,
+        start_bps: int,
+    ) -> int:
+        """Configure TiRTC SDK dynamic video bitrate range for a connection."""
+        setter = getattr(sdk, "set_video_bitrate_params", None)
+        if not callable(setter):
+            return 0
+        try:
+            rc = int(setter(hconn, stream_id, min_bps, max_bps, start_bps))
+        except Exception as exc:
+            self._warn(f"设置视频动态码率参数异常 stream={stream_id}: {exc}")
+            return -1
+        if rc != 0:
+            self._warn(
+                f"TiRtcConnSetVideoBitrateParams stream={stream_id} "
+                f"({min_bps}..{max_bps}, start={start_bps}) rc={rc}"
+            )
+        else:
+            self._debug(
+                f"已配置视频动态码率 stream={stream_id} "
+                f"range={min_bps // 1000}..{max_bps // 1000} kbps "
+                f"start={start_bps // 1000} kbps"
+            )
+        return rc
+
+    def _on_update_bitrate(self, hconn, stream_id, target_bitrate_bps) -> None:
+        self._dispatch_void(
+            "on_update_bitrate", hconn, stream_id, target_bitrate_bps
+        )
+
     def _on_subscribe_video(self, hconn, stream_id) -> int:
         return self._subscription(hconn, stream_id, video=True, enable=True)
 
@@ -589,6 +625,8 @@ class TiRtcRuntime:
             self._callback_guard.wrap(self._on_subscribe_audio))
         callbacks.on_unsubscribe_audio = OnUnsubAudioCB(
             self._callback_guard.wrap(self._on_unsubscribe_audio))
+        callbacks.on_update_bitrate = OnUpdateBitrateCB(
+            self._callback_guard.wrap(self._on_update_bitrate))
         callbacks._cb_refs = [
             callbacks.on_event,
             callbacks.on_conn_accepted,
@@ -603,6 +641,7 @@ class TiRtcRuntime:
             callbacks.on_unsubscribe_video,
             callbacks.on_subscribe_audio,
             callbacks.on_unsubscribe_audio,
+            callbacks.on_update_bitrate,
         ]
         return callbacks
 
