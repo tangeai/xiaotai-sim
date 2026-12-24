@@ -5,8 +5,8 @@ from __future__ import annotations
 从 rtc_call.py 拆出，负责：
   - 音频格式定义（AUDIO_FORMATS、远端格式检测）
   - 文件模式推流（_media_worker）
-  - 硬件模式采集/播放（_mic_worker、_speaker_worker）
-  - 接收帧处理（写文件、解码、推扬声器队列）
+  - 硬件模式采集/播放（_mic_worker、直喂 SpeakerPlayback 抖动缓冲）
+  - 接收帧处理（写文件、解码、直喂扬声器）
 """
 
 import desktop_sound
@@ -15,9 +15,9 @@ import os
 import sys
 import threading
 import time
-import queue
 
 from audio_recorder import AudioRecorder
+from audio_resampler import AudioResampler
 from camera_video_source import close_video_source, open_video_source
 from callback_work_queue import CallbackWorkQueue
 from media_postprocess import convert_video_to_mp4
@@ -104,7 +104,6 @@ _hw_audio_fmt   = "alaw_8khz"
 _hw_mic_device: "int | None" = None
 _hw_spk_device: "int | None" = None
 _hw_spk: "object | None" = None
-_play_queue: "queue.Queue | None" = None
 
 _send_audio_path: str = ""
 _send_video_path: str = ""
@@ -119,7 +118,6 @@ _recv_video_path: str = ""
 _stream_stop = threading.Event()
 _stream_thread: "threading.Thread | None" = None
 _mic_thread: "threading.Thread | None" = None
-_speaker_thread: "threading.Thread | None" = None
 _video_thread: "threading.Thread | None" = None
 _receive_work: "CallbackWorkQueue | None" = None
 
@@ -306,7 +304,7 @@ def is_hw_audio() -> bool:
 def _has_running_media_threads() -> bool:
     return any(
         thread is not None and thread.is_alive()
-        for thread in (_stream_thread, _mic_thread, _speaker_thread, _video_thread)
+        for thread in (_stream_thread, _mic_thread, _video_thread)
     )
 
 
@@ -335,8 +333,8 @@ def _close_receive_outputs(convert_video: bool = False) -> None:
 def start() -> None:
     """建连成功后启动媒体收发。"""
     global _recv_recorder, _recv_vf, _stream_thread, _stream_stop
-    global _mic_thread, _speaker_thread, _video_thread
-    global _play_queue, _receive_work
+    global _mic_thread, _video_thread
+    global _receive_work
 
     if _has_running_media_threads():
         _warn("媒体流已在运行，忽略重复 start()")
@@ -396,15 +394,11 @@ def start() -> None:
         return
 
     if hardware_audio_ready:
-        _play_queue = queue.Queue(maxsize=20)
         fmt_cfg = AUDIO_FORMATS[_hw_audio_fmt]
 
         _mic_thread = threading.Thread(
             target=_mic_worker, args=(fmt_cfg,), daemon=True, name="call-mic")
-        _speaker_thread = threading.Thread(
-            target=_speaker_worker, daemon=True, name="call-speaker")
         _mic_thread.start()
-        _speaker_thread.start()
         if video_capable:
             _video_thread = threading.Thread(
                 target=_video_only_worker, daemon=True, name="call-video")
@@ -415,7 +409,6 @@ def start() -> None:
             _info("媒体流已启动（硬件音频，无视频）")
     else:
         _mic_thread = None
-        _speaker_thread = None
         _video_thread = None
 
         hconn_val = _hconn.value if _hconn else 0
@@ -432,8 +425,8 @@ def start() -> None:
 def stop() -> None:
     """停止媒体推流线程并关闭文件。"""
     global _recv_recorder, _recv_vf, _recv_video_path, _stream_thread
-    global _mic_thread, _speaker_thread, _video_thread
-    global _play_queue, _echo_gate, _receive_work
+    global _mic_thread, _video_thread
+    global _echo_gate, _receive_work
 
     if _hw_spk is not None:
         _hw_spk.echo = None
@@ -443,16 +436,10 @@ def stop() -> None:
 
     _stream_stop.set()
 
-    if _play_queue is not None:
-        try:
-            _play_queue.put_nowait(None)
-        except queue.Full:
-            pass
-
     if _stream_thread and _stream_thread.is_alive():
         join_worker_before_uninit(_stream_thread, _warn, "设备通话媒体")
     _stream_thread = None
-    for attr in ("_mic_thread", "_speaker_thread", "_video_thread"):
+    for attr in ("_mic_thread", "_video_thread"):
         thread = globals()[attr]
         if thread is not None and thread.is_alive():
             join_worker_before_uninit(thread, _warn, f"设备通话 {attr}")
@@ -462,7 +449,6 @@ def stop() -> None:
         _receive_work.stop()
     if _hw_spk is not None:
         _hw_spk.flush()
-    _play_queue = None
     _close_receive_outputs(convert_video=True)
     reset_session()
     _log("媒体流已停止")
@@ -500,7 +486,7 @@ def _process_audio_frame(fi: TIRTCFRAMEINFO, buf: bytes) -> None:
     if _recv_recorder is not None:
         _recv_recorder.write_frame(fi, buf)
 
-    if _hw_audio and _play_queue is not None and _hw_spk is not None:
+    if _hw_audio and _hw_spk is not None and not _stream_stop.is_set():
         if _recv_recorder is not None and _recv_recorder.frame_count == 1:
             from audio_recorder import MEDIA_TO_FFMPEG_FMT
             _recv_fmt = MEDIA_TO_FFMPEG_FMT.get(fi.media, str(fi.media))
@@ -517,18 +503,7 @@ def _process_audio_frame(fi: TIRTCFRAMEINFO, buf: bytes) -> None:
             return
 
         source_rate = 16000 if fi.flags == TIRTC_AUDIOSAMPLE_16K16B1C else 8000
-
-        try:
-            _play_queue.put_nowait((pcm, source_rate))
-        except queue.Full:
-            try:
-                _play_queue.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                _play_queue.put_nowait((pcm, source_rate))
-            except queue.Full:
-                pass
+        _hw_spk.play(pcm, source_rate=source_rate)
 
 
 def on_video_frame(buf: bytes) -> None:
@@ -556,7 +531,6 @@ def _process_receive_item(item) -> None:
 
 def _mic_worker(fmt_cfg) -> None:
     """麦克风采集 → 编码 → TiRtcSendAudioStream"""
-    import numpy as np
     import sounddevice as _sd
 
     target_rate = fmt_cfg.sample_rate
@@ -565,13 +539,16 @@ def _mic_worker(fmt_cfg) -> None:
     pad_byte = b'\xd5' if encode_mode == "alaw" else b'\x00'
     device = _hw_mic_device if _hw_mic_device is not None else _sd.default.device[0]
 
+    resampler = None
     try:
-        from audio_device import open_input_stream as _open_mic
+        import audio_device as _audio_device
+        _open_mic = _audio_device.open_input_stream
+        _stream_latency_ms = getattr(_audio_device, "stream_latency_ms", lambda _s: 0.0)
         mic, actual_rate = _open_mic(device, target_rate)
         dev_name = _sd.query_devices(device)["name"]
         rate_note = (f"{actual_rate}Hz"
                      if actual_rate == target_rate
-                     else f"{actual_rate}Hz → soxr → {target_rate}Hz")
+                     else f"{actual_rate}Hz → AudioResampler → {target_rate}Hz")
         _info(f"麦克风采集启动 device=[{device}] {dev_name} {rate_note}")
 
         # 发送格式
@@ -580,10 +557,10 @@ def _mic_worker(fmt_cfg) -> None:
         _flag_label = "16K16B1C" if fmt_cfg.flags == getattr(sdk, "TIRTC_AUDIOSAMPLE_16K16B1C", -1) else "8K16B1C"
         _info(f"发送音频格式: {_media_label} {_flag_label} {target_rate}Hz encode={encode_mode} pkt={pkt_bytes}bytes")
 
-        import soxr as _soxr
-        resampler = (_soxr.ResampleStream(actual_rate, target_rate, 1,
-                                          dtype='int16', quality='QQ')
-                     if actual_rate != target_rate else None)
+        resampler = (
+            AudioResampler(actual_rate, target_rate, channels=1)
+            if actual_rate != target_rate else None
+        )
 
         audio_ts_ms = 0
         subscription_deadline = time.monotonic() + 2
@@ -607,12 +584,12 @@ def _mic_worker(fmt_cfg) -> None:
                 if overflowed:
                     _warn("麦克风输入溢出")
 
-                pcm = np.frombuffer(desktop_sound.microphone_pcm(bytes(pkt_data)), dtype=np.int16)
+                chunk_bytes = desktop_sound.microphone_pcm(bytes(pkt_data), sample_rate=actual_rate)
                 if resampler is not None:
-                    pcm = resampler.resample_chunk(pcm)
-                    if len(pcm) == 0:
+                    chunk_bytes = resampler.process(chunk_bytes)
+                    if not chunk_bytes:
                         continue
-                pcm_pending.extend(pcm.tobytes())
+                pcm_pending.extend(chunk_bytes)
 
                 while len(pcm_pending) >= target_pcm_bytes and not _stream_stop.is_set():
                     pcm_bytes = bytes(pcm_pending[:target_pcm_bytes])
@@ -620,7 +597,15 @@ def _mic_worker(fmt_cfg) -> None:
 
                     echo = _echo_gate
                     if echo is not None:
-                        pcm_bytes = echo.process(pcm_bytes)
+                        if hasattr(echo, "set_input_delay_ms"):
+                            in_delay = (
+                                _stream_latency_ms(mic)
+                                + (resampler.latency_ms if resampler is not None else 0.0)
+                                + len(pcm_pending) * 1000.0 / (2 * target_rate)
+                            )
+                            pcm_bytes = echo.process(pcm_bytes, input_delay_ms=in_delay)
+                        else:
+                            pcm_bytes = echo.process(pcm_bytes)
 
                     if encode_mode == "alaw":
                         if alaw_encode is None:
@@ -660,27 +645,9 @@ def _mic_worker(fmt_cfg) -> None:
         import traceback
         traceback.print_exc()
     finally:
+        if resampler is not None:
+            resampler.close()
         _log("麦克风采集线程退出")
-
-
-# ── 硬件：扬声器播放 ──────────────────────────────────────────────────────────
-
-def _speaker_worker() -> None:
-    """从 _play_queue 取帧 → 扬声器播放"""
-    try:
-        while not _stream_stop.is_set():
-            try:
-                item = _play_queue.get(timeout=0.5)
-            except queue.Empty:
-                continue
-            if item is None:
-                break
-            data, source_rate = item
-            _hw_spk.play(data, source_rate=source_rate)
-    except Exception as e:
-        _err(f"扬声器线程异常: {e}")
-    finally:
-        _log("扬声器播放线程退出")
 
 
 # ── 硬件模式：纯视频发送 ──────────────────────────────────────────────────────

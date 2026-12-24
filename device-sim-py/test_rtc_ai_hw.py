@@ -284,3 +284,104 @@ class AiHardwareFailureTests(unittest.TestCase):
             self.ai._handle_ai_message(123, {'id': 'expected', 'result': {
                 'input_audio': good, 'output_audio': good}})
             defer.assert_called_once()
+
+    def test_round_end_flushes_pending_play_queue_and_notifies_webrtc_audio(self):
+        fake_webrtc = mock.Mock()
+        self.ai._echo_gate = fake_webrtc
+        for i in range(5):
+            self.ai._play_queue.put((bytes([i]) * 160, self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0))
+
+        self.ai._handle_ai_message(123, {"method": "round_end", "params": {}})
+
+        self.assertTrue(self.ai._play_queue.empty())
+        self.assertTrue(self.ai._playback_flush_event.is_set())
+        fake_webrtc.flush_playback.assert_called_once_with()
+
+        # Preserves shutdown sentinel if already queued.
+        self.ai._play_queue.put((b"\x01" * 160, self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0))
+        self.ai._play_queue.put(None)
+        self.ai._handle_ai_message(123, {"method": "round_end", "params": {}})
+        self.assertIsNone(self.ai._play_queue.get_nowait())
+        self.assertTrue(self.ai._play_queue.empty())
+
+    def test_blocking_speaker_fades_out_on_underflow_and_fades_in_on_resume(self):
+        import numpy as np
+        import queue as _q
+
+        self.ai._down_audio_format = "pcm_s16le_16khz"
+        tone_20ms = np.full(320, 16000, dtype=np.int16).tobytes()
+        written = []
+
+        class _FakeSpk:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def write(self, data):
+                written.append(np.frombuffer(data, dtype=np.int16).copy())
+
+        items = [
+            (tone_20ms, self.ai.sdk.TIRTC_AUDIO_PCM, 16000, self.ai.TIRTC_AUDIOSAMPLE_16K16B1C),
+            _q.Empty(),
+            (tone_20ms, self.ai.sdk.TIRTC_AUDIO_PCM, 16000, self.ai.TIRTC_AUDIOSAMPLE_16K16B1C),
+            None,
+        ]
+
+        def fake_get(timeout=None):
+            item = items.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with mock.patch("audio_device.open_output_stream", return_value=(_FakeSpk(), 16000)), \
+                mock.patch.object(self.ai.sd, "query_devices", create=True, return_value={"name": "test"}), \
+                mock.patch.object(self.ai._play_queue, "get", side_effect=fake_get), \
+                mock.patch.object(self.ai, "_media_failed") as failed:
+            self.ai._speaker_play_worker(7)
+
+        failed.assert_not_called()
+        self.assertEqual(len(written), 3)
+        # Frame 0: full tone.
+        self.assertEqual(int(written[0][-1]), 16000)
+        # Frame 1 (underflow): smooth linear fade-out from ~16000 to 0.
+        self.assertGreater(int(written[1][0]), 12000)
+        self.assertEqual(int(written[1][-1]), 0)
+        self.assertLess(int(np.max(np.abs(np.diff(written[1].astype(np.int32))))), 500)
+        # Frame 2 (resume): smooth linear fade-in from 0 to 16000.
+        self.assertEqual(int(written[2][0]), 0)
+        self.assertEqual(int(written[2][-1]), 16000)
+        self.assertLess(int(np.max(np.abs(np.diff(written[2].astype(np.int32))))), 500)
+
+    def test_mic_worker_resamples_48k_directly_to_8k_without_double_cascade(self):
+        self.ai._stream_stop.clear()
+        self.ai._up_audio_format = "alaw_8khz"
+        self.ai._echo_gate = None
+        mic = mock.MagicMock()
+        mic.read.return_value = (bytes(960 * 2), False)  # 20ms @ 48kHz
+        resampler_rates = []
+        real_resampler = self.ai.AudioResampler
+
+        def track_resampler(src, dst, channels=1, **kwargs):
+            resampler_rates.append((src, dst))
+            return real_resampler(src, dst, channels=channels, **kwargs)
+
+        sent = []
+
+        def fake_send(_hconn, _fi, _buf):
+            sent.append(1)
+            self.ai._stream_stop.set()
+            return 160
+
+        with mock.patch("audio_device.open_input_stream", return_value=(mic, 48000)), \
+                mock.patch.object(self.ai, "AudioResampler", side_effect=track_resampler), \
+                mock.patch.object(self.ai.sd, "query_devices", create=True, return_value={"name": "test"}), \
+                mock.patch.object(self.ai.sdk, "TiRtcSendAudioStream", side_effect=fake_send), \
+                mock.patch.object(self.ai, "_media_failed") as failed:
+            self.ai._mic_stream_worker(123, 7)
+
+        failed.assert_not_called()
+        self.assertEqual(len(sent), 1)
+        # Single direct 48k -> 8k resampler, never 48k -> 16k -> 8k!
+        self.assertEqual(resampler_rates, [(48000, 8000)])

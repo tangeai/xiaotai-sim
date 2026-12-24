@@ -14,7 +14,7 @@ from __future__ import annotations
   reject_session(wx_app_id, wx_model_id, wx_session_token, wx_room_id, wx_payload, hangup_reason)
 """
 
-import audioop
+from audio_resampler import AudioResampler
 import ctypes
 import json
 import math
@@ -787,8 +787,8 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
     audio_pts_ms = float(now_ms - wall_start_ms)
     sent_packets = 0
     sent_bytes = 0
-    ratecv_state = None
-    last_ratecv_target_rate = None
+    up_resampler = None
+    last_target_rate = None
 
     try:
         while not _stream_stop.is_set():
@@ -798,20 +798,27 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
                     break
                 echo = _audio_echo
                 if echo is not None:
-                    pcm16 = echo.process(pcm16)
+                    delay_fn = getattr(mic, "input_delay_ms", None)
+                    input_delay_ms = delay_fn() if callable(delay_fn) else None
+                    if input_delay_ms is not None and hasattr(echo, "set_input_delay_ms"):
+                        pcm16 = echo.process(pcm16, input_delay_ms=input_delay_ms)
+                    else:
+                        pcm16 = echo.process(pcm16)
                 audio_format = AUDIO_FORMATS[_up_audio_format]
                 target_rate = audio_format.sample_rate
                 pcm_target = pcm16
                 if target_rate != 16000:
-                    if last_ratecv_target_rate != target_rate:
-                        ratecv_state = None
-                        last_ratecv_target_rate = target_rate
-                    pcm_target, ratecv_state = audioop.ratecv(
-                        pcm16, 2, 1, 16000, target_rate, ratecv_state
-                    )
+                    if up_resampler is None or last_target_rate != target_rate:
+                        if up_resampler is not None:
+                            up_resampler.close()
+                        up_resampler = AudioResampler(16000, target_rate, channels=1)
+                        last_target_rate = target_rate
+                    pcm_target = up_resampler.process(pcm16)
                 else:
-                    ratecv_state = None
-                    last_ratecv_target_rate = None
+                    if up_resampler is not None:
+                        up_resampler.close()
+                        up_resampler = None
+                    last_target_rate = None
                 if audio_format.codec == "alaw":
                     pkt = alaw_encode(pcm_target)
                 elif audio_format.codec == "pcm":
@@ -872,6 +879,8 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
                     f" drift={drift_ms}ms"
                 )
     finally:
+        if up_resampler is not None:
+            up_resampler.close()
         if opened_local_mic and mic is not None:
             mic.close()
         _log("音频推流线程退出")

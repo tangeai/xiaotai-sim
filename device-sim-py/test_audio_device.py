@@ -68,42 +68,45 @@ class SpeakerPlaybackTests(unittest.TestCase):
         self.assertTrue(speaker._queue.empty())
 
     def test_resampler_emits_every_20ms_frame_without_burst_starvation(self):
-        import numpy as np
-        import soxr
+        from audio_resampler import AudioResampler
 
-        r = soxr.ResampleStream(8000, 16000, 1, dtype="int16", quality="QQ")
-        chunk_lens = [len(r.resample_chunk(np.zeros(160, dtype=np.int16))) for _ in range(5)]
-        self.assertTrue(all(length > 0 for length in chunk_lens))
-        self.assertEqual(chunk_lens[1:], [320, 320, 320, 320])
+        for sr, dr, expected in ((8000, 16000, 320), (8000, 48000, 960), (48000, 16000, 320)):
+            with self.subTest(rates=(sr, dr)):
+                r = AudioResampler(sr, dr, 1)
+                chunk = bytes((sr * 20 // 1000) * 2)
+                chunk_lens = [len(r.process(chunk)) // 2 for _ in range(5)]
+                self.assertEqual(chunk_lens, [expected] * 5)
 
 
 class MicResamplingContinuityTests(unittest.TestCase):
     def test_usb_48k_stream_preserves_samples_across_reads(self):
         import numpy as np
-        import soxr
+        from audio_resampler import AudioResampler
+
         for packet_ms in (20, 40):
             with self.subTest(packet_ms=packet_ms):
                 input_size = 48000 * packet_ms // 1000
                 output_size = 16000 * packet_ms // 1000
                 signal = (np.sin(np.arange(input_size * 100) * 2 * np.pi * 437 / 48000) * 12000).astype(np.int16)
                 chunks = [signal[i:i+input_size] for i in range(0, len(signal), input_size)]
-                reference = soxr.ResampleStream(48000, 16000, 1, dtype='int16', quality='HQ')
-                expected = np.concatenate([reference.resample_chunk(chunk) for chunk in chunks])
+                reference = AudioResampler(48000, 16000, 1)
+                expected = np.frombuffer(
+                    b"".join(reference.process(chunk.tobytes()) for chunk in chunks),
+                    dtype=np.int16,
+                )
                 capture = audio_device.MicCapture.__new__(audio_device.MicCapture)
                 capture._pkt_ms = packet_ms
                 capture._packet_bytes = output_size * 2
                 capture._rate = 48000
-                capture._resampler = soxr.ResampleStream(48000, 16000, 1, dtype='int16', quality='HQ')
+                capture._resampler = AudioResampler(48000, 16000, 1)
                 capture._pcm_pending = bytearray()
                 capture._stream = mock.Mock()
                 capture._stream.read.side_effect = [(chunk.tobytes(), False) for chunk in chunks]
                 output = b''.join(capture.read() for _ in range(60))
                 self.assertEqual(len(output), 60 * output_size * 2)
-                # Integer resampler dithering may vary by a few least-significant bits.
-                # Sample alignment must still match the continuous reference.
                 actual = np.frombuffer(output, dtype=np.int16).astype(np.int32)
                 difference = actual - expected[:60*output_size].astype(np.int32)
-                self.assertLessEqual(int(np.max(np.abs(difference))), 4)
+                self.assertLessEqual(int(np.max(np.abs(difference))), 1)
 
 
 class AudioSelectionTests(unittest.TestCase):
@@ -361,6 +364,321 @@ class PeripheralAudioEnumerationTests(unittest.TestCase):
         self.assertIsNotNone(in_stream)
         self.assertIsNotNone(out_stream)
         self.assertEqual(queried, [(None, "input"), (None, "output")])
+
+
+class Wave2PlaybackAndDeviceTests(unittest.TestCase):
+    def test_jitter_buffer_prebuffers_60ms_trims_high_water_and_handles_underflow(self):
+        jb = audio_device.PlaybackJitterBuffer(
+            jitter_buffer_ms=60, high_water_ms=180, target_water_ms=60,
+        )
+        frame_20ms = b"\x01\x02" * 320  # 20ms @ 16k
+
+        # 20ms and 40ms stay buffering until 60ms pre-buffer is reached.
+        jb.push(frame_20ms, 16000)
+        self.assertEqual(jb.pop(timeout=0)[2], "buffering")
+        jb.push(frame_20ms, 16000)
+        self.assertEqual(jb.pop(timeout=0)[2], "buffering")
+        jb.push(frame_20ms, 16000)
+
+        data, rate, ev = jb.pop(timeout=0)
+        self.assertEqual((ev, rate, len(data)), ("audio_resume", 16000, len(frame_20ms)))
+        self.assertEqual(jb.pop(timeout=0)[2], "audio")
+        self.assertEqual(jb.pop(timeout=0)[2], "audio")
+
+        # Drain -> underflow re-arms 60ms pre-buffering.
+        self.assertEqual(jb.pop(timeout=0)[2], "underflow")
+        self.assertTrue(jb.is_buffering)
+
+        # Burst of 10 frames (200ms > 180ms high water) trims back to target 60ms.
+        for _ in range(10):
+            jb.push(frame_20ms, 16000)
+        self.assertEqual(jb.dropped, 7)
+        self.assertLessEqual(jb.buffered_ms, 60.0)
+        self.assertFalse(jb.is_buffering)
+        self.assertEqual(jb.pop(timeout=0)[2], "audio_resume")
+
+        # Another burst while actively playing triggers audio_splice.
+        for _ in range(10):
+            jb.push(frame_20ms, 16000)
+        self.assertEqual(jb.pop(timeout=0)[2], "audio_splice")
+
+        # flush() empties buffer and signals flushed.
+        jb.flush()
+        self.assertEqual(jb.qsize(), 0)
+        self.assertEqual(jb.pop(timeout=0)[2], "flushed")
+
+    def test_speaker_playback_fades_in_on_resume_fades_out_on_underflow_and_feeds_pre_resample_aec(self):
+        import threading
+        import numpy as np
+
+        written = []
+        write_event = threading.Event()
+        underflow_seen = threading.Event()
+
+        class _FakeOutputStream:
+            latency = 0.042
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def write(self, data):
+                arr = np.frombuffer(data, dtype=np.int16).copy()
+                written.append(arr)
+                if len(arr) >= 960 and int(np.max(np.abs(arr))) > 1000:
+                    write_event.set()
+                elif write_event.is_set() and len(arr) == 480 and int(np.max(np.abs(arr))) > 0:
+                    underflow_seen.set()
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        def fake_raw_output(**kwargs):
+            if kwargs["samplerate"] == 16000:
+                raise _FakePortAudioError("16k unsupported on WASAPI")
+            return _FakeOutputStream(**kwargs)
+
+        fake_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawOutputStream=fake_raw_output,
+            query_devices=lambda dev=None, kind=None: {"default_samplerate": 48000.0, "max_output_channels": 2},
+            query_hostapis=lambda: [{"name": "Windows WASAPI"}],
+            default=types.SimpleNamespace(device=(0, 1)),
+        )
+
+        aec_calls = []
+
+        class _FakeAec:
+            def set_output_delay_ms(self, _ms):
+                pass
+
+            def feed_far_end(self, pcm, source_rate, output_delay_ms=None):
+                aec_calls.append((len(pcm), source_rate, output_delay_ms))
+
+        tone_20ms = np.full(320, 16000, dtype=np.int16).tobytes()
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            spk = audio_device.SpeakerPlayback(1, jitter_buffer_ms=60, fade_ms=4)
+            spk.echo = _FakeAec()
+            try:
+                # Feed 3 frames (60ms) to open the jitter buffer gate, then stop to induce underflow.
+                for _ in range(3):
+                    spk.play(tone_20ms, source_rate=16000)
+                self.assertTrue(write_event.wait(timeout=2.0))
+                self.assertTrue(underflow_seen.wait(timeout=2.0))
+            finally:
+                spk.close()
+
+        # Find first active playback frame (960 samples @ 48k) and following fade-out tail (480 samples).
+        active_idx = [i for i, a in enumerate(written) if len(a) == 960 and int(np.max(np.abs(a))) > 1000]
+        self.assertGreaterEqual(len(active_idx), 3)
+        first_active = written[active_idx[0]]
+        # Fade-in: initial samples start near 0 and ramp up smoothly to full level.
+        self.assertLess(abs(int(first_active[0])), 2000)
+        self.assertGreater(int(first_active[-1]), 14000)
+
+        # After active frames, an underflow fade-out block decays smoothly from >10000 down to 0.
+        tail = written[active_idx[-1] + 1]
+        self.assertGreater(int(tail[0]), 10000)
+        self.assertEqual(int(tail[-1]), 0)
+        # Adjacent sample step during fade-out is bounded (no hard 16000 -> 0 click!).
+        self.assertLess(int(np.max(np.abs(np.diff(tail.astype(np.int32))))), 1000)
+
+        # AEC far-end reference received pre-resampled 16kHz PCM + real DAC latency (~43ms).
+        active_aec = [c for c in aec_calls if c[1] == 16000]
+        self.assertGreaterEqual(len(active_aec), 3)
+        self.assertGreater(active_aec[0][2], 40.0)
+
+    def test_wasapi_native_rate_beats_mme_fallback_and_mme_used_when_wasapi_fails(self):
+        devices = [
+            dict(name="USB Audio", hostapi=0, max_input_channels=2, max_output_channels=2, default_samplerate=44100.0),
+            dict(name="USB Audio", hostapi=1, max_input_channels=2, max_output_channels=2, default_samplerate=48000.0),
+        ]
+        apis = [dict(name="MME"), dict(name="Windows WASAPI")]
+        opened = []
+
+        def query_devices(dev=None, kind=None):
+            if dev is None and kind is None:
+                return devices
+            return devices[dev]
+
+        def open_stream(**kwargs):
+            opened.append((kwargs["device"], kwargs["samplerate"], kwargs["channels"]))
+            # WASAPI (dev=1) fails at 16k, succeeds at native 48k; MME (dev=0) supports 16k.
+            if kwargs["device"] == 1 and kwargs["samplerate"] == 16000:
+                raise _FakePortAudioError("WASAPI 16k unsupported")
+            return _FakeInputStream(**kwargs)
+
+        fake_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawInputStream=open_stream,
+            RawOutputStream=open_stream,
+            query_devices=query_devices,
+            query_hostapis=lambda: apis,
+            default=types.SimpleNamespace(device=(1, 1)),
+        )
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            in_s, in_rate = audio_device.open_input_stream(1, target_rate=16000)
+            out_s, out_rate = audio_device.open_output_stream(1, target_rate=16000)
+
+        # Must pick WASAPI (dev=1) at 48000Hz, NEVER MME (dev=0) at 16000Hz!
+        self.assertEqual((in_rate, out_rate), (48000, 48000))
+        self.assertTrue(all(dev == 1 for dev, _, _ in opened))
+        self.assertIsNotNone(in_s)
+        self.assertIsNotNone(out_s)
+
+        # Now fail ALL WASAPI attempts -> must fall back to MME (dev=0) at 16kHz.
+        opened.clear()
+
+        def fail_wasapi_allow_mme(**kwargs):
+            opened.append((kwargs["device"], kwargs["samplerate"], kwargs["channels"]))
+            if kwargs["device"] == 1:
+                raise _FakePortAudioError("WASAPI unavailable")
+            return _FakeInputStream(**kwargs)
+
+        fake_sd.RawInputStream = fail_wasapi_allow_mme
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            mme_s, mme_rate = audio_device.open_input_stream(1, target_rate=16000)
+        self.assertEqual(mme_rate, 16000)
+        self.assertEqual(opened[-1][0], 0)
+        self.assertIsNotNone(mme_s)
+
+    def test_multichannel_downmix_upmix_and_stream_fallback(self):
+        import numpy as np
+
+        # Overflow-safe int16 average downmix.
+        extreme = np.array([-32768, -32768, 32767, 32767, 10000, -10000], dtype=np.int16).tobytes()
+        mono = np.frombuffer(audio_device.downmix_to_mono(extreme, 2), dtype=np.int16)
+        self.assertEqual(mono.tolist(), [-32768, 32767, 0])
+
+        # Uniform channel replication upmix.
+        mono_in = np.array([1234, -5678], dtype=np.int16).tobytes()
+        quad = np.frombuffer(audio_device.upmix_from_mono(mono_in, 4), dtype=np.int16)
+        self.assertEqual(quad.tolist(), [1234, 1234, 1234, 1234, -5678, -5678, -5678, -5678])
+
+        # Input & output stream fallback when channels=1 fails on stereo-only device.
+        written_raw = []
+
+        class _StereoOnlyStream:
+            latency = 0.025
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def read(self, frames):
+                # Ch0 = 4000, Ch1 = 8000 -> downmixed mono must be 6000.
+                stereo = np.tile(np.array([4000, 8000], dtype=np.int16), frames).tobytes()
+                return stereo, False
+
+            def write(self, data):
+                written_raw.append(np.frombuffer(data, dtype=np.int16).copy())
+
+            def close(self):
+                pass
+
+        def stereo_only(**kwargs):
+            if kwargs["channels"] == 1:
+                raise _FakePortAudioError("mono unsupported")
+            return _StereoOnlyStream(**kwargs)
+
+        fake_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawInputStream=stereo_only,
+            RawOutputStream=stereo_only,
+            query_devices=lambda dev=None, kind=None: {
+                "default_samplerate": 48000.0,
+                "max_input_channels": 2,
+                "max_output_channels": 2,
+            },
+            query_hostapis=lambda: [{"name": "Core Audio"}],
+            default=types.SimpleNamespace(device=(0, 0)),
+        )
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            in_stream, in_rate = audio_device.open_input_stream(0, target_rate=48000, channels=1)
+            out_stream, out_rate = audio_device.open_output_stream(0, target_rate=48000, channels=1)
+
+        self.assertEqual((in_rate, out_rate), (48000, 48000))
+        self.assertEqual(in_stream.actual_channels, 2)
+        self.assertEqual(out_stream.actual_channels, 2)
+        self.assertAlmostEqual(audio_device.stream_latency_ms(in_stream), 25.0)
+
+        mono_cap, ovf = in_stream.read(10)
+        self.assertFalse(ovf)
+        self.assertEqual(np.frombuffer(mono_cap, dtype=np.int16).tolist(), [6000] * 10)
+
+        out_stream.write(np.array([1000, -2000], dtype=np.int16).tobytes())
+        self.assertEqual(written_raw[0].tolist(), [1000, 1000, -2000, -2000])
+
+        # Callback mode transparently downmixes input and upmixes output.
+        cb_in_seen = []
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            cb_in, _ = audio_device.open_input_stream(
+                0, target_rate=48000, channels=1,
+                callback=lambda data, frames, timing, status: cb_in_seen.append(
+                    np.frombuffer(data, dtype=np.int16).tolist()
+                ),
+            )
+            cb_out, _ = audio_device.open_output_stream(
+                0, target_rate=48000, channels=1,
+                callback=lambda outdata, frames, timing, status: outdata.__setitem__(
+                    slice(None), np.full(frames, 500, dtype=np.int16).tobytes()
+                ),
+            )
+        cb_in.kwargs["callback"](np.array([2000, 6000, 10000, 14000], dtype=np.int16).tobytes(), 2, None, None)
+        self.assertEqual(cb_in_seen, [[4000, 12000]])
+        out_buf = bytearray(2 * 2 * 2)  # 2 frames, 2 channels, int16
+        cb_out.kwargs["callback"](out_buf, 2, None, None)
+        self.assertEqual(np.frombuffer(out_buf, dtype=np.int16).tolist(), [500, 500, 500, 500])
+
+    def test_desktop_sound_gain_smoother_ramps_volume_and_mute_without_clicks(self):
+        import desktop_sound
+        import numpy as np
+
+        old_muted = desktop_sound.muted
+        old_volume = desktop_sound.volume
+        self.addCleanup(lambda: (
+            setattr(desktop_sound, "muted", old_muted),
+            setattr(desktop_sound, "volume", old_volume),
+            desktop_sound.reset_smoothers(),
+        ))
+        desktop_sound.muted = False
+        desktop_sound.volume = 100
+        desktop_sound.reset_smoothers()
+
+        tone_20ms = np.full(320, 20000, dtype=np.int16).tobytes()
+        # Steady state 100% is exact passthrough.
+        self.assertEqual(desktop_sound.speaker_pcm(tone_20ms, sample_rate=16000), tone_20ms)
+
+        # Dropping volume 100 -> 20 produces a 5ms (80-sample) smooth linear ramp.
+        desktop_sound.volume = 20
+        ramped = np.frombuffer(desktop_sound.speaker_pcm(tone_20ms, sample_rate=16000), dtype=np.int16)
+        self.assertEqual(int(ramped[0]), 20000)
+        self.assertEqual(int(ramped[80]), 4000)
+        self.assertEqual(int(ramped[-1]), 4000)
+        # Max adjacent sample jump is bounded by ~200 (vs 16000 step click!).
+        self.assertLess(int(np.max(np.abs(np.diff(ramped.astype(np.int32))))), 300)
+
+        # Microphone mute toggle False -> True ramps smoothly to 0 over 5ms.
+        self.assertEqual(desktop_sound.microphone_pcm(tone_20ms, sample_rate=16000), tone_20ms)
+        desktop_sound.muted = True
+        muted_frame = np.frombuffer(desktop_sound.microphone_pcm(tone_20ms, sample_rate=16000), dtype=np.int16)
+        self.assertEqual(int(muted_frame[0]), 20000)
+        self.assertEqual(int(muted_frame[80]), 0)
+        self.assertLess(int(np.max(np.abs(np.diff(muted_frame.astype(np.int32))))), 300)
+        # Subsequent muted frame is pure silence.
+        self.assertEqual(desktop_sound.microphone_pcm(tone_20ms, sample_rate=16000), bytes(len(tone_20ms)))
 
 
 if __name__ == "__main__":

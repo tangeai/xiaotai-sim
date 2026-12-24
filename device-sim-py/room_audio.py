@@ -2,6 +2,7 @@
 import threading
 import time
 import numpy as np
+from audio_resampler import AudioResampler
 from media_formats import AUDIO_FORMATS
 
 
@@ -16,6 +17,10 @@ class RoomAudio:
         self.speaker = None
         self.echo = echo
         self._owned_echo = None
+        self._up_resampler = (
+            AudioResampler(16000, self.up.sample_rate, channels=1)
+            if self.up.sample_rate != 16000 else None
+        )
         self._stats = {}
         self._mic_lock = threading.Lock()
         self._closed = False
@@ -58,13 +63,16 @@ class RoomAudio:
             if self.mic is None:
                 self.mic = MicCapture(select_mic(), pkt_ms=20)
             pcm = self.mic.read()
+            delay_fn = getattr(self.mic, "input_delay_ms", None)
+            input_delay_ms = delay_fn() if callable(delay_fn) else None
         if self.echo is not None:
-            pcm = self.echo.process(pcm)
+            if input_delay_ms is not None and hasattr(self.echo, "set_input_delay_ms"):
+                pcm = self.echo.process(pcm, input_delay_ms=input_delay_ms)
+            else:
+                pcm = self.echo.process(pcm)
         self._level("麦克风采集16k", pcm)
-        if self.up.sample_rate == 8000:
-            import numpy as np
-            samples = np.frombuffer(pcm, dtype=np.int16).astype(np.int32)
-            pcm = ((samples[::2] + samples[1::2]) // 2).astype(np.int16).tobytes()
+        if self._up_resampler is not None:
+            pcm = self._up_resampler.process(pcm)
         if self.up.codec == 'alaw':
             from alaw import alaw_encode
             pcm = alaw_encode(pcm)
@@ -85,6 +93,8 @@ class RoomAudio:
                 self.mic.close()
                 self.mic = None
                 self._stats.pop("麦克风采集16k", None)
+            if self._up_resampler is not None:
+                self._up_resampler.reset()
 
     def close(self):
         with self._mic_lock:
@@ -93,6 +103,9 @@ class RoomAudio:
                 self.mic.close()
                 self.mic = None
                 self._stats.pop("麦克风采集16k", None)
+            if self._up_resampler is not None:
+                self._up_resampler.close()
+                self._up_resampler = None
         if self.speaker is not None:
             self.speaker.close()
             self.speaker = None
