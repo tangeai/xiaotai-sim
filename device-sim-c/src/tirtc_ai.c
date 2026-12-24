@@ -399,6 +399,71 @@ void ai_service_stop(AiState *as) {
 
 /* ── AI token ────────────────────────────────────────────────────────────── */
 
+static int _ai_parse_token_response(const char *json,
+                                    char *peer_id_out, size_t pid_size,
+                                    char *token_out, size_t tok_size,
+                                    char *role_id_out, size_t rid_size) {
+    if (!json || !peer_id_out || !pid_size || !token_out || !tok_size ||
+        !role_id_out || !rid_size)
+        return -1;
+    peer_id_out[0] = '\0';
+    token_out[0] = '\0';
+    role_id_out[0] = '\0';
+
+    cJSON *root = cJSON_Parse(json);
+    if (!root) { LOG_E("AI token 响应非有效 JSON"); return -1; }
+
+    cJSON *code = cJSON_GetObjectItem(root, "code");
+    if (!code || !cJSON_IsNumber(code) || code->valueint != 200) {
+        cJSON *msg = cJSON_GetObjectItem(root, "msg");
+        LOG_E("AI token 获取失败 code=%d msg=%s",
+              code ? code->valueint : -1,
+              (msg && cJSON_IsString(msg)) ? msg->valuestring : "?");
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    cJSON *data = cJSON_GetObjectItem(root, "data");
+    if (!cJSON_IsObject(data)) {
+        LOG_E("AI token 响应缺少 data 对象");
+        cJSON_Delete(root);
+        return -1;
+    }
+    cJSON *pid = cJSON_GetObjectItem(data, "peer_id");
+    cJSON *tok = cJSON_GetObjectItem(data, "token");
+    cJSON *rid = cJSON_GetObjectItem(data, "role_id");
+    if (!cJSON_IsString(pid) || !pid->valuestring[0] ||
+        !cJSON_IsString(tok) || !tok->valuestring[0]) {
+        LOG_E("AI token 响应缺少 peer_id 或 token");
+        cJSON_Delete(root);
+        return -1;
+    }
+    if (str_copy(peer_id_out, pid_size, pid->valuestring) != 0) {
+        LOG_E("AI peer_id 超出本地缓冲区容量 (len=%zu cap=%zu)",
+              strlen(pid->valuestring), pid_size);
+        peer_id_out[0] = '\0';
+        cJSON_Delete(root);
+        return -1;
+    }
+    if (str_copy(token_out, tok_size, tok->valuestring) != 0) {
+        LOG_E("AI token 超出本地缓冲区容量 (len=%zu cap=%zu)",
+              strlen(tok->valuestring), tok_size);
+        token_out[0] = '\0';
+        cJSON_Delete(root);
+        return -1;
+    }
+    if (rid && cJSON_IsString(rid) &&
+        str_copy(role_id_out, rid_size, rid->valuestring) != 0) {
+        LOG_E("AI role_id 超出本地缓冲区容量 (len=%zu cap=%zu)",
+              strlen(rid->valuestring), rid_size);
+        role_id_out[0] = '\0';
+        cJSON_Delete(root);
+        return -1;
+    }
+    cJSON_Delete(root);
+    return 0;
+}
+
 int ai_get_token(const char *ai_server, const char *mqtt_token,
                  const char *device_id,
                  char *peer_id_out, size_t pid_size,
@@ -416,33 +481,34 @@ int ai_get_token(const char *ai_server, const char *mqtt_token,
         return -1;
     }
 
-    cJSON *root = cJSON_Parse(body_buf);
-    if (!root) { LOG_E("AI token 响应非有效 JSON"); return -1; }
-
-    cJSON *code = cJSON_GetObjectItem(root, "code");
-    if (!code || !cJSON_IsNumber(code) || code->valueint != 200) {
-        cJSON *msg = cJSON_GetObjectItem(root, "msg");
-        LOG_D("GET %s -> HTTP %ld", url, http_code);
-        LOG_E("AI token 获取失败 code=%d msg=%s",
-              code ? code->valueint : -1,
-              (msg && cJSON_IsString(msg)) ? msg->valuestring : "?");
-        cJSON_Delete(root);
-        return -1;
-    }
-
-    cJSON *data = cJSON_GetObjectItem(root, "data");
-    if (data) {
-        cJSON *pid  = cJSON_GetObjectItem(data, "peer_id");
-        cJSON *tok  = cJSON_GetObjectItem(data, "token");
-        cJSON *rid  = cJSON_GetObjectItem(data, "role_id");
-        if (pid && cJSON_IsString(pid)) str_copy(peer_id_out, pid_size, pid->valuestring);
-        if (tok && cJSON_IsString(tok)) str_copy(token_out, tok_size, tok->valuestring);
-        if (rid && cJSON_IsString(rid)) str_copy(role_id_out, rid_size, rid->valuestring);
-    }
     LOG_D("GET %s -> HTTP %ld", url, http_code);
-    cJSON_Delete(root);
+    if (_ai_parse_token_response(body_buf, peer_id_out, pid_size,
+                                 token_out, tok_size,
+                                 role_id_out, rid_size) != 0)
+        return -1;
     LOG_I("AI token 获取成功");
     return 0;
+}
+
+static int _ai_audio_format_matches(const cJSON *obj,
+                                    const AudioFormat *expected) {
+    if (!cJSON_IsObject(obj) || !expected) return 0;
+    const char *expected_codec = audio_format_ai_codec(expected);
+    if (!expected_codec) return 0;
+    const cJSON *codec = cJSON_GetObjectItemCaseSensitive(obj, "codec");
+    const cJSON *sample_rate =
+        cJSON_GetObjectItemCaseSensitive(obj, "sample_rate");
+    const cJSON *channels =
+        cJSON_GetObjectItemCaseSensitive(obj, "channels");
+    if (!cJSON_IsString(codec) || !codec->valuestring ||
+        !cJSON_IsNumber(sample_rate) || !cJSON_IsNumber(channels))
+        return 0;
+    const char *actual_codec = codec->valuestring;
+    if (strcmp(actual_codec, "g711a") == 0)
+        actual_codec = "alaw";
+    return strcmp(actual_codec, expected_codec) == 0 &&
+           sample_rate->valuedouble == (double)expected->sample_rate &&
+           channels->valuedouble == 1.0;
 }
 
 /* ── AI message handling ─────────────────────────────────────────────────── */
@@ -476,7 +542,30 @@ static void _ai_handle_message(AiState *as, tirtc_conn_t hconn, const char *json
                 LOG_E("无法延后清理 start_session 失败会话");
             return;
         }
-        cJSON *res = result ? cJSON_GetObjectItem(result, "session_id") : NULL;
+        if (!cJSON_IsObject(result)) {
+            LOG_E("start_session 响应缺少有效 result 对象，结束会话");
+            cJSON_Delete(msg);
+            if (sdk_defer_action(&s_ai_callback_guard,
+                                 _ai_disconnect_deferred, hconn) != 0)
+                LOG_E("无法延后清理 start_session 无效响应会话");
+            return;
+        }
+        const cJSON *in_audio =
+            cJSON_GetObjectItemCaseSensitive(result, "input_audio");
+        const cJSON *out_audio =
+            cJSON_GetObjectItemCaseSensitive(result, "output_audio");
+        if (!_ai_audio_format_matches(in_audio, as->up_audio_format) ||
+            !_ai_audio_format_matches(out_audio, as->down_audio_format)) {
+            LOG_E("start_session 响应音频格式与本地协商不一致 (期望 up=%s down=%s)，结束会话",
+                  as->up_audio_format ? as->up_audio_format->name : "?",
+                  as->down_audio_format ? as->down_audio_format->name : "?");
+            cJSON_Delete(msg);
+            if (sdk_defer_action(&s_ai_callback_guard,
+                                 _ai_disconnect_deferred, hconn) != 0)
+                LOG_E("无法延后清理 start_session 格式不匹配会话");
+            return;
+        }
+        cJSON *res = cJSON_GetObjectItem(result, "session_id");
         LOG_I("start_session OK session_id=%s",
               (res && cJSON_IsString(res)) ? res->valuestring : "?");
 
@@ -523,17 +612,19 @@ static void _ai_handle_message(AiState *as, tirtc_conn_t hconn, const char *json
         /* Auto-respond with success */
         cJSON *reply = cJSON_CreateObject();
         cJSON *reply_id = cJSON_Duplicate(msg_id, 1);
-        cJSON *result = cJSON_CreateObject();
+        cJSON *action_result = cJSON_CreateObject();
         char *reply_str = NULL;
-        if (reply && reply_id && result && cJSON_AddStringToObject(reply, "jsonrpc", "2.0")) {
+        if (reply && reply_id && action_result &&
+            cJSON_AddBoolToObject(action_result, "ok", 1) &&
+            cJSON_AddStringToObject(reply, "jsonrpc", "2.0")) {
             cJSON_AddItemToObject(reply, "id", reply_id);
-            cJSON_AddItemToObject(reply, "result", result);
+            cJSON_AddItemToObject(reply, "result", action_result);
             reply_id = NULL;
-            result = NULL;
+            action_result = NULL;
             reply_str = cJSON_PrintUnformatted(reply);
         }
         cJSON_Delete(reply_id);
-        cJSON_Delete(result);
+        cJSON_Delete(action_result);
         if (reply_str) {
             TiRtcSendCommand(hconn, CMD_AI, reply_str, (uint32_t)strlen(reply_str));
             free(reply_str);
@@ -1010,6 +1101,15 @@ char *ai_test_build_start_session_json(AiState *as,
                                        const char *request_id) {
     return _ai_build_start_session_json(as, request_id);
 }
+
+int ai_test_parse_token_response(const char *json,
+                                 char *peer_id_out, size_t pid_size,
+                                 char *token_out, size_t tok_size,
+                                 char *role_id_out, size_t rid_size) {
+    return _ai_parse_token_response(json, peer_id_out, pid_size,
+                                    token_out, tok_size,
+                                    role_id_out, rid_size);
+}
 #endif
 
 /* ── Command input loop ──────────────────────────────────────────────────── */
@@ -1048,7 +1148,7 @@ void ai_cmd_loop(AiState *as) {
             }
 
             LOG_D("获取 AI token  GET %s/v1/ai/token", as->ai_server);
-            char peer_id[512] = "", token[1024] = "", role_id[64] = "";
+            char peer_id[1024] = "", token[1024] = "", role_id[64] = "";
             if (ai_get_token(as->ai_server, as->mqtt_token, as->device_id,
                              peer_id, sizeof(peer_id),
                              token, sizeof(token),
@@ -1067,7 +1167,7 @@ void ai_cmd_loop(AiState *as) {
             ai_stop_session(as);
             LOG_I("对话已结束");
         }
-        else if (strcmp(line, "exit") == 0) {
+        else if (strcmp(line, "exit") == 0 || strcmp(line, "quit") == 0) {
             LOG_I("正在退出…");
             if (ai_is_active(as)) ai_stop_session(as);
             g_stop = 1;

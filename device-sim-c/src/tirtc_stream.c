@@ -593,7 +593,7 @@ int h264_source_next_audio(H264FileSource *src, unsigned char *pkt,
     double duration_ms = 0.0;
     if (file_media_source_next_audio(
             (FileMediaSource *)src->first_pending, &data, &length,
-            &duration_ms) != 0)
+            &duration_ms) != 1)
         return 0;
     (void)duration_ms;
     size_t copy = length < (size_t)pkt_size ? length : (size_t)pkt_size;
@@ -610,7 +610,7 @@ int h264_source_next_video(H264FileSource *src, unsigned char **out_data,
     size_t length = 0;
     if (file_media_source_next_video(
             (FileMediaSource *)src->first_pending, &data, &length, is_key,
-            force_key) != 0 || length > (size_t)INT_MAX)
+            force_key) != 1 || length > (size_t)INT_MAX)
         return 0;
     unsigned char *copy = (unsigned char *)malloc(length);
     if (!copy) return 0;

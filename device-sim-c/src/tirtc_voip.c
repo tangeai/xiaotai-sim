@@ -10,14 +10,17 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 
 #include <curl/curl.h>
 #include <cjson/cJSON.h>
@@ -66,6 +69,13 @@ static int voip_env_positive_int(const char *name, int default_value) {
 #define VOIP_CONNECT_TIMEOUT_MS 10000
 #define VOIP_ACCEPT_TIMEOUT_MS  10000
 #define VOIP_REJECT_QUEUE_CAPACITY 16
+#define VOIP_ENDED_HISTORY_CAPACITY 64
+#define VOIP_ENDED_QUEUE_CAPACITY 16
+
+typedef struct {
+    char app_id[64];
+    char room_id[128];
+} VoipRoomIdentity;
 
 struct VoipState {
     char voip_server[256];
@@ -98,7 +108,29 @@ struct VoipState {
     int64_t         outgoing_deadline_ms;
     char            ignored_call_id[64];
     int64_t         ignored_call_until_ms;
+    char            active_app_id[64];
     char            active_room_id[128];
+
+    /* Bounded persistent history of cancelled/ended (wx_app_id, wx_room_id). */
+    char            ended_history_path[512];
+    VoipRoomIdentity ended_history[VOIP_ENDED_HISTORY_CAPACITY];
+    size_t          ended_history_count;
+    uint64_t        ended_history_version;
+    int             ended_history_dirty;
+
+    /* Async worker for persisting ended rooms and POST /v1/voip/device/call-ended. */
+    pthread_mutex_t ended_lock;
+    pthread_cond_t  ended_ready;
+    pthread_cond_t  ended_idle;
+    pthread_t       ended_thread;
+    int             ended_thread_started;
+    int             ended_stop;
+    _Atomic int     ended_abort;
+    int             ended_active;
+    VoipRoomIdentity ended_active_room;
+    size_t          ended_head;
+    size_t          ended_count;
+    VoipRoomIdentity ended_queue[VOIP_ENDED_QUEUE_CAPACITY];
 
     /* Authorized callers list (JSON array) */
     cJSON          *auth_list;
@@ -157,8 +189,21 @@ struct VoipState {
 /* Active VoIP business state selected by the process runtime. */
 static VoipState *s_active_vs = NULL;
 static pthread_mutex_t s_vs_mtx = PTHREAD_MUTEX_INITIALIZER;
+#ifdef DEVICE_SIM_TESTING
+static voip_http_post_hook_fn s_voip_http_post_hook = NULL;
+#endif
 
 static void *voip_refresh_callers_worker(void *opaque);
+static void *_voip_ended_worker(void *opaque);
+static int _voip_save_ended_history(const char *path, const char *device_id,
+                                    const VoipRoomIdentity *items,
+                                    size_t count);
+static void _voip_remember_ended_locked(VoipState *vs, const char *app_id,
+                                        const char *room_id);
+static int _voip_room_is_ended_locked(const VoipState *vs, const char *app_id,
+                                      const char *room_id);
+static void _voip_enqueue_call_ended(VoipState *vs, const char *app_id,
+                                     const char *room_id);
 
 static void *_voip_reject_worker(void *opaque) {
     VoipState *vs = opaque;
@@ -210,6 +255,10 @@ VoipState *voip_create(const char *voip_server, const char *device_id,
     pthread_mutex_init(&vs->reject_lock, NULL);
     pthread_cond_init(&vs->reject_ready, NULL);
     pthread_cond_init(&vs->reject_idle, NULL);
+    pthread_mutex_init(&vs->ended_lock, NULL);
+    pthread_cond_init(&vs->ended_ready, NULL);
+    pthread_cond_init(&vs->ended_idle, NULL);
+    atomic_init(&vs->ended_abort, 0);
     pthread_mutex_init(&vs->rx_log.lock, NULL);
     vs->session_state = SESS_IDLE;
     vs->up_audio_format = audio_format_find("alaw_8khz");
@@ -219,6 +268,9 @@ VoipState *voip_create(const char *voip_server, const char *device_id,
                        _voip_reject_worker, vs) != 0) {
         LOG_E("无法创建 VoIP 忙线拒接工作线程");
         pthread_mutex_destroy(&vs->rx_log.lock);
+        pthread_cond_destroy(&vs->ended_idle);
+        pthread_cond_destroy(&vs->ended_ready);
+        pthread_mutex_destroy(&vs->ended_lock);
         pthread_cond_destroy(&vs->reject_idle);
         pthread_cond_destroy(&vs->reject_ready);
         pthread_mutex_destroy(&vs->reject_lock);
@@ -238,6 +290,9 @@ VoipState *voip_create(const char *voip_server, const char *device_id,
         pthread_mutex_unlock(&vs->reject_lock);
         pthread_join(vs->reject_thread, NULL);
         pthread_mutex_destroy(&vs->rx_log.lock);
+        pthread_cond_destroy(&vs->ended_idle);
+        pthread_cond_destroy(&vs->ended_ready);
+        pthread_mutex_destroy(&vs->ended_lock);
         pthread_cond_destroy(&vs->reject_idle);
         pthread_cond_destroy(&vs->reject_ready);
         pthread_mutex_destroy(&vs->reject_lock);
@@ -248,6 +303,33 @@ VoipState *voip_create(const char *voip_server, const char *device_id,
         return NULL;
     }
     vs->callers_refresh_thread_started = 1;
+    if (pthread_create(&vs->ended_thread, NULL,
+                       _voip_ended_worker, vs) != 0) {
+        LOG_E("无法创建 VoIP 通话结束确认工作线程");
+        pthread_mutex_lock(&vs->lock);
+        vs->callers_refresh_stop = 1;
+        pthread_cond_broadcast(&vs->callers_refresh_cond);
+        pthread_mutex_unlock(&vs->lock);
+        pthread_join(vs->callers_refresh_thread, NULL);
+        pthread_mutex_lock(&vs->reject_lock);
+        vs->reject_stop = 1;
+        pthread_cond_broadcast(&vs->reject_ready);
+        pthread_mutex_unlock(&vs->reject_lock);
+        pthread_join(vs->reject_thread, NULL);
+        pthread_mutex_destroy(&vs->rx_log.lock);
+        pthread_cond_destroy(&vs->ended_idle);
+        pthread_cond_destroy(&vs->ended_ready);
+        pthread_mutex_destroy(&vs->ended_lock);
+        pthread_cond_destroy(&vs->reject_idle);
+        pthread_cond_destroy(&vs->reject_ready);
+        pthread_mutex_destroy(&vs->reject_lock);
+        pthread_cond_destroy(&vs->callers_refresh_cond);
+        pthread_mutex_destroy(&vs->control_lock);
+        pthread_mutex_destroy(&vs->lock);
+        free(vs);
+        return NULL;
+    }
+    vs->ended_thread_started = 1;
     return vs;
 }
 
@@ -273,18 +355,46 @@ int voip_configure_media(VoipState *vs, const char *audio_path,
 
 void voip_destroy(VoipState *vs) {
     if (!vs) return;
+    atomic_store(&vs->ended_abort, 1);
+    pthread_mutex_lock(&vs->ended_lock);
+    vs->ended_stop = 1;
+    vs->ended_count = 0;
+    pthread_cond_broadcast(&vs->ended_ready);
+    int ended_started = vs->ended_thread_started;
+    pthread_t ended_thread = vs->ended_thread;
+    pthread_mutex_unlock(&vs->ended_lock);
+
     voip_stop_session(vs);
     pthread_mutex_lock(&s_vs_mtx);
     if (s_active_vs == vs) s_active_vs = NULL;
     pthread_mutex_unlock(&s_vs_mtx);
 
+    if (ended_started && !pthread_equal(pthread_self(), ended_thread))
+        pthread_join(ended_thread, NULL);
+
     pthread_mutex_lock(&vs->lock);
+    char history_path[512];
+    char device_id[64];
+    VoipRoomIdentity history_copy[VOIP_ENDED_HISTORY_CAPACITY];
+    size_t history_count = 0;
+    int flush_history = vs->ended_history_path[0] && vs->ended_history_dirty;
+    if (flush_history) {
+        STR_COPY(history_path, vs->ended_history_path);
+        STR_COPY(device_id, vs->device_id);
+        history_count = vs->ended_history_count;
+        memcpy(history_copy, vs->ended_history,
+               history_count * sizeof(history_copy[0]));
+        vs->ended_history_dirty = 0;
+    }
     vs->callers_refresh_stop = 1;
     vs->callers_refresh_requested = 0;
     pthread_cond_broadcast(&vs->callers_refresh_cond);
     int callers_refresh_started = vs->callers_refresh_thread_started;
     pthread_t callers_refresh_thread = vs->callers_refresh_thread;
     pthread_mutex_unlock(&vs->lock);
+    if (flush_history)
+        (void)_voip_save_ended_history(history_path, device_id,
+                                       history_copy, history_count);
     if (callers_refresh_started &&
         !pthread_equal(pthread_self(), callers_refresh_thread))
         pthread_join(callers_refresh_thread, NULL);
@@ -306,6 +416,9 @@ void voip_destroy(VoipState *vs) {
     if (reject_started && !pthread_equal(pthread_self(), reject_thread))
         pthread_join(reject_thread, NULL);
 
+    pthread_cond_destroy(&vs->ended_idle);
+    pthread_cond_destroy(&vs->ended_ready);
+    pthread_mutex_destroy(&vs->ended_lock);
     pthread_cond_destroy(&vs->reject_idle);
     pthread_cond_destroy(&vs->reject_ready);
     pthread_mutex_destroy(&vs->reject_lock);
@@ -417,6 +530,372 @@ static int _http_post_auth(const char *url, const char *bearer, const char *json
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, http_code);
     curl_easy_cleanup(curl);
     return 0;
+}
+
+static int _voip_curl_progress_cb(void *clientp, curl_off_t dltotal,
+                                  curl_off_t dlnow, curl_off_t ultotal,
+                                  curl_off_t ulnow) {
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    VoipState *vs = (VoipState *)clientp;
+    if (g_stop || (vs && atomic_load(&vs->ended_abort)))
+        return 1;
+    return 0;
+}
+
+static int _http_post_call_ended(VoipState *vs, const char *url,
+                                 const char *bearer, const char *json_body,
+                                 char *body_buf, size_t body_cap,
+                                 long *http_code) {
+#ifdef DEVICE_SIM_TESTING
+    if (s_voip_http_post_hook)
+        return s_voip_http_post_hook(url, bearer, json_body,
+                                     body_buf, body_cap, http_code);
+#endif
+    CURL *curl = curl_easy_init();
+    if (!curl) return -1;
+
+    StrBuf sb; sb_init(&sb, body_buf, body_cap);
+
+    char auth[600], ct[] = "Content-Type: application/json";
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", bearer);
+    struct curl_slist *hdrs = curl_slist_append(NULL, auth);
+    hdrs = curl_slist_append(hdrs, ct);
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, _voip_curl_progress_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, vs);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, _write_cb_local);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sb);
+    http_tls_apply(curl);
+
+    CURLcode res = curl_easy_perform(curl);
+    curl_slist_free_all(hdrs);
+    if (res != CURLE_OK) {
+        if (res != CURLE_ABORTED_BY_CALLBACK)
+            LOG_W("HTTP POST %s 失败: %s", url, curl_easy_strerror(res));
+        curl_easy_cleanup(curl);
+        return -1;
+    }
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, http_code);
+    curl_easy_cleanup(curl);
+    return 0;
+}
+
+static int _voip_write_all(int fd, const char *data, size_t length) {
+    while (length) {
+        ssize_t written = write(fd, data, length);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return -1;
+        data += written;
+        length -= (size_t)written;
+    }
+    return 0;
+}
+
+static int _voip_room_is_ended_locked(const VoipState *vs, const char *app_id,
+                                      const char *room_id) {
+    if (!vs || !app_id || !app_id[0] || !room_id || !room_id[0]) return 0;
+    for (size_t i = 0; i < vs->ended_history_count; ++i) {
+        if (strcmp(vs->ended_history[i].app_id, app_id) == 0 &&
+            strcmp(vs->ended_history[i].room_id, room_id) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void _voip_remember_ended_locked(VoipState *vs, const char *app_id,
+                                        const char *room_id) {
+    if (!vs || !app_id || !app_id[0] || !room_id || !room_id[0]) return;
+    if (_voip_room_is_ended_locked(vs, app_id, room_id)) return;
+    if (vs->ended_history_count == VOIP_ENDED_HISTORY_CAPACITY) {
+        memmove(&vs->ended_history[0], &vs->ended_history[1],
+                (VOIP_ENDED_HISTORY_CAPACITY - 1) * sizeof(vs->ended_history[0]));
+        vs->ended_history_count = VOIP_ENDED_HISTORY_CAPACITY - 1;
+    }
+    VoipRoomIdentity *entry = &vs->ended_history[vs->ended_history_count++];
+    STR_COPY(entry->app_id, app_id);
+    STR_COPY(entry->room_id, room_id);
+    vs->ended_history_version++;
+    vs->ended_history_dirty = 1;
+}
+
+static int _voip_save_ended_history(const char *path, const char *device_id,
+                                    const VoipRoomIdentity *items,
+                                    size_t count) {
+    if (!path || !path[0]) return 0;
+    cJSON *root = cJSON_CreateObject();
+    cJSON *rooms = cJSON_CreateArray();
+    if (!root || !rooms ||
+        !cJSON_AddStringToObject(root, "device_id", device_id ? device_id : "")) {
+        cJSON_Delete(rooms);
+        cJSON_Delete(root);
+        return -1;
+    }
+    cJSON_AddItemToObject(root, "rooms", rooms);
+    for (size_t i = 0; i < count; ++i) {
+        cJSON *obj = cJSON_CreateObject();
+        if (!obj ||
+            !cJSON_AddStringToObject(obj, "wx_app_id", items[i].app_id) ||
+            !cJSON_AddStringToObject(obj, "wx_room_id", items[i].room_id)) {
+            cJSON_Delete(obj);
+            cJSON_Delete(root);
+            return -1;
+        }
+        cJSON_AddItemToArray(rooms, obj);
+    }
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json) return -1;
+
+    char temp_path[1024];
+    int path_length = snprintf(temp_path, sizeof(temp_path), "%s.tmp", path);
+    if (path_length < 0 || path_length >= (int)sizeof(temp_path)) {
+        free(json);
+        return -1;
+    }
+    int fd = open(temp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        free(json);
+        return -1;
+    }
+    int ok = _voip_write_all(fd, json, strlen(json)) == 0 && fsync(fd) == 0;
+    if (close(fd) != 0) ok = 0;
+    if (ok && rename(temp_path, path) == 0) {
+        char parent[1024];
+        str_copy(parent, sizeof(parent), path);
+        char *slash = strrchr(parent, '/');
+        if (slash == parent) slash[1] = '\0';
+        else if (slash) *slash = '\0';
+        else str_copy(parent, sizeof(parent), ".");
+        int directory = open(parent, O_RDONLY | O_DIRECTORY);
+        int synced = directory >= 0 && fsync(directory) == 0;
+        if (directory >= 0) close(directory);
+        free(json);
+        return synced ? 0 : -1;
+    }
+    unlink(temp_path);
+    free(json);
+    return -1;
+}
+
+int voip_configure_room_history(VoipState *vs, const char *path) {
+    if (!vs) return -1;
+    pthread_mutex_lock(&vs->lock);
+    if (!path || !path[0]) {
+        vs->ended_history_path[0] = '\0';
+        pthread_mutex_unlock(&vs->lock);
+        return 0;
+    }
+    if (str_copy(vs->ended_history_path, sizeof(vs->ended_history_path), path) != 0) {
+        pthread_mutex_unlock(&vs->lock);
+        return -1;
+    }
+    char device_id[64];
+    STR_COPY(device_id, vs->device_id);
+    pthread_mutex_unlock(&vs->lock);
+
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        if (errno == ENOENT) return 0;
+        LOG_W("无法读取 VoIP 房间历史文件 %s: %s", path, strerror(errno));
+        return -1;
+    }
+    int rc = 0;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+    long size = ftell(fp);
+    if (size <= 0 || size > 65536 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return size == 0 ? 0 : -1;
+    }
+    char *buf = malloc((size_t)size + 1);
+    if (!buf) { fclose(fp); return -1; }
+    if (fread(buf, 1, (size_t)size, fp) != (size_t)size) {
+        free(buf);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    buf[size] = '\0';
+
+    cJSON *root = cJSON_Parse(buf);
+    free(buf);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return -1;
+    }
+    cJSON *saved_did = cJSON_GetObjectItemCaseSensitive(root, "device_id");
+    if (saved_did && cJSON_IsString(saved_did) && saved_did->valuestring[0] &&
+        device_id[0] && strcmp(saved_did->valuestring, device_id) != 0) {
+        cJSON_Delete(root);
+        return 0;
+    }
+    cJSON *rooms = cJSON_GetObjectItemCaseSensitive(root, "rooms");
+    if (cJSON_IsArray(rooms)) {
+        pthread_mutex_lock(&vs->lock);
+        cJSON *item = NULL;
+        cJSON_ArrayForEach(item, rooms) {
+            if (!cJSON_IsObject(item)) continue;
+            cJSON *aid = cJSON_GetObjectItemCaseSensitive(item, "wx_app_id");
+            cJSON *rid = cJSON_GetObjectItemCaseSensitive(item, "wx_room_id");
+            if (!cJSON_IsString(aid) || !aid->valuestring[0] ||
+                !cJSON_IsString(rid) || !rid->valuestring[0])
+                continue;
+            if (_voip_room_is_ended_locked(vs, aid->valuestring, rid->valuestring))
+                continue;
+            if (vs->ended_history_count == VOIP_ENDED_HISTORY_CAPACITY) {
+                memmove(&vs->ended_history[0], &vs->ended_history[1],
+                        (VOIP_ENDED_HISTORY_CAPACITY - 1) * sizeof(vs->ended_history[0]));
+                vs->ended_history_count = VOIP_ENDED_HISTORY_CAPACITY - 1;
+            }
+            VoipRoomIdentity *entry = &vs->ended_history[vs->ended_history_count++];
+            STR_COPY(entry->app_id, aid->valuestring);
+            STR_COPY(entry->room_id, rid->valuestring);
+        }
+        pthread_mutex_unlock(&vs->lock);
+    }
+    cJSON_Delete(root);
+    return rc;
+}
+
+static void _voip_enqueue_call_ended(VoipState *vs, const char *app_id,
+                                     const char *room_id) {
+    if (!vs || !app_id || !app_id[0] || !room_id || !room_id[0]) return;
+    pthread_mutex_lock(&vs->ended_lock);
+    if (vs->ended_stop) {
+        pthread_mutex_unlock(&vs->ended_lock);
+        return;
+    }
+    if (vs->ended_active &&
+        strcmp(vs->ended_active_room.app_id, app_id) == 0 &&
+        strcmp(vs->ended_active_room.room_id, room_id) == 0) {
+        pthread_mutex_unlock(&vs->ended_lock);
+        return;
+    }
+    for (size_t i = 0; i < vs->ended_count; ++i) {
+        size_t idx = (vs->ended_head + i) % VOIP_ENDED_QUEUE_CAPACITY;
+        if (strcmp(vs->ended_queue[idx].app_id, app_id) == 0 &&
+            strcmp(vs->ended_queue[idx].room_id, room_id) == 0) {
+            pthread_mutex_unlock(&vs->ended_lock);
+            return;
+        }
+    }
+    if (vs->ended_count == VOIP_ENDED_QUEUE_CAPACITY) {
+        pthread_mutex_unlock(&vs->ended_lock);
+        LOG_W("VoIP 通话结束确认队列已满，等待服务端重发");
+        return;
+    }
+    size_t tail = (vs->ended_head + vs->ended_count) % VOIP_ENDED_QUEUE_CAPACITY;
+    STR_COPY(vs->ended_queue[tail].app_id, app_id);
+    STR_COPY(vs->ended_queue[tail].room_id, room_id);
+    vs->ended_count++;
+    pthread_cond_signal(&vs->ended_ready);
+    pthread_mutex_unlock(&vs->ended_lock);
+}
+
+static void *_voip_ended_worker(void *opaque) {
+    VoipState *vs = (VoipState *)opaque;
+    pthread_mutex_lock(&vs->ended_lock);
+    for (;;) {
+        while (!vs->ended_stop && vs->ended_count == 0)
+            pthread_cond_wait(&vs->ended_ready, &vs->ended_lock);
+        if (vs->ended_stop)
+            break;
+
+        size_t slot = vs->ended_head;
+        VoipRoomIdentity item = vs->ended_queue[slot];
+        vs->ended_head = (vs->ended_head + 1) % VOIP_ENDED_QUEUE_CAPACITY;
+        vs->ended_count--;
+        vs->ended_active = 1;
+        vs->ended_active_room = item;
+        pthread_mutex_unlock(&vs->ended_lock);
+
+        char history_path[512];
+        char device_id[64];
+        VoipRoomIdentity history_copy[VOIP_ENDED_HISTORY_CAPACITY];
+        size_t history_count = 0;
+        uint64_t history_version = 0;
+        int need_save = 0;
+        pthread_mutex_lock(&vs->lock);
+        _voip_remember_ended_locked(vs, item.app_id, item.room_id);
+        need_save = vs->ended_history_path[0] && vs->ended_history_dirty;
+        if (need_save) {
+            STR_COPY(history_path, vs->ended_history_path);
+            STR_COPY(device_id, vs->device_id);
+            history_count = vs->ended_history_count;
+            history_version = vs->ended_history_version;
+            memcpy(history_copy, vs->ended_history,
+                   history_count * sizeof(history_copy[0]));
+        }
+        pthread_mutex_unlock(&vs->lock);
+
+        int saved_ok = 1;
+        if (need_save) {
+            if (_voip_save_ended_history(history_path, device_id,
+                                         history_copy, history_count) == 0) {
+                pthread_mutex_lock(&vs->lock);
+                if (vs->ended_history_version == history_version)
+                    vs->ended_history_dirty = 0;
+                pthread_mutex_unlock(&vs->lock);
+            } else {
+                saved_ok = 0;
+                LOG_W("无法保存微信房间结束记录，暂不提交结束确认，等待服务端重发");
+            }
+        }
+
+        if (saved_ok && !atomic_load(&vs->ended_abort)) {
+            cJSON *body = cJSON_CreateObject();
+            char *json_str = NULL;
+            if (body &&
+                cJSON_AddStringToObject(body, "wx_app_id", item.app_id) &&
+                cJSON_AddStringToObject(body, "wx_room_id", item.room_id))
+                json_str = cJSON_PrintUnformatted(body);
+            cJSON_Delete(body);
+
+            if (json_str) {
+                char url[512];
+                char resp_buf[1024];
+                long http_code = 0;
+                snprintf(url, sizeof(url), "%s/v1/voip/device/call-ended",
+                         vs->voip_server);
+                int rc = _http_post_call_ended(vs, url, vs->mqtt_token, json_str,
+                                               resp_buf, sizeof(resp_buf),
+                                               &http_code);
+                free(json_str);
+                int ack_ok = 0;
+                if (rc == 0 && http_code == 200) {
+                    cJSON *r = cJSON_Parse(resp_buf);
+                    cJSON *code = r ? cJSON_GetObjectItemCaseSensitive(r, "code") : NULL;
+                    if (code && cJSON_IsNumber(code) && code->valueint == 0)
+                        ack_ok = 1;
+                    cJSON_Delete(r);
+                }
+                if (ack_ok) {
+                    LOG_D("微信通话结束确认已送达 app=%s room=%s",
+                          item.app_id, item.room_id);
+                } else if (!atomic_load(&vs->ended_abort)) {
+                    LOG_W("微信通话结束确认未成功 (HTTP %ld)，等待服务端重发",
+                          http_code);
+                }
+            }
+        }
+
+        pthread_mutex_lock(&vs->ended_lock);
+        vs->ended_active = 0;
+        memset(&vs->ended_active_room, 0, sizeof(vs->ended_active_room));
+        if (vs->ended_count == 0)
+            pthread_cond_broadcast(&vs->ended_idle);
+    }
+    vs->ended_active = 0;
+    memset(&vs->ended_active_room, 0, sizeof(vs->ended_active_room));
+    pthread_cond_broadcast(&vs->ended_idle);
+    pthread_mutex_unlock(&vs->ended_lock);
+    return NULL;
 }
 
 /* ── VoIP profile / callers ──────────────────────────────────────────────── */
@@ -897,14 +1376,18 @@ static void *_voip_push_thread(void *arg) {
             rc == TIRTC_E_CONN_OTHER_ERROR) {
             LOG_D("连接已关闭，退出推流");
             break;
-        } else if (rc == TIRTC_E_INVALID_HANDLE) {
-            sleep_ms(5);
-        } else {
-            if (!send_audio && rc == TIRTC_E_BUSY) {
+        } else if (rc == TIRTC_E_BUSY) {
+            if (!send_audio) {
                 pthread_mutex_lock(&vs->lock);
                 vs->force_key = 1;
                 pthread_mutex_unlock(&vs->lock);
             }
+            LOG_D("发送 VoIP %s帧遇忙 (TIRTC_E_BUSY)，短退避重试",
+                  send_audio ? "音频" : "视频");
+            sleep_ms(15);
+        } else if (rc == TIRTC_E_INVALID_HANDLE) {
+            sleep_ms(5);
+        } else {
             LOG_W("发送 VoIP 帧失败 rc=%d: %s", rc,
                   TiRtcGetErrorStr(rc));
             if (++consecutive_failures >= 3) {
@@ -940,6 +1423,10 @@ static void _voip_handle_disconnect(VoipState *vs, tirtc_conn_t hconn, int relea
     vs->connect_deadline_ms = 0;
     vs->accept_deadline_ms = 0;
     vs->session_state = SESS_DISCONNECTING;
+    char ended_app_id[64] = "", ended_room_id[128] = "";
+    STR_COPY(ended_app_id, vs->active_app_id);
+    STR_COPY(ended_room_id, vs->active_room_id);
+    vs->active_app_id[0] = '\0';
     vs->active_room_id[0] = '\0';
     pthread_mutex_unlock(&vs->lock);
     if (join_push && !pthread_equal(pthread_self(), push_thread))
@@ -947,7 +1434,11 @@ static void _voip_handle_disconnect(VoipState *vs, tirtc_conn_t hconn, int relea
     if (release) TiRtcDisconnect(hconn);
     pthread_mutex_lock(&vs->lock);
     vs->session_state = SESS_IDLE;
+    if (ended_app_id[0] && ended_room_id[0])
+        _voip_remember_ended_locked(vs, ended_app_id, ended_room_id);
     pthread_mutex_unlock(&vs->lock);
+    if (ended_app_id[0] && ended_room_id[0])
+        _voip_enqueue_call_ended(vs, ended_app_id, ended_room_id);
     LOG_I("连接已断开，回到 IDLE");
     if (vs->on_session_end) vs->on_session_end(vs->on_session_end_user);
 }
@@ -981,11 +1472,20 @@ static void _voip_connect_cb(int error, tirtc_conn_t hconn, void *user_data) {
     vs->connect_pending = 0;
     vs->connect_deadline_ms = 0;
     if (error != 0 || !hconn) {
+        char ended_app_id[64] = "", ended_room_id[128] = "";
+        STR_COPY(ended_app_id, vs->active_app_id);
+        STR_COPY(ended_room_id, vs->active_room_id);
+        vs->active_app_id[0] = '\0';
+        vs->active_room_id[0] = '\0';
         vs->active_hconn_set = 0;
         vs->session_with_video = 0;
         vs->session_state = SESS_IDLE;
         vs->accept_deadline_ms = 0;
+        if (ended_app_id[0] && ended_room_id[0])
+            _voip_remember_ended_locked(vs, ended_app_id, ended_room_id);
         pthread_mutex_unlock(&vs->lock);
+        if (ended_app_id[0] && ended_room_id[0])
+            _voip_enqueue_call_ended(vs, ended_app_id, ended_room_id);
         LOG_E("TiRtcWhipConnect 失败: rc=%d %s", error, TiRtcGetErrorStr(error));
         if (vs->on_session_end &&
             sdk_defer_action(&s_voip_callback_guard, vs->on_session_end,
@@ -995,11 +1495,20 @@ static void _voip_connect_cb(int error, tirtc_conn_t hconn, void *user_data) {
         return;
     }
     if (tirtc_runtime_bind_active_connection(TIRTC_SERVICE_VOIP, hconn) != 0) {
+        char ended_app_id[64] = "", ended_room_id[128] = "";
+        STR_COPY(ended_app_id, vs->active_app_id);
+        STR_COPY(ended_room_id, vs->active_room_id);
+        vs->active_app_id[0] = '\0';
+        vs->active_room_id[0] = '\0';
         vs->active_hconn_set = 0;
         vs->session_with_video = 0;
         vs->session_state = SESS_IDLE;
         vs->accept_deadline_ms = 0;
+        if (ended_app_id[0] && ended_room_id[0])
+            _voip_remember_ended_locked(vs, ended_app_id, ended_room_id);
         pthread_mutex_unlock(&vs->lock);
+        if (ended_app_id[0] && ended_room_id[0])
+            _voip_enqueue_call_ended(vs, ended_app_id, ended_room_id);
         LOG_W("WHIP 连接完成时 VoIP 会话已切换，丢弃连接");
         if (sdk_defer_disconnect(&s_voip_callback_guard, hconn) != 0)
             LOG_E("无法延后断开失效 VoIP 连接");
@@ -1105,11 +1614,19 @@ void voip_stop_session(VoipState *vs) {
     vs->active_hconn_set = 0;
     vs->pending_call = 0;
     vs->pending_with_video = 0;
+    if (vs->outgoing_call && vs->outgoing_call_id[0]) {
+        STR_COPY(vs->ignored_call_id, vs->outgoing_call_id);
+        vs->ignored_call_until_ms = now_ms() + 60000;
+    }
     vs->outgoing_call = 0;
     vs->outgoing_with_video = 0;
     vs->outgoing_openid[0] = '\0';
     vs->outgoing_call_id[0] = '\0';
     vs->outgoing_deadline_ms = 0;
+    char ended_app_id[64] = "", ended_room_id[128] = "";
+    STR_COPY(ended_app_id, vs->active_app_id);
+    STR_COPY(ended_room_id, vs->active_room_id);
+    vs->active_app_id[0] = '\0';
     vs->active_room_id[0] = '\0';
     vs->session_with_video = 0;
     pthread_mutex_unlock(&vs->lock);
@@ -1124,7 +1641,11 @@ void voip_stop_session(VoipState *vs) {
     }
     pthread_mutex_lock(&vs->lock);
     vs->session_state = SESS_IDLE;
+    if (ended_app_id[0] && ended_room_id[0])
+        _voip_remember_ended_locked(vs, ended_app_id, ended_room_id);
     pthread_mutex_unlock(&vs->lock);
+    if (ended_app_id[0] && ended_room_id[0])
+        _voip_enqueue_call_ended(vs, ended_app_id, ended_room_id);
     LOG_I("会话已停止");
     if (had_session && vs->on_session_end) vs->on_session_end(vs->on_session_end_user);
     pthread_mutex_unlock(&vs->control_lock);
@@ -1186,6 +1707,8 @@ int voip_expire_pending(VoipState *vs, char *room_id_out,
                   now_ms() >= vs->pending_deadline_ms;
     if (expired) {
         str_copy(room_id_out, room_id_size, vs->pending_room_id);
+        if (vs->pending_app_id[0] && vs->pending_room_id[0])
+            _voip_remember_ended_locked(vs, vs->pending_app_id, vs->pending_room_id);
         vs->pending_call = 0;
         vs->pending_with_video = 0;
         vs->pending_deadline_ms = 0;
@@ -1253,6 +1776,29 @@ int voip_expire_connection(VoipState *vs) {
 }
 
 #ifdef DEVICE_SIM_TESTING
+void voip_test_set_http_post_hook(voip_http_post_hook_fn hook) {
+    s_voip_http_post_hook = hook;
+}
+
+void voip_test_wait_call_ended_idle(VoipState *vs) {
+    if (!vs) return;
+    pthread_mutex_lock(&vs->ended_lock);
+    while (!vs->ended_stop && (vs->ended_count != 0 || vs->ended_active))
+        pthread_cond_wait(&vs->ended_idle, &vs->ended_lock);
+    pthread_mutex_unlock(&vs->ended_lock);
+}
+
+void voip_test_set_outgoing(VoipState *vs, const char *openid,
+                            const char *call_id) {
+    if (!vs) return;
+    pthread_mutex_lock(&vs->lock);
+    vs->outgoing_call = 1;
+    STR_COPY(vs->outgoing_openid, openid ? openid : "");
+    STR_COPY(vs->outgoing_call_id, call_id ? call_id : "");
+    vs->outgoing_deadline_ms = now_ms() + 30000;
+    pthread_mutex_unlock(&vs->lock);
+}
+
 void voip_test_force_outgoing_timeout(VoipState *vs) {
     if (!vs) return;
     pthread_mutex_lock(&vs->lock);
@@ -1285,22 +1831,41 @@ void voip_clear_pending_local(VoipState *vs) {
 
 int voip_accept_pending(VoipState *vs) {
     if (!vs) return -1;
-    char peer_id[1024] = "", token[1024] = "", room_id[128] = "";
+    char peer_id[1024] = "", token[1024] = "", app_id[64] = "", room_id[128] = "";
     pthread_mutex_lock(&vs->lock);
     int pending = vs->pending_call;
     if (pending) {
         snprintf(peer_id, sizeof(peer_id), "%s", vs->pending_peer_id);
         snprintf(token, sizeof(token), "%s", vs->pending_token);
+        snprintf(app_id, sizeof(app_id), "%s", vs->pending_app_id);
         snprintf(room_id, sizeof(room_id), "%s", vs->pending_room_id);
-        vs->session_with_video = vs->pending_with_video;
-        vs->pending_call = 0;
-        vs->pending_with_video = 0;
-        vs->pending_deadline_ms = 0;
-        snprintf(vs->active_room_id, sizeof(vs->active_room_id), "%s", room_id);
+        if (_voip_room_is_ended_locked(vs, app_id, room_id)) {
+            vs->pending_call = 0;
+            vs->pending_with_video = 0;
+            vs->pending_deadline_ms = 0;
+            pending = 0;
+        } else {
+            vs->session_with_video = vs->pending_with_video;
+            vs->pending_call = 0;
+            vs->pending_with_video = 0;
+            vs->pending_deadline_ms = 0;
+            snprintf(vs->active_app_id, sizeof(vs->active_app_id), "%s", app_id);
+            snprintf(vs->active_room_id, sizeof(vs->active_room_id), "%s", room_id);
+        }
     }
     pthread_mutex_unlock(&vs->lock);
     if (!pending) { LOG_W("没有待处理的来电"); return -1; }
-    return voip_start_session(vs, peer_id, token, vs->voip_audio);
+    int rc = voip_start_session(vs, peer_id, token, vs->voip_audio);
+    if (rc != 0) {
+        pthread_mutex_lock(&vs->lock);
+        if (strcmp(vs->active_room_id, room_id) == 0 &&
+            strcmp(vs->active_app_id, app_id) == 0) {
+            vs->active_app_id[0] = '\0';
+            vs->active_room_id[0] = '\0';
+        }
+        pthread_mutex_unlock(&vs->lock);
+    }
+    return rc;
 }
 
 int voip_reject_pending(VoipState *vs) {
@@ -1314,6 +1879,8 @@ int voip_reject_pending(VoipState *vs) {
         snprintf(session_token, sizeof(session_token), "%s", vs->pending_session_token);
         snprintf(room_id, sizeof(room_id), "%s", vs->pending_room_id);
         snprintf(payload, sizeof(payload), "%s", vs->pending_payload);
+        if (app_id[0] && room_id[0])
+            _voip_remember_ended_locked(vs, app_id, room_id);
         vs->pending_call = 0;
         vs->pending_with_video = 0;
         vs->pending_deadline_ms = 0;
@@ -1624,6 +2191,7 @@ void voip_on_call_incoming(void *ctx, const struct cJSON *payload) {
     int ignored = call_id[0] && ignored_call_id[0] &&
                   strcmp(call_id, ignored_call_id) == 0 &&
                   now_ms() < vs->ignored_call_until_ms;
+    int room_ended = _voip_room_is_ended_locked(vs, app_id, room_id);
     pthread_mutex_unlock(&vs->lock);
 
     int room_with_video = is_outgoing
@@ -1634,6 +2202,13 @@ void voip_on_call_incoming(void *ctx, const struct cJSON *payload) {
 
     if (ignored) {
         LOG_W("忽略已经取消或超时的外呼回铃 call_id=%s room=%s", call_id, room_id);
+        if (app_id[0] && model_id[0])
+            (void)voip_reject_incoming_payload_async(vs, payload, 7);
+        return;
+    }
+
+    if (room_ended) {
+        LOG_W("忽略已取消或已结束的微信房间来电 app=%s room=%s", app_id, room_id);
         if (app_id[0] && model_id[0])
             (void)voip_reject_incoming_payload_async(vs, payload, 7);
         return;
@@ -1698,11 +2273,13 @@ void voip_on_call_incoming(void *ctx, const struct cJSON *payload) {
             vs->outgoing_call_id[0] = '\0';
             vs->outgoing_deadline_ms = 0;
         }
+        STR_COPY(vs->active_app_id, app_id);
         STR_COPY(vs->active_room_id, room_id);
         vs->session_with_video = room_with_video;
         pthread_mutex_unlock(&vs->lock);
         if (voip_start_session(vs, peer_id, token, vs->voip_audio) != 0) {
             pthread_mutex_lock(&vs->lock);
+            vs->active_app_id[0] = '\0';
             vs->active_room_id[0] = '\0';
             pthread_mutex_unlock(&vs->lock);
             if (vs->on_session_end) vs->on_session_end(vs->on_session_end_user);
@@ -1842,27 +2419,55 @@ void voip_on_call_cancel(void *ctx, const struct cJSON *payload) {
     VoipState *vs = (VoipState *)ctx;
     if (!vs) return;
     const char *room_id = json_string_or_empty(payload, "wx_room_id");
+    const char *app_id = json_string_or_empty(payload, "wx_app_id");
+    char report_app_id[64] = "";
+    STR_COPY(report_app_id, app_id);
 
     LOG_W("远端取消/拒接通话 room_id=%s", room_id);
 
     pthread_mutex_lock(&vs->lock);
-    if (vs->pending_call && strcmp(vs->pending_room_id, room_id) == 0) {
+    if (app_id[0] && room_id[0])
+        _voip_remember_ended_locked(vs, app_id, room_id);
+
+    int app_matches_pending = !app_id[0] || !vs->pending_app_id[0] ||
+                              strcmp(vs->pending_app_id, app_id) == 0;
+    if (vs->pending_call && room_id[0] &&
+        strcmp(vs->pending_room_id, room_id) == 0 && app_matches_pending) {
+        if (!report_app_id[0] && vs->pending_app_id[0]) {
+            STR_COPY(report_app_id, vs->pending_app_id);
+            _voip_remember_ended_locked(vs, report_app_id, room_id);
+        }
         vs->pending_call = 0;
         vs->pending_with_video = 0;
         vs->pending_deadline_ms = 0;
         vs->incoming_generation++;
     }
-    int active_match = vs->active_room_id[0] &&
-                       strcmp(vs->active_room_id, room_id) == 0;
+
+    int app_matches_active = !app_id[0] || !vs->active_app_id[0] ||
+                             strcmp(vs->active_app_id, app_id) == 0;
+    int active_match = vs->active_room_id[0] && room_id[0] &&
+                       strcmp(vs->active_room_id, room_id) == 0 &&
+                       app_matches_active;
     if (active_match) {
+        if (!report_app_id[0] && vs->active_app_id[0]) {
+            STR_COPY(report_app_id, vs->active_app_id);
+            _voip_remember_ended_locked(vs, report_app_id, room_id);
+        }
         int should_stop = vs->active_hconn_set || vs->connect_pending;
-        vs->active_room_id[0] = '\0';
-        pthread_mutex_unlock(&vs->lock);
-        if (should_stop)
+        if (should_stop) {
+            if (!vs->active_app_id[0] && report_app_id[0])
+                STR_COPY(vs->active_app_id, report_app_id);
+            pthread_mutex_unlock(&vs->lock);
             voip_stop_session(vs);
-        return;
+            return;
+        }
+        vs->active_app_id[0] = '\0';
+        vs->active_room_id[0] = '\0';
     }
     pthread_mutex_unlock(&vs->lock);
+
+    if (report_app_id[0] && room_id[0])
+        _voip_enqueue_call_ended(vs, report_app_id, room_id);
 }
 
 /* ── Command input loop ──────────────────────────────────────────────────── */
@@ -1903,13 +2508,14 @@ void voip_cmd_loop(VoipState *vs) {
         if (strcmp(line, "yes") == 0) {
             pthread_mutex_lock(&vs->lock);
             int has = vs->pending_call;
-            char pid[1024], tok[1024], rid[128];
+            char pid[1024], tok[1024], aid[64], rid[128];
             STR_COPY(pid, vs->pending_peer_id); STR_COPY(tok, vs->pending_token);
-            STR_COPY(rid, vs->pending_room_id);
+            STR_COPY(aid, vs->pending_app_id); STR_COPY(rid, vs->pending_room_id);
             if (has) {
                 vs->session_with_video = vs->pending_with_video;
                 vs->pending_call = 0;
                 vs->pending_with_video = 0;
+                STR_COPY(vs->active_app_id, aid);
                 STR_COPY(vs->active_room_id, rid);
             }
             pthread_mutex_unlock(&vs->lock);
@@ -1999,13 +2605,10 @@ void voip_cmd_loop(VoipState *vs) {
                 LOG_W("没有进行中的通话");
                 continue;
             }
-            pthread_mutex_lock(&vs->lock);
-            vs->active_room_id[0] = '\0';
-            pthread_mutex_unlock(&vs->lock);
             voip_stop_session(vs);
             LOG_I("已挂断");
         }
-        else if (strcmp(line, "exit") == 0) {
+        else if (strcmp(line, "exit") == 0 || strcmp(line, "quit") == 0) {
             LOG_I("正在退出…");
             if (vs->active_hconn_set) voip_stop_session(vs);
             g_stop = 1;

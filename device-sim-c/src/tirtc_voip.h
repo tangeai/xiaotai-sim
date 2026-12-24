@@ -29,6 +29,7 @@ void voip_configure_video(VoipState *vs, const char *video_path);
 int  voip_configure_media(VoipState *vs, const char *audio_path,
                           const char *audio_format, const char *video_path,
                           const char *video_format);
+int  voip_configure_room_history(VoipState *vs, const char *path);
 int  voip_configure_down_audio_format(const char *format);
 int  voip_configure_profile(const char *up_audio, const char *down_audio,
                             const char *up_video, const char *down_video,
@@ -87,6 +88,14 @@ int  voip_expire_connection(VoipState *vs);
 void voip_clear_pending_local(VoipState *vs);
 
 #ifdef DEVICE_SIM_TESTING
+typedef int (*voip_http_post_hook_fn)(const char *url, const char *bearer,
+                                      const char *json_body,
+                                      char *body_buf, size_t body_cap,
+                                      long *http_code);
+void voip_test_set_http_post_hook(voip_http_post_hook_fn hook);
+void voip_test_wait_call_ended_idle(VoipState *vs);
+void voip_test_set_outgoing(VoipState *vs, const char *openid,
+                            const char *call_id);
 void voip_test_force_outgoing_timeout(VoipState *vs);
 void voip_test_force_connect_timeout(VoipState *vs);
 #endif

@@ -156,7 +156,7 @@ TEST_SRCS := tests/test_core.c $(SRCDIR)/common.c $(SRCDIR)/audio_recorder.c \
 	$(SRCDIR)/stream_media_timeline.c \
 	$(SRCDIR)/session_coordinator.c $(SRCDIR)/session_arbiter.c \
 	$(SRCDIR)/device_flow.c $(SRCDIR)/http_tls.c $(SRCDIR)/media_rx_log.c \
-	$(SRCDIR)/tirtc_runtime.c $(SRCDIR)/tirtc_ai.c \
+	$(SRCDIR)/tirtc_runtime.c $(SRCDIR)/tirtc_stream.c $(SRCDIR)/tirtc_ai.c \
 	$(SRCDIR)/tirtc_voip.c $(SRCDIR)/tirtc_call.c \
 	$(SRCDIR)/call_session.c
 
@@ -183,7 +183,8 @@ $(ROOM_TEST_TARGET): tests/test_room.c $(SRCDIR)/tirtc_room.c $(FRAMEWORK_TARGET
 	@echo "  CC    $@"
 	@$(CC) $(CFLAGS) -I$(SRCDIR) -o $@ $< $(FRAMEWORK_TARGET) $(LDFLAGS)
 
-BUSINESS_TEST_TARGETS := $(OBJDIR)/test-call-session $(OBJDIR)/test-binding $(OBJDIR)/test-session-router
+BUSINESS_TEST_TARGETS := $(OBJDIR)/test-call-session $(OBJDIR)/test-binding $(OBJDIR)/test-session-router \
+	$(OBJDIR)/test-voip-push $(OBJDIR)/test-call-push $(OBJDIR)/test-ai-protocol
 $(OBJDIR)/test-call-session: tests/test_call_session.c $(SRCDIR)/call_session.c $(FRAMEWORK_TARGET) $(BUILD_CONFIG)
 	@$(CC) $(CFLAGS) -I$(SRCDIR) -o $@ $< $(FRAMEWORK_TARGET) $(LDFLAGS)
 $(OBJDIR)/test-binding: tests/test_binding.c $(SRCDIR)/device_flow.c $(FRAMEWORK_TARGET) $(BUILD_CONFIG)
@@ -192,6 +193,15 @@ $(OBJDIR)/test-binding: tests/test_binding.c $(SRCDIR)/device_flow.c $(FRAMEWORK
 $(OBJDIR)/test-session-router: tests/test_session_router.c $(SRCDIR)/main.c $(FRAMEWORK_TARGET) $(BUILD_CONFIG)
 	@$(CC) $(CFLAGS) -I$(SRCDIR) -o $@ $< $(FRAMEWORK_TARGET) $(LDFLAGS)
 
+$(OBJDIR)/test-voip-push: tests/test_voip_push.c $(SRCDIR)/tirtc_voip.c $(FRAMEWORK_TARGET) $(BUILD_CONFIG)
+	@$(CC) $(CFLAGS) -DDEVICE_SIM_TESTING -I$(SRCDIR) -o $@ $< $(FRAMEWORK_TARGET) $(LDFLAGS)
+
+$(OBJDIR)/test-call-push: tests/test_call_push.c $(SRCDIR)/tirtc_call.c $(FRAMEWORK_TARGET) $(BUILD_CONFIG)
+	@$(CC) $(CFLAGS) -I$(SRCDIR) -o $@ $< $(FRAMEWORK_TARGET) $(LDFLAGS)
+
+$(OBJDIR)/test-ai-protocol: tests/test_ai_protocol.c $(SRCDIR)/tirtc_ai.c $(FRAMEWORK_TARGET) $(BUILD_CONFIG)
+	@$(CC) $(CFLAGS) -DDEVICE_SIM_TESTING -I$(SRCDIR) -o $@ $< $(FRAMEWORK_TARGET) $(LDFLAGS)
+
 test: check-sdk $(BUSINESS_TEST_TARGETS) $(TEST_TARGET) $(ROOM_TEST_TARGET) $(SDK_ABI_TEST_TARGET) $(TARGET)
 	@LD_LIBRARY_PATH="$(SDK_DIR)/lib:$${LD_LIBRARY_PATH}" $(SDK_ABI_TEST_TARGET)
 	@LD_LIBRARY_PATH="$(SDK_DIR)/lib:$${LD_LIBRARY_PATH}" $(TEST_TARGET)
@@ -199,6 +209,9 @@ test: check-sdk $(BUSINESS_TEST_TARGETS) $(TEST_TARGET) $(ROOM_TEST_TARGET) $(SD
 	@LD_LIBRARY_PATH="$(SDK_DIR)/lib:$${LD_LIBRARY_PATH}" $(OBJDIR)/test-call-session
 	@LD_LIBRARY_PATH="$(SDK_DIR)/lib:$${LD_LIBRARY_PATH}" $(OBJDIR)/test-binding
 	@LD_LIBRARY_PATH="$(SDK_DIR)/lib:$${LD_LIBRARY_PATH}" $(OBJDIR)/test-session-router
+	@LD_LIBRARY_PATH="$(SDK_DIR)/lib:$${LD_LIBRARY_PATH}" $(OBJDIR)/test-voip-push
+	@LD_LIBRARY_PATH="$(SDK_DIR)/lib:$${LD_LIBRARY_PATH}" $(OBJDIR)/test-call-push
+	@LD_LIBRARY_PATH="$(SDK_DIR)/lib:$${LD_LIBRARY_PATH}" $(OBJDIR)/test-ai-protocol
 	@LD_LIBRARY_PATH="$(SDK_DIR)/lib:$${LD_LIBRARY_PATH}" $(TARGET_RUN) --help >/dev/null
 
 run: $(TARGET)

@@ -8,7 +8,7 @@ TiRTC Linux C 参考实现面向设备接入和二次开发。它提供文件媒
 
 参考程序使用终端操作，从已编码文件发送音视频。AI 下行音频可写入文件，其他下行媒体通过日志观察。接入摄像头、麦克风、扬声器、屏幕和实际产品交互时，由产品通过 `DeviceAdapterV1` 提供设备驱动和资源管理。
 
-示例可验证上线与绑定、H5 实时流、微信 VoIP、AI 对话和设备互呼。它们共享 MQTT 长连接与进程级 TiRTC 实例。前台通话启动时暂停实时流，会话结束后恢复。产品应在目标硬件和实际网络上验收媒体、恢复与安全行为。
+示例可验证上线与绑定、H5 实时流、微信 VoIP、AI 对话、设备互呼和多人对讲。它们共享 MQTT 长连接与进程级 TiRTC 实例。前台通话启动时暂停实时流，会话结束后恢复。产品应在目标硬件和实际网络上验收媒体、恢复与安全行为。
 
 ## 二次开发接口
 
@@ -140,7 +140,7 @@ Linux ARM、MIPS 或其他架构必须使用与 CPU、ABI 和 libc 匹配的 TiR
 
 微信 VoIP 默认上报 4:3 的画面宽高比和 `contain` 缩放方式，可用 `VOIP_ASPECT_RATIO` 和 `VOIP_OBJECT_FIT` 覆盖。其他显示参数通过 `VOIP_SCREEN_WIDTH`、`VOIP_SCREEN_HEIGHT`、`VOIP_VIDEO_RES_MODE`、`VOIP_CAMERA_ROTATION`、`VOIP_DOWN_VIDEO_ROTATION`、`VOIP_HOR_MIRROR` 和 `VOIP_VERT_MIRROR` 配置。`VOIP_DOWN_VIDEO_ROTATION` 默认为 `0`，此时不上传。`1` 输出正向画面，`2` 保留旋转画面。[微信 VoIP 设备接入](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-voip.md#设备侧前提)
 
-实时查看（H5）画布呈现字段通过 `STREAM_ASPECT_RATIO`（正数或 `宽:高`，宽高 1–9999）、`STREAM_OBJECT_FIT`（`fill/contain/cover`）、`STREAM_CAMERA_ROTATION`（`0/90/180/270`）、`STREAM_HOR_MIRROR` 和 `STREAM_VERT_MIRROR`（`true/false`）环境变量配置；均未设置时不上传，H5 使用 16:9 + contain 默认值。含义见 [H5 实时查看与按住说话](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-h5-live.md)。
+实时查看（H5）画布呈现字段通过 `STREAM_ASPECT_RATIO`（正数或 `宽:高`，宽高 1–9999）、`STREAM_OBJECT_FIT`（`fill/contain/cover`）、`STREAM_CAMERA_ROTATION`（`0/90/180/270`）、`STREAM_HOR_MIRROR` 和 `STREAM_VERT_MIRROR`（`true/false`）环境变量配置；均未设置时不上传，H5 使用 16:9 + contain 默认值。使用非 16:9 自定义视频素材（如 `../assets/video_192x192.h264`）时请显式设置 `STREAM_ASPECT_RATIO`（例如 `STREAM_ASPECT_RATIO=1:1`），避免 H5 播放器按默认 16:9 拉伸画面。含义见 [H5 实时查看与按住说话](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-h5-live.md)。
 
 使用 MJPEG 下行并将画面完整缩小到设备屏幕范围：
 
@@ -156,7 +156,7 @@ VOIP_SCREEN_WIDTH=640 VOIP_SCREEN_HEIGHT=480 VOIP_VIDEO_RES_MODE=fit_screen \
 - `aicall`：发起 AI 对话。
 - `accept`、`reject [reason]`、`cancel`、`hangup`：处理当前来电或会话。
 - `ct list|pending|add|accept|reject|del|remark`：查询和维护联系人。
-- `room`、`help`、`exit`；常用缩写为 `w/a/r/h/e`。
+- `room`、`help`、`exit`/`quit`；常用缩写为 `w/a/r/h/e`。
 
 `call` 和 `wxcall` 未指定通话类型时，有上行视频文件则默认为 `video`，否则为 `audio`。显式选择 `video` 时必须已配置视频文件。
 
@@ -167,12 +167,13 @@ main.c
   ├─ DeviceAdapterV1         Linux 默认适配或产品适配（十项 TODO 边界）
   ├─ device_flow             HTTP、设备签名、临时/正式 MQTT、消息路由
   ├─ SessionArbiter          待接记录、唯一会话所有者、代次号和超时
-  ├─ SessionCoordinator      STREAM / VOIP / AI / CALL 的停止、启动和恢复
+  ├─ SessionCoordinator      STREAM / VOIP / AI / CALL / ROOM 的停止、启动和恢复
   ├─ tirtc_runtime           进程级 SDK 生命周期、统一回调和连接代次
   ├─ tirtc_stream            H5 实时流
   ├─ tirtc_voip              微信 VoIP
   ├─ tirtc_ai                AI 对话
-  └─ tirtc_call/call_session 设备 P2P 通话
+  ├─ tirtc_call/call_session 设备 P2P 通话
+  └─ tirtc_room              多人对讲
 ```
 
 默认会话策略：

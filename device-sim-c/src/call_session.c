@@ -77,6 +77,8 @@ static int _http_get(const char *url, const char *bearer,
 #ifdef DEVICE_SIM_TESTING
 static int (*http_post_test_hook)(const char *, const char *, const char *,
                                   char *, size_t, long *);
+static int (*http_put_test_hook)(const char *, const char *, const char *,
+                                 char *, size_t, long *);
 #endif
 
 static int _http_post(const char *url, const char *bearer,
@@ -123,6 +125,10 @@ static int _http_post(const char *url, const char *bearer,
 static int _http_put(const char *url, const char *bearer,
                      const char *json_body,
                      char *body_buf, size_t body_cap, long *http_code) {
+#ifdef DEVICE_SIM_TESTING
+    if (http_put_test_hook)
+        return http_put_test_hook(url, bearer, json_body, body_buf, body_cap, http_code);
+#endif
     CURL *curl = curl_easy_init();
     if (!curl) return -1;
 
@@ -1256,7 +1262,7 @@ void call_session_dispatch(CallState *cs, const char *line) {
     char cmd[32] = "", arg1[256] = "", arg2[256] = "", rest[512] = "";
     sscanf(line, "%31s %255s %255s %511[^\n]", cmd, arg1, arg2, rest);
 
-    if (strcmp(cmd, "exit") == 0) {
+    if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0) {
         LOG_I("正在退出…");
         pthread_mutex_lock(&cs->lock);
         if (cs->active) {
@@ -1323,14 +1329,16 @@ void call_session_dispatch(CallState *cs, const char *line) {
     } else if (strcmp(cmd, "remark") == 0 && arg1[0]) {
         const char *peer = _resolve_peer(cs, arg1);
         if (peer) {
-            const char *rm;
-            if (rest[0]) {
-                rm = rest;
-                while (*rm == ' ') rm++;
-            } else {
-                rm = arg2[0] ? arg2 : "";
-            }
-            call_session_do_remark(cs, peer, rm);
+            const char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            while (*p == ' ' || *p == '\t') p++;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            while (*p == ' ' || *p == '\t') p++;
+            char rm_buf[768];
+            STR_COPY(rm_buf, p);
+            rm_buf[strcspn(rm_buf, "\r\n")] = '\0';
+            call_session_do_remark(cs, peer, rm_buf);
         }
     } else if (strcmp(cmd, "ct") == 0) {
         if (strcmp(arg1, "list") == 0)

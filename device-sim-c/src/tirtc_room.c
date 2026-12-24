@@ -696,9 +696,16 @@ static void *control_worker(void *ctx) {
             for (int i = 0; i < retry * 10; i++) {
                 pthread_mutex_lock(&r->lock);
                 closed = r->closed;
+                int wakeup = r->wake;
+                pthread_mutex_lock(&r->queue_lock);
+                int has_queued = r->count > 0;
+                pthread_mutex_unlock(&r->queue_lock);
                 pthread_mutex_unlock(&r->lock);
-                if (closed)
+                if (closed || wakeup || has_queued) {
+                    if (wakeup || has_queued)
+                        next_sync = 0;
                     break;
+                }
                 sleep_ms(100);
             }
         } else {

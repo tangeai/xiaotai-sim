@@ -17,6 +17,8 @@
 #include <time.h>
 #include <unistd.h>
 
+static int s_stdin_eof = 0;
+
 static int64_t _linux_monotonic_ms(void *context) {
     (void)context;
     struct timespec ts;
@@ -172,6 +174,8 @@ static int _linux_media_open(void *context,
         free(source);
         return -1;
     }
+    if (config->business == DEVICE_BUSINESS_AI)
+        source->loop_audio = 0;
     *handle_out = source;
     return 0;
 }
@@ -225,10 +229,15 @@ static void _linux_media_close(void *context, void *handle) {
 static int _linux_poll_action(void *context, DeviceProductAction *action,
                               int timeout_ms) {
     (void)context;
+    if (timeout_ms < 0) timeout_ms = 0;
+    if (s_stdin_eof) {
+        if (timeout_ms > 0)
+            device_platform_sleep_ms((uint32_t)timeout_ms);
+        return 0;
+    }
     fd_set descriptors;
     FD_ZERO(&descriptors);
     FD_SET(STDIN_FILENO, &descriptors);
-    if (timeout_ms < 0) timeout_ms = 0;
     struct timeval timeout = {
         .tv_sec = timeout_ms / 1000,
         .tv_usec = (timeout_ms % 1000) * 1000,
@@ -237,8 +246,15 @@ static int _linux_poll_action(void *context, DeviceProductAction *action,
                           &timeout);
     if (selected < 0) return errno == EINTR ? 0 : -1;
     if (selected == 0) return 0;
-    if (!fgets(action->raw_command, sizeof(action->raw_command), stdin))
-        return feof(stdin) ? 0 : -1;
+    if (!fgets(action->raw_command, sizeof(action->raw_command), stdin)) {
+        if (feof(stdin)) {
+            s_stdin_eof = 1;
+            if (timeout_ms > 0)
+                device_platform_sleep_ms((uint32_t)timeout_ms);
+            return 0;
+        }
+        return -1;
+    }
     action->raw_command[strcspn(action->raw_command, "\r\n")] = '\0';
     if (!action->raw_command[0]) return 0;
     action->type = DEVICE_ACTION_RAW_COMMAND;
@@ -279,6 +295,7 @@ static int _linux_allow_insecure(void *context) {
 
 int linux_device_adapter_build(DeviceAdapterV1 *adapter) {
     if (!adapter) return -1;
+    s_stdin_eof = 0;
     memset(adapter, 0, sizeof(*adapter));
     adapter->abi_version = DEVICE_ADAPTER_ABI_V1;
     adapter->struct_size = sizeof(*adapter);
