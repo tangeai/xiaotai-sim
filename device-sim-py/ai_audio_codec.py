@@ -200,6 +200,26 @@ class AudioCodec:
         return bytes(output)
 
 
+def is_opus_encode_available() -> bool:
+    """Return True when the native libopus 16 kHz encoder can be created."""
+    try:
+        with AudioCodec("opus_16khz", encode=True):
+            return True
+    except (ImportError, OSError, RuntimeError, AttributeError, ValueError):
+        return False
+
+
+def resolve_default_ai_up_audio_format(*, with_mic: bool, explicit_format: str | None,
+                                       up_audio_format: str) -> str:
+    """Prefer opus_16khz for hardware AI uplink when unset and libopus is available."""
+    if explicit_format:
+        return explicit_format
+    if with_mic and is_opus_encode_available():
+        from media_formats import DEFAULT_AI_HW_UP_AUDIO_FORMAT
+        return DEFAULT_AI_HW_UP_AUDIO_FORMAT
+    return up_audio_format
+
+
 def validate_live_codecs(up, down):
     """Fail before connecting; load only the two requested codec directions."""
     with ExitStack() as stack:

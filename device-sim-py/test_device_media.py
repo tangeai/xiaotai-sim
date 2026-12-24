@@ -92,6 +92,7 @@ class DeviceMediaTests(unittest.TestCase):
         self.assertEqual(profiles["voip"]["up_video_mt"], "h264")
         self.assertEqual(profiles["voip"]["down_video_mt"], "mjpeg")
         self.assertEqual(profiles["stream"]["down_audio_mt"], ["alaw"])
+        self.assertEqual(profiles["stream"]["audio_rate"], 16000)
         self.assertEqual(profiles["call"]["down_audio_mt"], ["opus"])
         self.assertEqual(profiles["call"]["up_video_mt"], ["h265"])
         self.assertEqual(profiles["call"]["down_video_mt"], ["mjpeg"])
@@ -136,6 +137,7 @@ class DeviceMediaTests(unittest.TestCase):
         runtime = _runtime_with_video("camera://0")
         stream = runtime.profiles()["stream"]
         self.assertAlmostEqual(stream["aspect_ratio"], 16 / 9)
+        self.assertEqual(stream["audio_rate"], 8000)
         self.assertNotIn("object_fit", stream)
 
         with patch.dict(os.environ, {"STREAM_ASPECT_RATIO": "4:3", "STREAM_OBJECT_FIT": "contain"}):

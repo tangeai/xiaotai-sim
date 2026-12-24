@@ -332,6 +332,36 @@ class PeripheralAudioEnumerationTests(unittest.TestCase):
         self.assertIsNone(desktop_sound._resolve_playback_device(None))
         self.assertEqual(desktop_sound._resolve_playback_device(4), 4)
 
+    def test_open_streams_pass_kind_when_device_is_none_on_native_rate_fallback(self):
+        queried = []
+
+        def strict_query_devices(device=None, kind=None):
+            queried.append((device, kind))
+            if device is None and kind is None:
+                raise TypeError("sounddevice.query_devices(None) returns DeviceList, not dict")
+            return {"default_samplerate": 48000.0}
+
+        def fail_8k_allow_48k(**kwargs):
+            if kwargs["samplerate"] == 8000:
+                raise _FakePortAudioError("8kHz unsupported")
+            return _FakeInputStream(**kwargs)
+
+        fake_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawInputStream=fail_8k_allow_48k,
+            RawOutputStream=fail_8k_allow_48k,
+            query_devices=strict_query_devices,
+            default=types.SimpleNamespace(device=(None, None)),
+        )
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            in_stream, in_rate = audio_device.open_input_stream(None, target_rate=8000)
+            out_stream, out_rate = audio_device.open_output_stream(None, target_rate=8000)
+        self.assertEqual((in_rate, out_rate), (48000, 48000))
+        self.assertIsNotNone(in_stream)
+        self.assertIsNotNone(out_stream)
+        self.assertEqual(queried, [(None, "input"), (None, "output")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,15 +73,18 @@ class TiRtcRuntime:
         )
         self._sdk_callbacks: TIRTCCALLBACKS | None = None
         self._sdk_log_callback = None
-        self._log_level = 10
+        self._log_level = 20
         self.sdk_log_level = 3
 
     def set_log_level(self, level: str) -> None:
         self._log_level = {
             "debug": 10, "info": 20, "warn": 30, "error": 40, "off": 100
-        }.get(level.lower(), 10)
+        }.get(level.lower(), 20)
 
     def set_sdk_log_level(self, level: int) -> None:
+        if level > 3 and self._initialized and self._sdk_log_callback is None:
+            self._sdk_log_callback = sdk.LogCB(self._on_sdk_log)
+            sdk.TiRtcLogSetCallback(self._sdk_log_callback)
         sdk.TiRtcLogSetLevel(level)
         self.sdk_log_level = level
 
@@ -137,7 +140,7 @@ class TiRtcRuntime:
             guard.start()
         self._sdk_log_work.start()
         try:
-            send_buffer = ctypes.c_uint32(1024 * 1024)
+            send_buffer = ctypes.c_uint32(sdk.TIRTC_MAX_SEND_BUFFER_BYTES)
             self._check(
                 "TiRtcSetOption(MAX_SEND_BUFFER)",
                 sdk.TiRtcSetOption(
@@ -153,8 +156,6 @@ class TiRtcRuntime:
             sdk.disable_file_logging()
             self.set_sdk_log_level(3)
             if self._log_level <= 10:
-                self._sdk_log_callback = sdk.LogCB(self._on_sdk_log)
-                sdk.TiRtcLogSetCallback(self._sdk_log_callback)
                 self.set_sdk_log_level(8)
 
             max_connections = ctypes.c_int(

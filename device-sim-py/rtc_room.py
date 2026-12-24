@@ -550,7 +550,13 @@ class RoomSession:
             raise RoomError(40400, '房间连接已关闭，正在同步')
 
     def _media_loop(self):
-        while not self.closed.wait(.005):
+        hw_streaming = False
+        while True:
+            if hw_streaming:
+                if self.closed.is_set():
+                    break
+            elif self.closed.wait(.005):
+                break
             stage = "准备"
             try:
                 with self.lock:
@@ -558,20 +564,32 @@ class RoomSession:
                     joined, pressed = self.state == 'joined', self.ptt
                     reader = self.reader
                 payload, duration = None, 20
+                from_hardware = False
                 with self.audio_lock:
                     if self.hardware:
                         if joined:
                             stage = "打开扬声器"
                             self.hardware.open_speaker()
-                        if joined and pressed and time.monotonic() >= self.next_audio:
+                        if joined and pressed:
                             stage = "麦克风采集/编码"
-                            payload, duration = self.hardware.capture()
-                        elif not joined or not pressed:
+                            captured = self.hardware.capture()
+                            if captured is not None:
+                                payload, duration = captured
+                                from_hardware = True
+                        else:
                             self.hardware.release_mic()
-                    elif joined and pressed and reader and time.monotonic() >= self.next_audio:
-                        packet = reader.next_packet()
-                        if packet:
-                            payload, duration = packet.payload, packet.duration_ms
+                    elif joined and pressed and reader:
+                        now = time.monotonic()
+                        if now >= self.next_audio:
+                            packet = reader.next_packet()
+                            if packet:
+                                payload, duration = packet.payload, packet.duration_ms
+                                if self.next_audio <= 0 or now - self.next_audio > 0.2:
+                                    self.next_audio = now + duration / 1000
+                                else:
+                                    self.next_audio += duration / 1000
+                    elif not pressed:
+                        self.next_audio = 0
                     for _ in range(16):
                         try:
                             gen, handle, media, flags, audio = self.audio_queue.get_nowait()
@@ -583,6 +601,7 @@ class RoomSession:
                                 self.hardware.play(media, flags, audio)
                             else:
                                 self.on_audio(media, flags, audio)
+                hw_streaming = from_hardware
                 if payload:
                     spec = AUDIO_FORMATS[self.config.up_audio_format]
                     frame = sdk.TIRTCFRAMEINFO()
@@ -596,6 +615,7 @@ class RoomSession:
                     data = ctypes.create_string_buffer(payload)
                     with self.lock:
                         if generation != self.generation or conn != self.conn or not self.ptt:
+                            hw_streaming = False
                             continue
                         stage = "SDK发送音频"
                         rc = sdk.TiRtcSendAudioStream(conn, ctypes.byref(frame), data)
@@ -606,7 +626,6 @@ class RoomSession:
                             self.audio_sent += 1
                         if rc in sdk.CONN_FATAL_ERRORS:
                             self._enqueue(('connection_error', generation, conn))
-                    self.next_audio = time.monotonic() + duration/1000
                 now = time.monotonic()
                 if self.diagnostics and joined and now >= self.next_audio_diagnostic:
                     self.next_audio_diagnostic = now + 2
@@ -615,6 +634,7 @@ class RoomSession:
                           f'接收={self.audio_received} 格式拒绝={self.audio_rejected} 队列丢弃={self.audio_dropped} '
                           f'最后接收(stream,media,flags,bytes)={self.last_audio_format}', flush=True)
             except Exception as exc:
+                hw_streaming = False
                 if time.monotonic() >= self.next_media_error:
                     self.next_media_error = time.monotonic() + 2
                     print(f'[room-audio] 阶段={stage} 失败 type={type(exc).__name__}，已停止发言', flush=True)

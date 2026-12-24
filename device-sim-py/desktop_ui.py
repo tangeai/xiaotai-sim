@@ -52,6 +52,8 @@ ASSETS = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) 
 APP_ICON = ASSETS / "app-icon.png"
 
 ANSI = re.compile(r"\x1b\]8;;.*?\x1b\\|\x1b\[[0-9;]*[A-Za-z]")
+UI_LOG_MAX_LINES = 500
+UI_LOG_REFRESH_INTERVAL_MS = 150
 SESSIONS = {"ai": "AI 对话", "voip": "微信通话", "call": "设备通话",
             "room": "多人对讲", "recognition": "声音识别"}
 VOIP_UPLINK_CODECS = ("h264", "mjpeg")
@@ -221,7 +223,7 @@ class DeviceController(QObject):
                            luaFrame="", luaError="",
                            callRole="", callConnected=False, aiState=0,
                            deviceContacts=[])
-        self._logs = deque(maxlen=4000)
+        self._logs = deque(maxlen=UI_LOG_MAX_LINES)
         self._full_log = None
         self._log_open_attempted = False
         self._log_path = None
@@ -261,7 +263,7 @@ class DeviceController(QObject):
             on_refresh_contacts=self.luaRefreshContacts,
             parent=self,
         )
-        self._log_timer = QTimer(self, singleShot=True, interval=50)
+        self._log_timer = QTimer(self, singleShot=True, interval=UI_LOG_REFRESH_INTERVAL_MS)
         self._log_timer.timeout.connect(self.logChanged.emit)
         self._stop_timer = QTimer(self, singleShot=True, interval=5000)
         self._stop_timer.timeout.connect(self._process.kill)

@@ -383,6 +383,53 @@ class RtcCallMediaTests(unittest.TestCase):
         self.assertEqual(sent_payloads[0][:80], sent_payloads[0][80:])
         self.assertNotEqual(sent_payloads[0][80:], b"\xd5" * 80)
 
+    def test_video_only_worker_backs_off_and_recovers_with_keyframe_after_busy(self):
+        rtc_call_media._send_video_path = "video.h264"
+        rtc_call_media._send_video_fmt = "h264"
+        rtc_call_media.set_hconn(0x1234)
+        rtc_call_media.prepare_session(True)
+        rtc_call_media.subscribe_video(rtc_call_media.VIDEO_STREAM_ID)
+
+        now_ms = [0]
+        force_keys = []
+        buffer_used = [rtc_call_media.sdk.TIRTC_MAX_SEND_BUFFER_BYTES]
+
+        class _FakeReader:
+            fps = 30
+
+            def next_frame(self, force_key=False):
+                force_keys.append((now_ms[0], force_key))
+                if len(force_keys) >= 3:
+                    rtc_call_media._stream_stop.set()
+                return b"\x00\x00\x00\x01\x65", force_key
+
+            def close(self):
+                pass
+
+        def sleep(seconds):
+            now_ms[0] += max(100, int(seconds * 1000))
+            if now_ms[0] >= 350:
+                buffer_used[0] = 0
+
+        send_results = [rtc_call_media.TIRTC_E_BUSY, 100, 100]
+
+        def send_video(_hconn, _fi, _buf):
+            return send_results.pop(0) if send_results else 100
+
+        with mock.patch.object(rtc_call_media, "open_video_source", return_value=_FakeReader()), \
+                mock.patch.object(rtc_call_media, "_now_ms", side_effect=lambda: now_ms[0]), \
+                mock.patch.object(rtc_call_media.time, "sleep", side_effect=sleep), \
+                mock.patch.object(rtc_call_media.sdk, "TiRtcGetSendBufferUsed",
+                                  side_effect=lambda _h: buffer_used[0]), \
+                mock.patch.object(rtc_call_media.sdk, "TiRtcSendVideoStream",
+                                  side_effect=send_video):
+            rtc_call_media._video_only_worker()
+
+        # Frame 1: initial keyframe -> BUSY; P-frames skipped during backoff + full buffer;
+        # Frame 2 (after >=250ms & drained buffer): force_key=True recovers; Frame 3: P-frame.
+        self.assertEqual([fk for _, fk in force_keys], [True, True, False])
+        self.assertGreaterEqual(force_keys[1][0], 250)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -403,3 +403,37 @@ class RoomSessionTests(unittest.TestCase):
                 worker.join(2)
             self.assertFalse(worker.is_alive())
             send.assert_not_called()
+
+    def test_hardware_ptt_streams_on_mic_clock_without_poll_wait_or_next_audio_drift(self):
+        self.joined()
+        self.room.ptt = True
+        self.room.next_audio = 999999.0  # Hardware path must ignore software next_audio pacing.
+        captures = 0
+
+        def capture():
+            nonlocal captures
+            captures += 1
+            if captures >= 4:
+                self.room.closed.set()
+            return b'\xd5' * 160, 20
+
+        self.room.hardware = mock.Mock()
+        self.room.hardware.capture.side_effect = capture
+        wait_calls = 0
+        real_wait = self.room.closed.wait
+
+        def tracking_wait(timeout=None):
+            nonlocal wait_calls
+            wait_calls += 1
+            return real_wait(0)
+
+        with mock.patch.object(self.room.closed, 'wait', side_effect=tracking_wait), \
+                mock.patch.object(rtc_room.sdk, 'TiRtcSendAudioStream', return_value=160) as send:
+            self.room._media_loop()
+
+        self.assertEqual(captures, 4)
+        self.assertEqual(send.call_count, 4)
+        # Only the initial entry before hardware streaming starts may poll wait(.005);
+        # consecutive hardware PTT frames never sleep 5ms between captures.
+        self.assertEqual(wait_calls, 1)
+        self.assertEqual(self.room.next_audio, 999999.0)

@@ -1026,6 +1026,292 @@ class SdkLifecycleTests(unittest.TestCase):
             rtc_call._session_state = old_state
             rtc_call._active_hconn = old_hconn
 
+    def test_file_media_source_reports_dynamic_video_fps(self):
+        from pathlib import Path
+        import media_source
+
+        assets = Path(__file__).resolve().parent.parent / "assets"
+        audio_path = str(assets / "audio.g711a")
+        video_path = str(assets / "video.h264")
+
+        file_src = media_source.FileMediaSource(video_path, audio_path)
+        try:
+            self.assertAlmostEqual(file_src.video_fps(), 15.0)
+        finally:
+            file_src.close()
+
+        fake_camera = mock.Mock(fps=25)
+        with mock.patch.object(media_source, "open_video_source", return_value=fake_camera):
+            cam_src = media_source.FileMediaSource("camera://0", audio_path)
+            try:
+                self.assertEqual(cam_src.video_fps(), 25.0)
+            finally:
+                cam_src.close()
+
+    def test_stream_worker_uses_dynamic_video_frame_interval_and_caps_catchup_burst(self):
+        old_connections = rtc_stream._connections.copy()
+        old_stop_requested = rtc_stream._stop_event.is_set()
+        old_key_requested = rtc_stream._force_key_frame.is_set()
+        source = mock.Mock(live_video=True, live_audio=False)
+        source.has_video.return_value = True
+        source.video_fps.return_value = 25.0
+        source.next_audio_packet.return_value = (b"audio", 40.0)
+        source.get_audio_format.return_value = mock.Mock(media=1, flags=0)
+        source.next_video.return_value = (b"frame", True)
+        source.get_video_format.return_value = mock.Mock(media=9)
+
+        now_ms = 0.0
+        sent_timestamps = []
+        stalled = False
+
+        def current_time():
+            return int(now_ms)
+
+        def sleep(seconds):
+            nonlocal now_ms
+            now_ms += seconds * 1000.0
+
+        def send_video(_hconn, fi_ptr, _data):
+            nonlocal now_ms, stalled
+            ts = fi_ptr._obj.ts
+            sent_timestamps.append(ts)
+            if len(sent_timestamps) == 3 and not stalled:
+                # Simulate a 500ms stall; next frame must realign to elapsed instead of bursting.
+                stalled = True
+                now_ms += 500.0
+            elif len(sent_timestamps) >= 5:
+                rtc_stream._stop_event.set()
+            return 0
+
+        rtc_stream._connections.clear()
+        rtc_stream._connections[0x101] = rtc_stream._StreamConnection(
+            pending=False, send_video_subscribed=True)
+        rtc_stream._stop_event.clear()
+        rtc_stream._force_key_frame.clear()
+        try:
+            with mock.patch.object(rtc_stream, "_now_ms", side_effect=current_time), \
+                    mock.patch.object(rtc_stream.time, "sleep", side_effect=sleep), \
+                    mock.patch.object(rtc_stream.sdk, "TiRtcSendVideoStream", side_effect=send_video):
+                rtc_stream._stream_worker(source)
+            # First three frames step cleanly by 40ms (25fps); after 500ms stall at t=80 -> 580,
+            # video_pts_ms realigns to 580 and then steps by 40ms to 620 (no burst of intermediate frames).
+            self.assertEqual(sent_timestamps, [0, 40, 80, 580, 620])
+        finally:
+            rtc_stream._connections.clear()
+            rtc_stream._connections.update(old_connections)
+            if old_stop_requested:
+                rtc_stream._stop_event.set()
+            else:
+                rtc_stream._stop_event.clear()
+            if old_key_requested:
+                rtc_stream._force_key_frame.set()
+            else:
+                rtc_stream._force_key_frame.clear()
+
+    def test_stream_worker_decouples_slow_live_audio_from_video_and_cleans_up_threads(self):
+        old_connections = rtc_stream._connections.copy()
+        old_stop_requested = rtc_stream._stop_event.is_set()
+        old_key_requested = rtc_stream._force_key_frame.is_set()
+        audio_entered = threading.Event()
+        release_audio = threading.Event()
+        audio_sent = threading.Event()
+        video_during_audio_block = 0
+
+        source = mock.Mock(live_video=True, live_audio=True)
+        source.has_video.return_value = True
+        source.video_fps.return_value = 25.0
+        source.get_audio_format.return_value = mock.Mock(media=1, flags=0)
+        source.get_video_format.return_value = mock.Mock(media=9)
+        source.next_video.side_effect = lambda force_key=False: (b"video", force_key)
+
+        def slow_audio():
+            audio_entered.set()
+            release_audio.wait(2.0)
+            return b"audio", 20.0
+
+        source.next_audio_packet.side_effect = slow_audio
+
+        def send_video(_hconn, _fi, _data):
+            nonlocal video_during_audio_block
+            if audio_entered.is_set() and not release_audio.is_set():
+                video_during_audio_block += 1
+                if video_during_audio_block >= 4:
+                    release_audio.set()
+            return 0
+
+        def send_audio(_hconn, _fi, _data):
+            audio_sent.set()
+            rtc_stream._stop_event.set()
+            return 0
+
+        rtc_stream._connections.clear()
+        rtc_stream._connections[0x101] = rtc_stream._StreamConnection(
+            pending=False, send_audio_subscribed=True, send_video_subscribed=True)
+        rtc_stream._stop_event.clear()
+        rtc_stream._force_key_frame.clear()
+        try:
+            with mock.patch.object(rtc_stream.sdk, "TiRtcSendVideoStream", side_effect=send_video), \
+                    mock.patch.object(rtc_stream.sdk, "TiRtcSendAudioStream", side_effect=send_audio):
+                timer = threading.Timer(3.0, lambda: (release_audio.set(), rtc_stream._stop_event.set()))
+                timer.start()
+                try:
+                    rtc_stream._stream_worker(source)
+                finally:
+                    timer.cancel()
+
+            self.assertTrue(audio_entered.is_set())
+            self.assertGreaterEqual(video_during_audio_block, 4)
+            self.assertTrue(audio_sent.is_set())
+            source.close.assert_called_once_with()
+            leaked = [t for t in threading.enumerate() if t.name == "tirtc-stream-audio" and t.is_alive()]
+            self.assertEqual(leaked, [])
+        finally:
+            release_audio.set()
+            rtc_stream._connections.clear()
+            rtc_stream._connections.update(old_connections)
+            if old_stop_requested:
+                rtc_stream._stop_event.set()
+            else:
+                rtc_stream._stop_event.clear()
+            if old_key_requested:
+                rtc_stream._force_key_frame.set()
+            else:
+                rtc_stream._force_key_frame.clear()
+
+    def test_stream_busy_waits_for_backoff_and_send_buffer_drain_before_keyframe(self):
+        old_connections = rtc_stream._connections.copy()
+        old_stop_requested = rtc_stream._stop_event.is_set()
+        old_key_requested = rtc_stream._force_key_frame.is_set()
+        source = mock.Mock(live_video=True, live_audio=False)
+        source.has_video.return_value = True
+        source.video_fps.return_value = 30.0
+        source.next_audio_packet.return_value = (b"audio", 40.0)
+        source.get_audio_format.return_value = mock.Mock(media=1, flags=0)
+        source.get_video_format.return_value = mock.Mock(media=66)
+        force_key_history = []
+        now_ms = [0]
+        buffer_used = [rtc_stream.sdk.TIRTC_MAX_SEND_BUFFER_BYTES]
+
+        def current_time():
+            return now_ms[0]
+
+        def sleep(seconds):
+            now_ms[0] += int(round(seconds * 1000.0))
+
+        def next_video(force_key=False):
+            force_key_history.append((now_ms[0], force_key))
+            if len(force_key_history) == 2:
+                # Advance past 250ms backoff, while buffer is still >= 50%.
+                now_ms[0] = 300
+            elif len(force_key_history) == 3:
+                # Buffer drains below 50% -> next frame must request a keyframe.
+                buffer_used[0] = rtc_stream.sdk.TIRTC_MAX_SEND_BUFFER_BYTES // 4
+                now_ms[0] = 340
+            elif len(force_key_history) >= 5:
+                rtc_stream._stop_event.set()
+            return b"frame", force_key
+
+        send_calls = []
+
+        def send_video(_hconn, fi_ptr, _data):
+            is_key = bool(fi_ptr._obj.flags & rtc_stream.TIRTC_FRAME_FLAG_KEY_FRAME)
+            send_calls.append((now_ms[0], is_key))
+            if len(send_calls) == 1:
+                now_ms[0] = 100  # Frame 1 -> BUSY at t=0; next frame at t=100 (< 250ms backoff)
+                return rtc_stream.TIRTC_E_BUSY
+            return 100
+
+        source.next_video.side_effect = next_video
+        rtc_stream._connections.clear()
+        rtc_stream._connections[0x101] = rtc_stream._StreamConnection(
+            pending=False, send_video_subscribed=True)
+        rtc_stream._stop_event.clear()
+        rtc_stream._force_key_frame.clear()
+        try:
+            with mock.patch.object(rtc_stream, "_now_ms", side_effect=current_time), \
+                    mock.patch.object(rtc_stream.time, "sleep", side_effect=sleep), \
+                    mock.patch.object(rtc_stream.sdk, "TiRtcGetSendBufferUsed",
+                                      side_effect=lambda _h: buffer_used[0]), \
+                    mock.patch.object(rtc_stream.sdk, "TiRtcSendVideoStream",
+                                      side_effect=send_video):
+                rtc_stream._stream_worker(source)
+            # Frame 1: initial keyframe -> BUSY
+            # Frame 2 (t=100ms < 250ms): no immediate IDR
+            # Frame 3 (t=300ms >= 250ms, buffer=100%): still no IDR
+            # Frame 4 (t=340ms >= 250ms, buffer=25%): requests keyframe and recovers!
+            # Frame 5: normal P-frame
+            self.assertEqual([fk for _, fk in force_key_history], [True, False, False, True, False])
+            self.assertFalse(rtc_stream._connections[0x101].video_waiting_for_key_frame)
+        finally:
+            rtc_stream._connections.clear()
+            rtc_stream._connections.update(old_connections)
+            if old_stop_requested:
+                rtc_stream._stop_event.set()
+            else:
+                rtc_stream._stop_event.clear()
+            if old_key_requested:
+                rtc_stream._force_key_frame.set()
+            else:
+                rtc_stream._force_key_frame.clear()
+
+    def test_stream_live_audio_worker_has_no_software_sleep_and_recovers_from_transient_error(self):
+        old_connections = rtc_stream._connections.copy()
+        old_stop_requested = rtc_stream._stop_event.is_set()
+        old_key_requested = rtc_stream._force_key_frame.is_set()
+        source = mock.Mock(live_video=True, live_audio=True)
+        source.has_video.return_value = True
+        source.video_fps.return_value = 30.0
+        source.get_audio_format.return_value = mock.Mock(media=1, flags=0)
+        source.get_video_format.return_value = mock.Mock(media=66)
+        source.next_video.side_effect = lambda force_key=False: (time.sleep(0.01), (b"v", force_key))[1]
+
+        calls = 0
+        sent_audio_ts = []
+
+        def flaky_audio():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("transient mic hiccup")
+            return b"audio", 20.0
+
+        source.next_audio_packet.side_effect = flaky_audio
+
+        def send_audio(_hconn, fi_ptr, _data):
+            sent_audio_ts.append(fi_ptr._obj.ts)
+            if len(sent_audio_ts) >= 3:
+                rtc_stream._stop_event.set()
+            return 0
+
+        rtc_stream._connections.clear()
+        rtc_stream._connections[0x101] = rtc_stream._StreamConnection(
+            pending=False, send_audio_subscribed=True, send_video_subscribed=True)
+        rtc_stream._stop_event.clear()
+        rtc_stream._force_key_frame.clear()
+        try:
+            with mock.patch.object(rtc_stream.sdk, "TiRtcSendVideoStream", return_value=0), \
+                    mock.patch.object(rtc_stream.sdk, "TiRtcSendAudioStream", side_effect=send_audio), \
+                    mock.patch.object(rtc_stream, "_err") as log_err:
+                t0 = time.monotonic()
+                rtc_stream._stream_worker(source)
+                elapsed = time.monotonic() - t0
+            self.assertEqual(len(sent_audio_ts), 3)
+            self.assertEqual(sent_audio_ts, sorted(sent_audio_ts))
+            self.assertTrue(any("transient mic hiccup" in str(c) for c in log_err.call_args_list))
+            # Even with 1 transient retry (50ms), live audio had no wall-clock sleep pacing.
+            self.assertLess(elapsed, 0.5)
+        finally:
+            rtc_stream._connections.clear()
+            rtc_stream._connections.update(old_connections)
+            if old_stop_requested:
+                rtc_stream._stop_event.set()
+            else:
+                rtc_stream._stop_event.clear()
+            if old_key_requested:
+                rtc_stream._force_key_frame.set()
+            else:
+                rtc_stream._force_key_frame.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

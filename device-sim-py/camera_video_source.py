@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections import deque
 from fractions import Fraction
+import io
 import math
 import os
+import select
 import shutil
 import subprocess
 from typing import NamedTuple
@@ -20,15 +22,26 @@ from media_file_reader import VideoFileReader
 CAMERA_URI_PREFIX = "camera://"
 CAMERA_WIDTH = 1280
 CAMERA_HEIGHT = 720
-CAMERA_FPS = 15
-CAMERA_BIT_RATE = 2_000_000
-CAMERA_FIRST_FRAME_TIMEOUT_SEC = 5.0
+CAMERA_FPS = 30
+WECHAT_CAMERA_FPS = 15
+CAMERA_BIT_RATE = 1_200_000
+CAMERA_MAX_BIT_RATE = 1_500_000
+CAMERA_VBV_BUF_SIZE = 1_000_000
+CAMERA_FIRST_FRAME_TIMEOUT_SEC = 6.0
+_MACOS_FALLBACK_FIRST_FRAME_TIMEOUT_SEC = 1.1
+_MACOS_LOW_LATENCY_INPUT_ARGS = (
+    "-fflags", "nobuffer",
+    "-flags", "low_delay",
+    "-probesize", "32768",
+    "-analyzeduration", "0",
+)
 
 
 class CameraProfile(NamedTuple):
     width: int
     height: int
     bitrate: int
+    fps: int = CAMERA_FPS
 
     def frame_size(self, rotation: int = 0) -> tuple[int, int]:
         if rotation in (90, 270):
@@ -36,13 +49,70 @@ class CameraProfile(NamedTuple):
         return self.width, self.height
 
 
-DEFAULT_CAMERA = CameraProfile(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_BIT_RATE)
-WECHAT_CAMERA = CameraProfile(320, 240, 200_000)
+DEFAULT_CAMERA = CameraProfile(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_BIT_RATE, CAMERA_FPS)
+WECHAT_CAMERA = CameraProfile(320, 240, 200_000, WECHAT_CAMERA_FPS)
 
 
-def macos_avfoundation_input_args(camera_index: int) -> list[str]:
-    """Return shared FFmpeg AVFoundation input arguments for a camera index."""
-    return ["-f", "avfoundation", "-framerate", "30", "-i", f"{camera_index}:none"]
+def _macos_preferred_capture_size(profile: CameraProfile | None = None) -> str:
+    """Choose a standard AVFoundation capture resolution suited to the profile."""
+    if profile is None:
+        return f"{CAMERA_WIDTH}x{CAMERA_HEIGHT}"
+    if profile.width >= 1280 and profile.height >= 720:
+        return f"{profile.width}x{profile.height}"
+    if profile.width >= 640 and profile.height >= 480:
+        return f"{profile.width}x{profile.height}"
+    if profile.width * 9 < profile.height * 14:
+        return "640x480"
+    return f"{CAMERA_WIDTH}x{CAMERA_HEIGHT}"
+
+
+def macos_avfoundation_input_candidates(
+    camera_index: int,
+    *,
+    profile: CameraProfile | None = None,
+) -> list[list[str]]:
+    """Return ordered AVFoundation input option tiers from low-latency NV12 to default fallback."""
+    capture_size = _macos_preferred_capture_size(profile)
+    target = f"{camera_index}:none"
+    return [
+        [
+            *_MACOS_LOW_LATENCY_INPUT_ARGS,
+            "-f", "avfoundation",
+            "-pixel_format", "nv12",
+            "-video_size", capture_size,
+            "-framerate", "30",
+            "-i", target,
+        ],
+        [
+            *_MACOS_LOW_LATENCY_INPUT_ARGS,
+            "-f", "avfoundation",
+            "-pixel_format", "nv12",
+            "-framerate", "30",
+            "-i", target,
+        ],
+        [
+            *_MACOS_LOW_LATENCY_INPUT_ARGS,
+            "-f", "avfoundation",
+            "-pixel_format", "uyvy422",
+            "-video_size", f"{CAMERA_WIDTH}x{CAMERA_HEIGHT}",
+            "-framerate", "30",
+            "-i", target,
+        ],
+        [
+            *_MACOS_LOW_LATENCY_INPUT_ARGS,
+            "-f", "avfoundation",
+            "-i", target,
+        ],
+    ]
+
+
+def macos_avfoundation_input_args(
+    camera_index: int,
+    *,
+    profile: CameraProfile | None = None,
+) -> list[str]:
+    """Return preferred FFmpeg AVFoundation input arguments for a camera index."""
+    return macos_avfoundation_input_candidates(camera_index, profile=profile)[0]
 
 
 def capture_macos_camera_jpeg(camera_index: int, *, timeout: float = 10.0) -> bytes:
@@ -50,25 +120,41 @@ def capture_macos_camera_jpeg(camera_index: int, *, timeout: float = 10.0) -> by
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("macOS 摄像头拍照需要 FFmpeg，请先运行 brew install ffmpeg")
-    try:
-        proc = subprocess.run(
-            [
-                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-                *macos_avfoundation_input_args(camera_index),
-                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            check=False,
+    candidates = macos_avfoundation_input_candidates(camera_index)
+    deadline = time.monotonic() + timeout
+    last_detail = ""
+    for index, input_args in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"摄像头 {camera_index} 采集超时，请检查系统相机权限")
+        attempt_timeout = (
+            min(remaining, max(1.0, remaining / (len(candidates) - index)))
+            if index + 1 < len(candidates)
+            else remaining
         )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(f"摄像头 {camera_index} 采集超时，请检查系统相机权限") from None
-    if proc.returncode != 0 or not proc.stdout:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                    *input_args,
+                    "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=attempt_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            if index + 1 < len(candidates):
+                continue
+            raise RuntimeError(f"摄像头 {camera_index} 采集超时，请检查系统相机权限") from None
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
         detail = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"摄像头 {camera_index} 采集失败：{detail or '请检查相机权限'}")
-    return proc.stdout
+        if detail:
+            last_detail = detail
+    raise RuntimeError(f"摄像头 {camera_index} 采集失败：{last_detail or '请检查相机权限'}")
 
 
 def open_opencv_camera_capture(
@@ -101,59 +187,174 @@ def open_opencv_camera_capture(
             capture.set(cv2_module.CAP_PROP_FOURCC, fourcc(*"MJPG"))
         capture.set(cv2_module.CAP_PROP_FRAME_WIDTH, profile.width)
         capture.set(cv2_module.CAP_PROP_FRAME_HEIGHT, profile.height)
-        capture.set(cv2_module.CAP_PROP_FPS, CAMERA_FPS)
+        # Most Windows UVC cameras advertise 30fps / 15fps rather than PAL 25fps,
+        # so keep high-fps profiles on 30fps to avoid driver downgrade to 15fps.
+        capture_fps = 30 if 25 <= profile.fps < 30 else profile.fps
+        capture.set(cv2_module.CAP_PROP_FPS, capture_fps)
         buffer_size = getattr(cv2_module, "CAP_PROP_BUFFERSIZE", None)
         if buffer_size is not None:
             capture.set(buffer_size, 1)
     return capture
 
 
+def _read_exact(stream, size: int, *, deadline: float | None = None) -> bytes:
+    """Read exactly *size* bytes from a raw/buffered stream, returning b'' on EOF or timeout."""
+    if stream is None or size <= 0:
+        return b""
+    fd = None
+    if deadline is not None and sys.platform != "win32":
+        fileno = getattr(stream, "fileno", None)
+        if callable(fileno):
+            try:
+                candidate = fileno()
+                if isinstance(candidate, int) and candidate >= 0:
+                    fd = candidate
+            except Exception:
+                fd = None
+    buf = bytearray(size)
+    view = memoryview(buf)
+    received = 0
+    is_raw = isinstance(stream, io.RawIOBase)
+    while received < size:
+        if fd is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return b""
+            try:
+                ready, _, _ = select.select([fd], [], [], remaining)
+            except (OSError, ValueError):
+                return b""
+            if not ready:
+                return b""
+        if is_raw:
+            count = stream.readinto(view[received:])
+            if not count:
+                return b""
+            received += count
+        else:
+            chunk = stream.read(size - received)
+            if not chunk:
+                return b""
+            if received == 0 and len(chunk) == size:
+                return bytes(chunk)
+            end = received + len(chunk)
+            if end > size:
+                view[received:size] = chunk[:size - received]
+                return bytes(buf)
+            view[received:end] = chunk
+            received = end
+    return bytes(buf)
+
+
 class _MacCameraCapture:
-    """Read BGR frames from AVFoundation in a separate FFmpeg process."""
+    """Read YUV420p frames from AVFoundation in a separate FFmpeg process with ordered fallbacks."""
 
     def __init__(self, camera_index: int, profile: CameraProfile):
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise RuntimeError("macOS 摄像头需要 FFmpeg，请先运行 brew install ffmpeg")
+        self._ffmpeg = ffmpeg
+        self._camera_index = camera_index
+        self._profile = profile
         self.width, self.height = profile.width, profile.height
-        self.frame_bytes = self.width * self.height * 3
+        chroma_w = (self.width + 1) // 2
+        chroma_h = (self.height + 1) // 2
+        self.frame_bytes = self.width * self.height + 2 * chroma_w * chroma_h
         # Compute the fit in display pixels: dar includes the input sample aspect ratio.
         width, height = self.width, self.height
-        filters = (
-            f"fps={CAMERA_FPS},"
+        self._filters = (
+            f"fps={profile.fps},"
             f"scale=w='max(1,round(min({width},{height}*dar)))':"
             f"h='max(1,round(min({height},{width}/dar)))',"
-            f"format=bgr24,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+            f"format=yuv420p,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
         )
-        self.process = subprocess.Popen(
-            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning",
-             *macos_avfoundation_input_args(camera_index),
-             "-vf", filters,
-             "-pix_fmt", "bgr24", "-threads", "1", "-f", "rawvideo", "pipe:1"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        self._candidates = macos_avfoundation_input_candidates(camera_index, profile=profile)
+        self._candidate_index = 0
+        self._has_delivered_frame = False
+        self._interrupted = False
+        self._process_lock = threading.Lock()
+        self.process = self._spawn_candidate(0)
+
+    def _spawn_candidate(self, index: int):
+        return subprocess.Popen(
+            [
+                self._ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "warning",
+                *self._candidates[index],
+                "-vf", self._filters,
+                "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            bufsize=0,
         )
+
+    @staticmethod
+    def _close_process(process, *, force_kill: bool = False) -> None:
+        if process is None:
+            return
+        if process.poll() is None:
+            if force_kill:
+                process.kill()
+            else:
+                process.terminate()
+        try:
+            process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
 
     def read(self):
-        import numpy as np
-
-        data = self.process.stdout.read(self.frame_bytes)
-        if len(data) != self.frame_bytes:
-            raise RuntimeError("FFmpeg 摄像头采集已结束，请检查上方日志和系统相机权限")
-        return True, np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 3)
+        while True:
+            with self._process_lock:
+                process = self.process
+                interrupted = self._interrupted
+            if interrupted or process is None:
+                raise RuntimeError("FFmpeg 摄像头采集已结束，请检查上方日志和系统相机权限")
+            has_fallback = (
+                not self._has_delivered_frame
+                and self._candidate_index + 1 < len(self._candidates)
+            )
+            deadline = (
+                time.monotonic() + _MACOS_FALLBACK_FIRST_FRAME_TIMEOUT_SEC
+                if has_fallback
+                else None
+            )
+            data = _read_exact(process.stdout, self.frame_bytes, deadline=deadline)
+            if len(data) == self.frame_bytes:
+                self._has_delivered_frame = True
+                return True, data
+            timed_out = deadline is not None and time.monotonic() >= deadline
+            with self._process_lock:
+                interrupted = self._interrupted
+            if interrupted or not has_fallback:
+                raise RuntimeError("FFmpeg 摄像头采集已结束，请检查上方日志和系统相机权限")
+            self._close_process(process, force_kill=timed_out)
+            self._candidate_index += 1
+            next_process = self._spawn_candidate(self._candidate_index)
+            with self._process_lock:
+                if self._interrupted:
+                    self.process = None
+                    interrupted = True
+                else:
+                    self.process = next_process
+            if interrupted:
+                self._close_process(next_process)
+                raise RuntimeError("FFmpeg 摄像头采集已结束，请检查上方日志和系统相机权限")
 
     def release(self):
-        if self.process.poll() is None:
-            self.process.terminate()
-        try:
-            self.process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-        self.process.stdout.close()
+        with self._process_lock:
+            process, self.process = self.process, None
+        self._close_process(process)
 
     def interrupt(self):
         # Stop the subprocess to unblock read(), leaving stdout to its owner.
-        self.process.kill()
+        with self._process_lock:
+            self._interrupted = True
+            process = self.process
+        if process is not None:
+            process.kill()
 
 
 def camera_source_uri(camera_index: int = 0) -> str:
@@ -187,7 +388,7 @@ def describe_video_source(source: str, video_format: str = "h264", *, profile=DE
                  f"H.264 目标 {profile.bitrate // 1000} kbit/s")
         return (
             f"摄像头[{camera_index}] "
-            f"{width}x{height} {CAMERA_FPS}fps {codec}"
+            f"{width}x{height} {profile.fps}fps {codec}"
         )
     return f"{source or '未启用'} ({video_format})"
 
@@ -308,40 +509,119 @@ def validate_camera_source(camera_index: int) -> None:
 def _open_video_encoder(av, video_format, profile, rotation=0):
     try:
         mjpeg = video_format == "mjpeg"
+        fps = profile.fps
         codec = av.CodecContext.create("mjpeg" if mjpeg else "libx264", "w")
         codec.width, codec.height = profile.frame_size(rotation)
         codec.sample_aspect_ratio = Fraction(1)
         codec.pix_fmt = "yuvj420p" if mjpeg else "yuv420p"
-        codec.time_base = Fraction(1, CAMERA_FPS)
-        codec.framerate = Fraction(CAMERA_FPS, 1)
+        codec.time_base = Fraction(1, fps)
+        codec.framerate = Fraction(fps, 1)
         if mjpeg:
             codec.qmin = codec.qmax = 6
             codec.open()
             return codec
         codec.bit_rate = profile.bitrate
-        codec.gop_size = CAMERA_FPS * 2
+        codec.gop_size = fps * 2
         codec.max_b_frames = 0
-        x264_params = "keyint=30:min-keyint=15:scenecut=0:repeat-headers=1:annexb=1"
+        keyint = fps * 2
+        min_keyint = fps
+        x264_params = f"keyint={keyint}:min-keyint={min_keyint}:scenecut=0:repeat-headers=1:annexb=1"
         if profile == WECHAT_CAMERA:
             # Use one slice per picture and avoid AUD for the WeChat media bridge.
             codec.thread_count = 1
             x264_params += ":aud=0:sliced-threads=0:slices=1"
+            codec.options = {
+                "preset": "veryfast",
+                "tune": "zerolatency",
+                "x264-params": x264_params,
+                "profile": "baseline",
+                "forced-idr": "1",
+                "maxrate": str(profile.bitrate),
+                "bufsize": str(profile.bitrate),
+            }
         else:
-            x264_params += ":aud=1"
-        codec.options = {
-            "preset": "veryfast",
-            "tune": "zerolatency",
-            "x264-params": x264_params,
-        }
-        if profile == WECHAT_CAMERA:
-            codec.options = {**codec.options, "profile": "baseline", "forced-idr": "1",
-                             "maxrate": str(profile.bitrate), "bufsize": str(profile.bitrate)}
+            vbv_maxrate_kbps = (
+                CAMERA_MAX_BIT_RATE // 1000
+                if profile == DEFAULT_CAMERA
+                else max(1, (profile.bitrate * 5 // 4) // 1000)
+            )
+            vbv_bufsize_kbps = (
+                CAMERA_VBV_BUF_SIZE // 1000
+                if profile == DEFAULT_CAMERA
+                else max(1, (profile.bitrate * 5 // 6) // 1000)
+            )
+            x264_params += f":aud=1:vbv-maxrate={vbv_maxrate_kbps}:vbv-bufsize={vbv_bufsize_kbps}"
+            codec.options = {
+                "preset": "veryfast",
+                "tune": "zerolatency",
+                "x264-params": x264_params,
+                "profile": "baseline",
+                "forced-idr": "1",
+            }
         codec.open()
         return codec
     except Exception as exc:
         raise RuntimeError(
             f"无法创建 {video_format} 编码器；请安装 requirements-camera.txt 中的 PyAV"
         ) from exc
+
+
+def _pack_yuv420p_frame(av_module, data: bytes | bytearray | memoryview,
+                        width: int, height: int, rotation: int = 0):
+    """Pack raw YUV420p bytes directly into an av.VideoFrame without BGR/swscale round-trips."""
+    y_size = width * height
+    chroma_w = (width + 1) // 2
+    chroma_h = (height + 1) // 2
+    uv_size = chroma_w * chroma_h
+    if rotation:
+        import numpy as np
+
+        turns = -(rotation // 90)
+        y = np.ascontiguousarray(
+            np.rot90(np.frombuffer(data, dtype=np.uint8, count=y_size).reshape(height, width), turns)
+        )
+        u = np.ascontiguousarray(
+            np.rot90(np.frombuffer(data, dtype=np.uint8, count=uv_size, offset=y_size).reshape(chroma_h, chroma_w), turns)
+        )
+        v = np.ascontiguousarray(
+            np.rot90(np.frombuffer(data, dtype=np.uint8, count=uv_size, offset=y_size + uv_size).reshape(chroma_h, chroma_w), turns)
+        )
+        out_h, out_w = y.shape
+        out_ch, out_cw = u.shape
+        planes_src = (
+            (memoryview(y), out_w, out_h),
+            (memoryview(u), out_cw, out_ch),
+            (memoryview(v), out_cw, out_ch),
+        )
+    else:
+        out_w, out_h = width, height
+        mv = memoryview(data)
+        planes_src = (
+            (mv[:y_size], width, height),
+            (mv[y_size:y_size + uv_size], chroma_w, chroma_h),
+            (mv[y_size + uv_size:y_size + 2 * uv_size], chroma_w, chroma_h),
+        )
+    try:
+        frame = av_module.VideoFrame(out_w, out_h, "yuv420p")
+    except TypeError:
+        import numpy as np
+
+        if rotation:
+            flat = np.concatenate([y.ravel(), u.ravel(), v.ravel()])
+        else:
+            flat = np.frombuffer(data, dtype=np.uint8)
+        return av_module.VideoFrame.from_ndarray(
+            flat.reshape(out_h * 3 // 2, out_w), format="yuv420p"
+        )
+    for plane, (src, row_w, rows) in zip(frame.planes, planes_src):
+        if plane.line_size == row_w:
+            plane.update(src)
+        else:
+            import numpy as np
+
+            dst = np.frombuffer(plane, dtype=np.uint8).reshape(rows, plane.line_size)
+            dst[:, :row_w] = np.frombuffer(src, dtype=np.uint8).reshape(rows, row_w)
+    return frame
 
 
 class _TranscodedVideoFile:
@@ -355,6 +635,7 @@ class _TranscodedVideoFile:
         self._input_format = "hevc" if input_format == "h265" else input_format
         self._video_format = video_format
         self._profile = profile
+        self.fps = profile.fps
         self._rotation = rotation
         self._codec = None
         self._container = None
@@ -452,6 +733,7 @@ class CameraVideoSource:
         self.video_format = video_format
         self.rotation = rotation
         self.profile = profile
+        self.fps = profile.fps
         self.camera_index = camera_index
         self._cv2 = cv2_module
         self._av = av_module
@@ -461,6 +743,8 @@ class CameraVideoSource:
         self._stop_event = threading.Event()
         self._frame_ready = threading.Condition()
         self._latest_frame = None
+        self._latest_seq = 0
+        self._last_encoded_seq = 0
         self._capture_error: "BaseException | None" = None
         self._pending_packets = deque()
         self._frame_index = 0
@@ -515,6 +799,7 @@ class CameraVideoSource:
                     sample_aspect_ratio = ratio if math.isfinite(ratio) and ratio > 0 else 1.0
                 with self._frame_ready:
                     self._latest_frame = frame, sample_aspect_ratio
+                    self._latest_seq += 1
                     self._frame_ready.notify_all()
         except Exception as exc:
             with self._frame_ready:
@@ -551,22 +836,46 @@ class CameraVideoSource:
 
         while not self._pending_packets:
             with self._frame_ready:
+                if self._stop_event.is_set():
+                    raise RuntimeError("摄像头视频源已关闭")
                 if self._capture_error is not None:
                     raise RuntimeError(str(self._capture_error)) from self._capture_error
                 if self._latest_frame is None:
                     raise RuntimeError("摄像头尚未产生视频帧")
-                frame, sample_aspect_ratio = self._latest_frame
-                image = frame.copy()
+                if not force_key and self._latest_seq == self._last_encoded_seq:
+                    deadline = time.monotonic() + (1.0 / self.profile.fps)
+                    while (
+                        self._latest_seq == self._last_encoded_seq
+                        and self._capture_error is None
+                        and not self._stop_event.is_set()
+                    ):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._frame_ready.wait(remaining)
+                    if self._stop_event.is_set():
+                        raise RuntimeError("摄像头视频源已关闭")
+                    if self._capture_error is not None:
+                        raise RuntimeError(str(self._capture_error)) from self._capture_error
+                raw_frame, sample_aspect_ratio = self._latest_frame
+                self._last_encoded_seq = self._latest_seq
+                is_yuv_bytes = isinstance(raw_frame, (bytes, bytearray, memoryview))
+                image = raw_frame if is_yuv_bytes else raw_frame.copy()
 
-            if self._cv2 is not None:
-                image = self._fit_opencv_frame(image, sample_aspect_ratio)
-            if self.rotation:
-                # NumPy rotates counterclockwise. Copy for PyAV's packed input.
-                import numpy as np
-                image = np.rot90(image, -(self.rotation // 90)).copy()
-            frame = self._av.VideoFrame.from_ndarray(image, format="bgr24")
+            if is_yuv_bytes:
+                frame = _pack_yuv420p_frame(
+                    self._av, image, self.profile.width, self.profile.height, self.rotation
+                )
+            else:
+                if self._cv2 is not None:
+                    image = self._fit_opencv_frame(image, sample_aspect_ratio)
+                if self.rotation:
+                    # NumPy rotates counterclockwise. Copy for PyAV's packed input.
+                    import numpy as np
+                    image = np.rot90(image, -(self.rotation // 90)).copy()
+                frame = self._av.VideoFrame.from_ndarray(image, format="bgr24")
             frame.pts = self._frame_index
-            frame.time_base = Fraction(1, CAMERA_FPS)
+            frame.time_base = Fraction(1, self.profile.fps)
             if force_key:
                 frame.pict_type = self._av.video.frame.PictureType.I
             self._frame_index += 1

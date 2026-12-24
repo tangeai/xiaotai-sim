@@ -44,7 +44,7 @@ Windows 和 macOS 的电脑外设会话（AI 对讲、实时流对讲、微信 V
 
 | 摄像头使用场景 | 上行视频 |
 |---|---|
-| H5 实时查看、设备互呼 | H.264 Annex-B，1280×720，15 fps，编码目标 2 Mbit/s |
+| H5 实时查看、设备互呼 | H.264 Annex-B，1280×720，30 fps，编码目标 1.2 Mbit/s |
 | 微信 VoIP | 默认 H.264 Annex-B Baseline，可切换为 MJPEG，320×240、15 fps，H.264 编码目标 200 kbit/s |
 
 摄像头画面按采集帧的显示比例缩放，居中放入编码画布，空余区域补黑边。微信上行像素旋转为 90° 或 270° 时，编码尺寸为 240×320。
@@ -85,7 +85,7 @@ python device_sim_main.py --file-media --up-video-file audio-only
 
 ### AI 对讲音频
 
-AI 对讲默认上行是 8 kHz、单声道 G.711 A-law，下行是 16 kHz、单声道 Opus。未指定 AI 上行格式时沿用通用上行格式。用 `--ai-up-audio-format` 和 `--ai-down-audio-format` 分别调整。支持 8/16 kHz 的 A-law、PCM 和 AMR，以及 16 kHz Opus。文件模式更换上行格式时，用 `--ai-up-audio-file` 指定匹配素材。
+AI 对讲下行默认是 16 kHz、单声道 Opus。电脑外设模式下未指定 AI 上行格式且本机 Opus 可用时，上行默认使用 16 kHz Opus；文件模式或 Opus 不可用时沿用通用上行格式（默认 8 kHz G.711 A-law）。用 `--ai-up-audio-format` 和 `--ai-down-audio-format` 分别调整。支持 8/16 kHz 的 A-law、PCM 和 AMR，以及 16 kHz Opus。文件模式更换上行格式时，用 `--ai-up-audio-file` 指定匹配素材。
 
 电脑外设模式使用 AMR 或 Opus 时需要相应的原生库。Windows 和 macOS 桌面包内置 Opus。其他安装方式见[可选媒体依赖](#可选媒体依赖)。
 

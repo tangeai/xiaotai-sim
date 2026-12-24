@@ -28,7 +28,6 @@ import time
 
 from callback_work_queue import CallbackWorkQueue
 from camera_video_source import (
-    CAMERA_FPS,
     close_video_source,
     describe_video_source,
     is_camera_source,
@@ -63,6 +62,7 @@ from tirtc_sdk import (
     TIRTC_AUDIO_ALAW, TIRTC_AUDIO_PCM,
     TIRTC_FRAME_FLAG_KEY_FRAME,
     CONN_FATAL_ERRORS,
+    TIRTC_E_BUSY,
 )
 
 # ── 常量 ──────────────────────────────────────────────────────────────────────
@@ -76,6 +76,19 @@ _video_request_sequence = count(1)
 AUDIO_PKT_MS    = 40
 WHIP_CONNECT_TIMEOUT_SEC = 10
 CONNECT_ACK_TIMEOUT_SEC = 10
+_BUSY_KEYFRAME_BACKOFF_MS = 250
+
+
+def _send_buffer_ready(hconn_val: int) -> bool:
+    """Return True when the connection send buffer is below 50% capacity."""
+    fn = getattr(sdk, "TiRtcGetSendBufferUsed", None)
+    if not callable(fn):
+        return True
+    try:
+        used = int(fn(ctypes.c_void_p(hconn_val)))
+    except Exception:
+        return True
+    return used < (sdk.TIRTC_MAX_SEND_BUFFER_BYTES // 2)
 
 # ── 日志 ──────────────────────────────────────────────────────────────────────
 _LOG_LEVEL = 10  # debug=10 info=20 warn=30 error=40
@@ -143,6 +156,8 @@ _session_generation = 0
 _playback_enabled = False
 _speaker: "object | None" = None
 _mic_capture: "object | None" = None
+_hardware_audio_enabled = False
+_mic_device: "int | None" = None
 _audio_echo = None
 _video_file_path = ""
 _session_video_file = ""
@@ -290,9 +305,11 @@ def configure_playback(enable: bool) -> None:
 
 
 def configure_hardware_audio(enable: bool, fmt: str = "alaw_8khz") -> None:
-    """VoIP 使用本机麦克风上行、扬声器下行。"""
-    global _mic_capture, _audio_echo
+    """VoIP 使用本机麦克风上行、扬声器下行（麦克风推迟至 0x2000 接通后打开）。"""
+    global _mic_capture, _audio_echo, _hardware_audio_enabled, _mic_device
     if not enable:
+        _hardware_audio_enabled = False
+        _mic_device = None
         if _mic_capture is not None:
             _mic_capture.close()
             _mic_capture = None
@@ -305,17 +322,20 @@ def configure_hardware_audio(enable: bool, fmt: str = "alaw_8khz") -> None:
     if not supports_live_audio_capture(fmt):
         raise RuntimeError(f"VoIP 实时麦克风不支持 {fmt}，仅支持 pcm/alaw")
     try:
-        from audio_device import MicCapture, select_mic
+        from audio_device import select_mic
         configure_playback(True)
         mic_device = select_mic()
         if mic_device is None:
             raise RuntimeError("系统没有可用的麦克风输入设备")
-        _mic_capture = MicCapture(mic_device)
         from rtc_aec import create_desktop_aec
         _audio_echo = create_desktop_aec(_info, _warn)
         _speaker.echo = _audio_echo
-        _info(f"VoIP PC 音频已启用 mic={mic_device}")
+        _mic_device = mic_device
+        _hardware_audio_enabled = True
+        _info(f"VoIP PC 音频已启用 mic={mic_device}（将在接通后开启麦克风）")
     except Exception as e:
+        _hardware_audio_enabled = False
+        _mic_device = None
         if _mic_capture is not None:
             _mic_capture.close()
             _mic_capture = None
@@ -730,7 +750,18 @@ def _start_media(hconn_val: int) -> None:
 def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | None = None) -> None:
     hconn = ctypes.c_void_p(hconn_val)
     audio_format = AUDIO_FORMATS[_up_audio_format]
-    source_kind = "mic" if _mic_capture is not None else "file"
+    mic = _mic_capture
+    opened_local_mic = False
+    if mic is None and _hardware_audio_enabled:
+        try:
+            from audio_device import MicCapture
+            mic = MicCapture(_mic_device)
+            opened_local_mic = True
+        except Exception as e:
+            _err(f"VoIP 接通后打开麦克风失败: {e}")
+            return
+    using_mic = mic is not None
+    source_kind = "mic" if using_mic else "file"
     _info(
         "音频推流线程启动"
         f" role={_session_role}"
@@ -744,7 +775,7 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
     )
 
     reader = None
-    if _mic_capture is None:
+    if not using_mic:
         try:
             reader = AudioFileReader(audio_file, _up_audio_format, AUDIO_PKT_MS)
         except (OSError, ValueError) as e:
@@ -753,14 +784,18 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
 
     now_ms = int(time.monotonic() * 1000)
     wall_start_ms = now_ms if media_start_ms is None else media_start_ms
-    audio_pts_ms = now_ms - wall_start_ms
+    audio_pts_ms = float(now_ms - wall_start_ms)
     sent_packets = 0
     sent_bytes = 0
+    ratecv_state = None
+    last_ratecv_target_rate = None
 
     try:
         while not _stream_stop.is_set():
-            if _mic_capture is not None:
-                pcm16 = _mic_capture.read()
+            if using_mic:
+                pcm16 = mic.read()
+                if _stream_stop.is_set():
+                    break
                 echo = _audio_echo
                 if echo is not None:
                     pcm16 = echo.process(pcm16)
@@ -768,7 +803,15 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
                 target_rate = audio_format.sample_rate
                 pcm_target = pcm16
                 if target_rate != 16000:
-                    pcm_target, _ = audioop.ratecv(pcm16, 2, 1, 16000, target_rate, None)
+                    if last_ratecv_target_rate != target_rate:
+                        ratecv_state = None
+                        last_ratecv_target_rate = target_rate
+                    pcm_target, ratecv_state = audioop.ratecv(
+                        pcm16, 2, 1, 16000, target_rate, ratecv_state
+                    )
+                else:
+                    ratecv_state = None
+                    last_ratecv_target_rate = None
                 if audio_format.codec == "alaw":
                     pkt = alaw_encode(pcm_target)
                 elif audio_format.codec == "pcm":
@@ -776,26 +819,28 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
                 else:
                     raise RuntimeError(f"VoIP 实时麦克风不支持编码 {audio_format.name}")
                 duration_ms = float(AUDIO_PKT_MS)
+                elapsed_ms = max(0, int(time.monotonic() * 1000) - wall_start_ms)
+                send_pts_ms = float(elapsed_ms) if sent_packets == 0 else max(audio_pts_ms, float(elapsed_ms))
             else:
                 packet = reader.next_packet()
                 if packet is None:
                     break
                 pkt, duration_ms = packet.payload, packet.duration_ms
-
-            # pacing
-            elapsed  = int(time.monotonic() * 1000) - wall_start_ms
-            wait_ms  = audio_pts_ms - elapsed
-            if wait_ms > 2:
-                time.sleep(wait_ms / 1000.0)
-            if _stream_stop.is_set():
-                break
+                # pacing (file mode only; live mic follows hardware clock)
+                elapsed = int(time.monotonic() * 1000) - wall_start_ms
+                wait_ms = audio_pts_ms - elapsed
+                if wait_ms > 2:
+                    time.sleep(wait_ms / 1000.0)
+                if _stream_stop.is_set():
+                    break
+                send_pts_ms = audio_pts_ms
 
             fi = TIRTCFRAMEINFO()
             fi.stream_id = VOIP_AUDIO_STREAM_ID
             fi.media     = audio_format.media
             fi.flags     = audio_format.flags
             fi.reserved  = 0
-            fi.ts        = int(audio_pts_ms) & 0xFFFFFFFF
+            fi.ts        = int(send_pts_ms) & 0xFFFFFFFF
             fi.length    = len(pkt)
 
             buf = (ctypes.c_uint8 * len(pkt)).from_buffer_copy(pkt)
@@ -811,7 +856,7 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
                 break
             sent_packets += 1
             sent_bytes += len(pkt)
-            audio_pts_ms += duration_ms
+            audio_pts_ms = send_pts_ms + duration_ms
             if sent_packets == 1 or sent_packets % 100 == 0:
                 wall_elapsed_ms = int(time.monotonic() * 1000) - wall_start_ms
                 drift_ms = int(audio_pts_ms - wall_elapsed_ms)
@@ -827,6 +872,8 @@ def _audio_stream_worker(hconn_val: int, audio_file: str, media_start_ms: int | 
                     f" drift={drift_ms}ms"
                 )
     finally:
+        if opened_local_mic and mic is not None:
+            mic.close()
         _log("音频推流线程退出")
 
 
@@ -859,7 +906,7 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
     if not camera and (_up_video_format == "h264" or input_video_format != _up_video_format):
         source_options["input_format"] = input_video_format
         source_label = (f"{video_file} ({input_video_format} → {_up_video_format}，转码 "
-                        f"{WECHAT_CAMERA.width}x{WECHAT_CAMERA.height} {CAMERA_FPS}fps)")
+                        f"{WECHAT_CAMERA.width}x{WECHAT_CAMERA.height} {WECHAT_CAMERA.fps}fps)")
     _log(f"视频推流线程启动 source={source_label} 上行像素顺时针旋转={rotation}°")
     reader = None
     try:
@@ -890,9 +937,25 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
         first_video = True
         reported_predicted_frame = False
         consecutive_errors = 0
+        waiting_for_key_frame = False
+        busy_until_ms = 0
+        busy_warned = False
         while not _stream_stop.is_set():
-            force_key = first_video or _force_key_frame.is_set()
-            _force_key_frame.clear()
+            elapsed = int(time.monotonic() * 1000) - wall_start_ms
+            if waiting_for_key_frame:
+                if elapsed < busy_until_ms or not _send_buffer_ready(hconn_val):
+                    wait_ms = video_pts_ms - elapsed
+                    if wait_ms > 2:
+                        time.sleep(wait_ms / 1000.0)
+                    else:
+                        time.sleep(VIDEO_FRAME_MS / 1000.0)
+                    video_pts_ms += VIDEO_FRAME_MS
+                    continue
+                force_key = True
+                _force_key_frame.clear()
+            else:
+                force_key = first_video or _force_key_frame.is_set()
+                _force_key_frame.clear()
             result = prepared or reader.next_frame(force_key=force_key)
             prepared = None
             if result is None:
@@ -925,7 +988,14 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
             if rc in CONN_FATAL_ERRORS:
                 _err(f"视频发送连接已关闭 rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})")
                 break
-            if rc <= 0:
+            if rc == TIRTC_E_BUSY:
+                consecutive_errors = 0
+                waiting_for_key_frame = True
+                busy_until_ms = (int(time.monotonic() * 1000) - wall_start_ms) + _BUSY_KEYFRAME_BACKOFF_MS
+                if not busy_warned:
+                    _warn(f"VoIP 视频发送缓冲区繁忙 rc={rc}，退避等待关键帧恢复")
+                    busy_warned = True
+            elif rc <= 0:
                 consecutive_errors += 1
                 detail = sdk.TiRtcGetErrorStr(rc).decode() if rc < 0 else "SDK 接收字节数为零"
                 _err(f"TiRtcSendVideoStream 失败 rc={rc} ({detail}) frame={sent_frames}")
@@ -935,6 +1005,9 @@ def _video_stream_worker(hconn_val: int, video_file: str, media_start_ms: int | 
                     break
             else:
                 consecutive_errors = 0
+                if is_key:
+                    waiting_for_key_frame = False
+                    busy_warned = False
                 sent_frames += 1
                 if sent_frames == 1:
                     _info(f"VoIP 首个 {VIDEO_FORMATS[_up_video_format].name} 视频帧发送成功 stream={fi.stream_id} bytes={len(frame_data)} key={is_key} pts={fi.ts}ms sdk_rc={rc}")

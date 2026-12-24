@@ -77,7 +77,7 @@ def open_input_stream(device: "int | None", target_rate: int = 16000,
                 return s, target_rate
 
     # 兜底：原生采样率 + 调用方用 soxr 重采样
-    native = int(sd.query_devices(device)["default_samplerate"])
+    native = int(sd.query_devices(device, kind="input")["default_samplerate"])
     s = sd.RawInputStream(
         samplerate=native, channels=channels, dtype="int16",
         blocksize=native * pkt_ms // 1000,
@@ -117,7 +117,7 @@ def open_output_stream(device: "int | None", target_rate: int = 16000,
             if s:
                 return s, target_rate
 
-    native = int(sd.query_devices(device)["default_samplerate"])
+    native = int(sd.query_devices(device, kind="output")["default_samplerate"])
     s = sd.RawOutputStream(
         samplerate=native, channels=channels, dtype="int16",
         blocksize=native * pkt_ms // 1000,
@@ -369,7 +369,7 @@ class MicCapture:
                 return
 
         if HAS_SOXR:
-            native = int(sd.query_devices(dev)["default_samplerate"])
+            native = int(sd.query_devices(dev, kind="input")["default_samplerate"])
             frames = native * self._pkt_ms // 1000
             stream = sd.RawInputStream(
                 samplerate=native, channels=CHANNELS, dtype=DTYPE,
@@ -498,7 +498,7 @@ class SpeakerPlayback:
             if mme is not None:
                 s = self._open_output(mme, SAMPLE_RATE)
             if not s and HAS_SOXR:
-                native = int(sd.query_devices(dev)["default_samplerate"])
+                native = int(sd.query_devices(dev, kind="output")["default_samplerate"])
                 self._native_rate = native
                 s = sd.RawOutputStream(
                     samplerate=native, channels=CHANNELS, dtype=DTYPE,

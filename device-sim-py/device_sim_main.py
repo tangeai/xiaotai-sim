@@ -392,8 +392,8 @@ def main():
     parser.add_argument("--mic-key", default="", help=argparse.SUPPRESS)
     parser.add_argument("--speaker-key", default="", help=argparse.SUPPRESS)
     parser.add_argument("--with-camera", action="store_true", dest="with_camera",
-                        help="使用 PC 摄像头替代上行视频文件，输出 "
-                             "15fps，实时查看和设备互呼 1280x720 H.264，微信视频上行 320x240")
+                        help="使用 PC 摄像头替代上行视频文件，实时查看和设备互呼 1280x720 30fps H.264，"
+                             "微信视频上行 320x240 15fps")
     parser.add_argument("--camera-index", default=None, type=int,
                         help="--with-camera 使用的摄像头编号（默认 0）")
     parser.add_argument("--camera-key", default="", help=argparse.SUPPRESS)
@@ -426,7 +426,7 @@ def main():
     ai_audio = parser.add_argument_group("AI 对讲音频参数（独立于其他业务）")
     ai_audio.add_argument("--ai-up-audio-format", default=os.getenv("AI_UP_AUDIO_FORMAT") or None,
                           type=normalize_audio_format, choices=AI_AUDIO_FORMAT_CHOICES,
-                          help="AI 上行格式，默认沿用 --up-audio-format")
+                          help="AI 上行格式；外设模式默认优先 opus_16khz，文件模式沿用 --up-audio-format")
     ai_audio.add_argument("--ai-down-audio-format",
                           default=os.getenv("AI_DOWN_AUDIO_FORMAT") or DEFAULT_AI_DOWN_AUDIO_FORMAT,
                           type=normalize_audio_format, choices=AI_AUDIO_FORMAT_CHOICES,
@@ -437,9 +437,9 @@ def main():
                         help="AI识别服务根地址；默认使用发现的 recognition-srv")
     parser.add_argument("--endpoint",   default=os.getenv("SERVICES_BASE_URL", "http://ep-open.tangeopen.com"),
                         help="服务发现入口地址（GET {endpoint}/services）")
-    parser.add_argument("--log-level",  default=os.getenv("LOG_LEVEL", "debug"),
+    parser.add_argument("--log-level",  default=os.getenv("LOG_LEVEL", "info"),
                         dest="log_level", choices=["debug", "info", "warn", "error"],
-                        help="日志级别（默认 debug）")
+                        help="日志级别（默认 info）")
     parser.add_argument("--sdk-version", default=os.getenv("TIRTC_SDK_VERSION", DEFAULT_SDK_VERSION),
                         dest="sdk_version",
                         help=f"TiRTC SDK 版本（对应 sdk/<platform>/<version>/ 目录；默认 {DEFAULT_SDK_VERSION}，"
@@ -563,7 +563,12 @@ def main():
         parser.error("--camera-index 不能小于 0")
     if args.with_camera and args.up_video_format != "h264":
         parser.error("--with-camera 要求 --up-video-format=h264")
-    ai_up = args.ai_up_audio_format or args.up_audio_format
+    from ai_audio_codec import resolve_default_ai_up_audio_format
+    ai_up = resolve_default_ai_up_audio_format(
+        with_mic=args.with_mic,
+        explicit_format=args.ai_up_audio_format,
+        up_audio_format=args.up_audio_format,
+    )
     ai_down = args.ai_down_audio_format
     if (not args.with_mic and ai_up != args.up_audio_format
             and not args.ai_up_audio_file):

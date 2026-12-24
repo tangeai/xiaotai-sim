@@ -124,7 +124,7 @@ class DeviceRtcRuntimeTests(unittest.TestCase):
         self.assertEqual(play.call_args.kwargs["device"], 4)
         arbiter.finish.assert_called_once_with(SessionKind.RECOGNITION, 8)
 
-    def test_hardware_audio_defaults_to_alaw_uplink_and_opus_downlink(self):
+    def test_hardware_audio_defaults_to_opus_uplink_when_available_and_falls_back_otherwise(self):
         config = RuntimeConfig(
             device_id="dev-1",
             device_key="key-1",
@@ -140,10 +140,28 @@ class DeviceRtcRuntimeTests(unittest.TestCase):
             hardware_audio=True,
         )
 
-        self.assertEqual(
-            DeviceRtcRuntime._resolve_ai_defaults(config),
-            ("audio.g711a", "alaw_8khz", "opus_16khz"),
+        with mock.patch("ai_audio_codec.is_opus_encode_available", return_value=True):
+            self.assertEqual(
+                DeviceRtcRuntime._resolve_ai_defaults(config),
+                ("audio.g711a", "opus_16khz", "opus_16khz"),
+            )
+        with mock.patch("ai_audio_codec.is_opus_encode_available", return_value=False):
+            self.assertEqual(
+                DeviceRtcRuntime._resolve_ai_defaults(config),
+                ("audio.g711a", "alaw_8khz", "opus_16khz"),
+            )
+        file_config = RuntimeConfig(
+            device_id="dev-1", device_key="key-1", client_id="client-1", mqtt_token="mqtt-token",
+            tirtc_endpoint="https://rtc.example.com", voip_server="https://voip.example.com",
+            ai_server="https://ai.example.com", call_server="https://call.example.com",
+            up_audio_file="audio.g711a", up_video_file="video.h264", down_media_dir="./received",
+            hardware_audio=False,
         )
+        with mock.patch("ai_audio_codec.is_opus_encode_available", return_value=True):
+            self.assertEqual(
+                DeviceRtcRuntime._resolve_ai_defaults(file_config),
+                ("audio.g711a", "alaw_8khz", "opus_16khz"),
+            )
 
     def test_ai_overrides_leave_other_business_formats_unchanged(self):
         config = RuntimeConfig(

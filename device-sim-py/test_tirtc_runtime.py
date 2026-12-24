@@ -571,6 +571,55 @@ class TiRtcRuntimeTests(unittest.TestCase):
         stop.assert_called_once_with()
         self.assertEqual(2, uninit.call_count)
 
+    def test_default_info_log_level_and_512k_send_buffer_with_runtime_tirtc_level_upgrade(self):
+        runtime = TiRtcRuntime()
+        runtime.register_service(
+            ServiceKind.STREAM,
+            _handler({}, accepts=True),
+            accepts_inbound=True,
+        )
+        configured_options = {}
+
+        def set_option(option, value, size):
+            if option == tirtc_runtime.sdk.TIRTC_OPT_MAX_SEND_BUFFER:
+                configured_options[option] = ctypes.cast(
+                    value, ctypes.POINTER(ctypes.c_uint32)
+                ).contents.value
+            return 0
+
+        def start_sdk(_device_id, _callbacks):
+            runtime._on_event(tirtc_runtime.sdk.TIRTC_EVENT_SYS_STARTED, None, 0)
+            return 0
+
+        def stop_sdk():
+            runtime._on_event(tirtc_runtime.sdk.TIRTC_EVENT_SYS_STOPPED, None, 0)
+            return 0
+
+        self.assertTrue(callable(tirtc_runtime.sdk.TiRtcGetSendBufferUsed))
+        with mock.patch.object(tirtc_runtime.sdk, "TiRtcSetOption", side_effect=set_option), \
+                mock.patch.object(tirtc_runtime.sdk, "TiRtcInit", return_value=0), \
+                mock.patch.object(tirtc_runtime.sdk, "TiRtcStart", side_effect=start_sdk), \
+                mock.patch.object(tirtc_runtime.sdk, "TiRtcStop", side_effect=stop_sdk), \
+                mock.patch.object(tirtc_runtime.sdk, "TiRtcUninit"), \
+                mock.patch.object(tirtc_runtime.sdk, "disable_file_logging"), \
+                mock.patch.object(tirtc_runtime.sdk, "TiRtcLogSetCallback") as set_cb, \
+                mock.patch.object(tirtc_runtime.sdk, "TiRtcLogSetLevel") as set_level:
+            runtime.start("device-1", "secret", "client-1")
+            self.assertEqual(
+                configured_options[tirtc_runtime.sdk.TIRTC_OPT_MAX_SEND_BUFFER],
+                512 * 1024,
+            )
+            self.assertEqual(runtime.sdk_log_level, 3)
+            set_cb.assert_not_called()
+            set_level.assert_called_once_with(3)
+
+            # Upgrading TiRTC level at runtime lazily registers the SDK log callback.
+            runtime.set_sdk_log_level(8)
+            set_cb.assert_called_once()
+            self.assertEqual(runtime.sdk_log_level, 8)
+            set_level.assert_called_with(8)
+            runtime.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

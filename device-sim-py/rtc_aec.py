@@ -1,9 +1,27 @@
 """WebRTC AEC3 echo cancellation using the PCM actually sent to the speaker."""
 
 import audioop
+import os
 import sys
 import threading
 import time
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def apm_options() -> dict[str, bool]:
+    """Return WebRTC AudioProcessingModule flags with env overrides for troubleshooting."""
+    return {
+        "echo_cancellation": True,
+        "high_pass_filter": _env_flag("XIAOTAI_AUDIO_HPF", True),
+        "noise_suppression": _env_flag("XIAOTAI_AUDIO_NS", True),
+        "auto_gain_control": _env_flag("XIAOTAI_AUDIO_AGC", True),
+    }
 
 
 class AcousticEchoCanceller:
@@ -18,7 +36,7 @@ class AcousticEchoCanceller:
         self.samples = sample_rate * self.frame_ms // 1000
         self.frame_bytes = self.samples * 2
         self._audio_frame = AudioFrame
-        self._apm = AudioProcessingModule(echo_cancellation=True)
+        self._apm = AudioProcessingModule(**apm_options())
         self._lock = threading.Lock()
         self._source_rate = sample_rate
         self._resample_state = None

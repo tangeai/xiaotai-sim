@@ -19,6 +19,10 @@ class MediaSource(ABC):
         """是否包含可发送视频。默认认为存在视频。"""
         return True
 
+    def video_fps(self) -> float:
+        """返回视频源目标帧率（fps）。"""
+        return 1000.0 / VIDEO_FRAME_MS
+
     @abstractmethod
     def get_audio_format(self):
         """返回上行音频格式描述。"""
@@ -80,6 +84,12 @@ class FileMediaSource(MediaSource):
 
     def has_video(self) -> bool:
         return self._video_reader is not None
+
+    def video_fps(self) -> float:
+        fps = getattr(self._video_reader, "fps", None)
+        if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0:
+            return float(fps)
+        return 1000.0 / VIDEO_FRAME_MS
 
     def get_audio_format(self):
         return self._audio_format

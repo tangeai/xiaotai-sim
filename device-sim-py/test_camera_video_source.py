@@ -18,17 +18,23 @@ import numpy as np
 from PIL import Image
 
 from camera_video_source import (
+    CAMERA_BIT_RATE,
     CAMERA_FPS,
     CAMERA_HEIGHT,
     CAMERA_WIDTH,
     CameraProfile,
+    DEFAULT_CAMERA,
     WECHAT_CAMERA,
+    WECHAT_CAMERA_FPS,
     CameraVideoSource,
     _as_annexb,
     camera_index_from_uri,
     camera_source_uri,
+    capture_macos_camera_jpeg,
     describe_video_source,
     is_camera_source,
+    macos_avfoundation_input_args,
+    macos_avfoundation_input_candidates,
     open_video_source,
 )
 
@@ -219,7 +225,8 @@ class CameraVideoSourceTests(unittest.TestCase):
         for width, height, sar, rotation, size, content_size, center in [
             (640, 360, 1, 0, (320, 240), (320, 180), (80, 120)),
             (640, 480, 1, 0, (320, 240), (320, 240), (80, 120)),
-            (360, 640, 1, 90, (240, 320), (240, 135), (120, 126)),
+            # 4:2:0 yuv420p pad aligns odd scaled width 135 -> 134 for chroma subsampling.
+            (360, 640, 1, 90, (240, 320), (240, 134), (120, 126)),
             (480, 360, Fraction(4, 3), 0, (320, 240), (320, 180), (80, 120)),
         ]:
             with self.subTest(size=(width, height), sar=sar):
@@ -282,20 +289,36 @@ class CameraVideoSourceTests(unittest.TestCase):
         import io
         from camera_video_source import CameraProfile, _MacCameraCapture
 
+        raw_yuv420p = bytes(range(12))
         with patch("camera_video_source.shutil.which", return_value="/opt/homebrew/bin/ffmpeg"), \
                 patch("camera_video_source.subprocess.Popen") as popen:
             process = popen.return_value
-            process.stdout = io.BytesIO(bytes(range(18)))
+            process.stdout = io.BytesIO(raw_yuv420p)
             process.poll.return_value = None
             with patch.object(sys, "platform", "darwin"):
-                capture = _MacCameraCapture(2, CameraProfile(3, 2, 1000))
+                capture = _MacCameraCapture(2, CameraProfile(4, 2, 1000))
             try:
-                _, frame = capture.read()
-                self.assertEqual(frame.shape, (2, 3, 3))
-                self.assertEqual(frame[1, 2].tolist(), [15, 16, 17])
+                ok, frame = capture.read()
+                self.assertTrue(ok)
+                self.assertIsInstance(frame, bytes)
+                self.assertEqual(len(frame), 12)
+                self.assertEqual(frame, raw_yuv420p)
                 command = popen.call_args.args[0]
+                self.assertEqual(popen.call_args.kwargs.get("bufsize"), 0)
                 self.assertIn("avfoundation", command)
                 self.assertIn("2:none", command)
+                self.assertIn("yuv420p", command)
+                self.assertNotIn("bgr24", command)
+                self.assertNotIn("-threads", command)
+                self.assertIn("-fflags", command)
+                self.assertIn("nobuffer", command)
+                self.assertIn("low_delay", command)
+                self.assertIn("-probesize", command)
+                self.assertIn("32768", command)
+                self.assertIn("-analyzeduration", command)
+                vf = command[command.index("-vf") + 1]
+                self.assertIn("format=yuv420p", vf)
+                self.assertNotIn("bgr24", vf)
             finally:
                 capture.release()
         process.terminate.assert_called_once()
@@ -306,7 +329,7 @@ class CameraVideoSourceTests(unittest.TestCase):
 
         with patch("camera_video_source.shutil.which", return_value="ffmpeg"), \
                 patch("camera_video_source.subprocess.Popen") as popen:
-            capture = _MacCameraCapture(0, CameraProfile(3, 2, 1000))
+            capture = _MacCameraCapture(0, CameraProfile(4, 2, 1000))
             capture.interrupt()
         popen.return_value.kill.assert_called_once()
         popen.return_value.stdout.close.assert_not_called()
@@ -315,10 +338,10 @@ class CameraVideoSourceTests(unittest.TestCase):
         from camera_video_source import CameraProfile, _MacCameraCapture
 
         reading_second_frame = threading.Event()
-        profile = CameraProfile(3, 2, 1000)
+        profile = CameraProfile(4, 2, 1000)
         child = subprocess.Popen(
             [sys.executable, "-u", "-c",
-             "import sys, time; sys.stdout.buffer.write(bytes(19)); time.sleep(60)"],
+             "import sys, time; sys.stdout.buffer.write(bytes(13)); time.sleep(60)"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         )
         read = _MacCameraCapture.read
@@ -358,7 +381,7 @@ class CameraVideoSourceTests(unittest.TestCase):
         self.assertEqual(uri, "camera://2")
         self.assertTrue(is_camera_source(uri))
         self.assertEqual(camera_index_from_uri(uri), 2)
-        self.assertIn("1280x720 15fps H.264", describe_video_source(uri))
+        self.assertIn("1280x720 30fps H.264 目标 1200 kbit/s", describe_video_source(uri))
         self.assertIn("240x320 15fps", describe_video_source(uri, profile=WECHAT_CAMERA, rotation=270))
         with self.assertRaises(ValueError):
             camera_source_uri(-1)
@@ -401,10 +424,397 @@ class CameraVideoSourceTests(unittest.TestCase):
         source = CameraVideoSource(0, profile=WECHAT_CAMERA, cv2_module=_FakeCv2(), av_module=_fake_av())
         try:
             codec = _FakeCodecContext.created
+            self.assertEqual(codec.width, 320)
+            self.assertEqual(codec.height, 240)
+            self.assertEqual(codec.bit_rate, 200_000)
+            self.assertEqual(codec.framerate, Fraction(WECHAT_CAMERA_FPS, 1))
+            self.assertEqual(codec.gop_size, 30)
             self.assertEqual(codec.thread_count, 1)
-            self.assertIn("slices=1", codec.options["x264-params"].split(":"))
-            self.assertIn("sliced-threads=0", codec.options["x264-params"].split(":"))
+            params = codec.options["x264-params"].split(":")
+            self.assertIn("keyint=30", params)
+            self.assertIn("min-keyint=15", params)
+            self.assertIn("slices=1", params)
+            self.assertIn("sliced-threads=0", params)
+            self.assertIn("aud=0", params)
+            self.assertEqual(codec.options["profile"], "baseline")
+            self.assertEqual(codec.options["forced-idr"], "1")
+            self.assertEqual(codec.options["maxrate"], "200000")
+            self.assertEqual(codec.options["bufsize"], "200000")
         finally:
+            source.close()
+
+    def test_default_camera_encoder_vbv_profile_forced_idr_and_30fps(self):
+        cv2 = _FakeCv2()
+        source = CameraVideoSource(0, profile=DEFAULT_CAMERA, cv2_module=cv2, av_module=_fake_av())
+        try:
+            codec = _FakeCodecContext.created
+            self.assertEqual(source.fps, 30)
+            self.assertEqual(CAMERA_FPS, 30)
+            self.assertEqual(CAMERA_BIT_RATE, 1_200_000)
+            self.assertEqual(cv2.capture.properties[cv2.CAP_PROP_FPS], 30)
+            self.assertEqual(codec.width, 1280)
+            self.assertEqual(codec.height, 720)
+            self.assertEqual(codec.bit_rate, 1_200_000)
+            self.assertEqual(codec.time_base, Fraction(1, 30))
+            self.assertEqual(codec.framerate, Fraction(30, 1))
+            self.assertEqual(codec.gop_size, 60)
+            self.assertEqual(codec.max_b_frames, 0)
+            self.assertEqual(codec.options["profile"], "baseline")
+            self.assertEqual(codec.options["forced-idr"], "1")
+            params = codec.options["x264-params"].split(":")
+            self.assertIn("keyint=60", params)
+            self.assertIn("min-keyint=30", params)
+            self.assertIn("vbv-maxrate=1500", params)
+            self.assertIn("vbv-bufsize=1000", params)
+            self.assertIn("aud=1", params)
+            self.assertIn("repeat-headers=1", params)
+            self.assertIn("annexb=1", params)
+        finally:
+            source.close()
+
+    def test_opencv_capture_requests_30fps_for_high_fps_profiles_and_15fps_for_wechat(self):
+        from camera_video_source import open_opencv_camera_capture
+
+        for profile, expected_fps in (
+            (DEFAULT_CAMERA, 30),
+            (CameraProfile(1280, 720, 1_200_000, 25), 30),
+            (WECHAT_CAMERA, 15),
+        ):
+            with self.subTest(profile_fps=profile.fps):
+                cv2 = _FakeCv2()
+                cap = open_opencv_camera_capture(0, cv2_module=cv2, profile=profile)
+                try:
+                    self.assertEqual(cap.properties[cv2.CAP_PROP_FPS], expected_fps)
+                finally:
+                    cap.release()
+
+    def test_macos_fallback_timeout_budget_covers_all_four_tiers_and_kills_hung_probes(self):
+        import io
+        from camera_video_source import (
+            CAMERA_FIRST_FRAME_TIMEOUT_SEC,
+            _MACOS_FALLBACK_FIRST_FRAME_TIMEOUT_SEC,
+            _MacCameraCapture,
+        )
+
+        # Three fallback tiers must leave ample time for the 4th tier inside the outer timeout.
+        self.assertLess(
+            3 * _MACOS_FALLBACK_FIRST_FRAME_TIMEOUT_SEC + 2.0,
+            CAMERA_FIRST_FRAME_TIMEOUT_SEC,
+        )
+
+        def _fake_proc(stream):
+            proc = SimpleNamespace(
+                stdout=stream,
+                poll=lambda: None,
+                terminated=False,
+                killed=False,
+                waited=False,
+            )
+            proc.terminate = lambda: setattr(proc, "terminated", True)
+            proc.kill = lambda: setattr(proc, "killed", True)
+            proc.wait = lambda timeout=None: setattr(proc, "waited", True)
+            return proc
+
+        expected_frame = bytes(range(12))
+        procs = [
+            _fake_proc(io.BytesIO(b"")),
+            _fake_proc(io.BytesIO(b"")),
+            _fake_proc(io.BytesIO(b"")),
+            _fake_proc(io.BytesIO(expected_frame)),
+        ]
+        spawned = []
+
+        def fake_popen(cmd, **_kwargs):
+            spawned.append(cmd)
+            return procs[len(spawned) - 1]
+
+        now = [100.0]
+
+        def fake_monotonic():
+            return now[0]
+
+        def fake_read_exact(stream, size, *, deadline=None):
+            if deadline is not None:
+                # Simulate probe hanging past its per-tier deadline.
+                now[0] = deadline + 0.05
+                return b""
+            return stream.read(size)
+
+        with patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.subprocess.Popen", side_effect=fake_popen), \
+                patch("camera_video_source.time.monotonic", side_effect=fake_monotonic), \
+                patch("camera_video_source._read_exact", side_effect=fake_read_exact):
+            capture = _MacCameraCapture(0, CameraProfile(4, 2, 1000))
+            try:
+                ok, frame = capture.read()
+                self.assertTrue(ok)
+                self.assertEqual(frame, expected_frame)
+            finally:
+                capture.release()
+
+        self.assertEqual(len(spawned), 4)
+        # Timed-out probe tiers 1-3 must be force-killed immediately (no 1s terminate wait).
+        for hung_proc in procs[:3]:
+            self.assertTrue(hung_proc.killed)
+            self.assertFalse(hung_proc.terminated)
+            self.assertTrue(hung_proc.stdout.closed)
+        # Active final tier shuts down cleanly on release().
+        self.assertTrue(procs[3].terminated)
+
+    def test_macos_avfoundation_input_candidates_order_and_low_latency_flags(self):
+        default_tiers = macos_avfoundation_input_candidates(1, profile=DEFAULT_CAMERA)
+        self.assertEqual(len(default_tiers), 4)
+        self.assertEqual(macos_avfoundation_input_args(1, profile=DEFAULT_CAMERA), default_tiers[0])
+        for tier in default_tiers:
+            self.assertEqual(
+                tier[:8],
+                ["-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32768", "-analyzeduration", "0"],
+            )
+            self.assertIn("avfoundation", tier)
+            self.assertEqual(tier[-2:], ["-i", "1:none"])
+        # Tier 1: nv12 + 1280x720 + 30fps
+        self.assertIn("nv12", default_tiers[0])
+        self.assertIn("1280x720", default_tiers[0])
+        self.assertIn("30", default_tiers[0])
+        # Tier 2: nv12 + 30fps without video_size
+        self.assertIn("nv12", default_tiers[1])
+        self.assertNotIn("-video_size", default_tiers[1])
+        self.assertIn("30", default_tiers[1])
+        # Tier 3: uyvy422 + 1280x720 + 30fps
+        self.assertIn("uyvy422", default_tiers[2])
+        self.assertIn("1280x720", default_tiers[2])
+        self.assertIn("30", default_tiers[2])
+        # Tier 4: default fallback without forcing pixel_format, video_size, or framerate
+        self.assertNotIn("-pixel_format", default_tiers[3])
+        self.assertNotIn("-video_size", default_tiers[3])
+        self.assertNotIn("-framerate", default_tiers[3])
+
+        # WeChat profile (320x240) must request standard 640x480 instead of unsupported 320x240.
+        wechat_tiers = macos_avfoundation_input_candidates(0, profile=WECHAT_CAMERA)
+        self.assertIn("640x480", wechat_tiers[0])
+        self.assertNotIn("320x240", wechat_tiers[0])
+
+    def test_macos_camera_capture_falls_back_when_preferred_tier_fails(self):
+        import io
+        from camera_video_source import _MacCameraCapture
+
+        class _ChunkedStream:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+                self.closed = False
+
+            def read(self, _size=-1):
+                if not self._chunks:
+                    return b""
+                return self._chunks.pop(0)
+
+            def close(self):
+                self.closed = True
+
+        def _fake_proc(stream):
+            proc = SimpleNamespace(
+                stdout=stream,
+                poll=lambda: None,
+                terminated=False,
+                killed=False,
+                waited=False,
+            )
+            proc.terminate = lambda: setattr(proc, "terminated", True)
+            proc.kill = lambda: setattr(proc, "killed", True)
+            proc.wait = lambda timeout=None: setattr(proc, "waited", True)
+            return proc
+
+        p1 = _fake_proc(io.BytesIO(b""))
+        p2 = _fake_proc(io.BytesIO(b"\x01\x02"))  # short read -> fallback
+        expected_frame = bytes(range(12))
+        p3 = _fake_proc(_ChunkedStream([expected_frame[:5], expected_frame[5:]]))
+        spawned_commands = []
+
+        def fake_popen(cmd, **_kwargs):
+            spawned_commands.append(cmd)
+            return [p1, p2, p3][len(spawned_commands) - 1]
+
+        with patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.subprocess.Popen", side_effect=fake_popen):
+            capture = _MacCameraCapture(0, CameraProfile(4, 2, 1000))
+            try:
+                ok, frame = capture.read()
+                self.assertTrue(ok)
+                self.assertEqual(frame, expected_frame)
+            finally:
+                capture.release()
+
+        self.assertEqual(len(spawned_commands), 3)
+        self.assertIn("nv12", spawned_commands[0])
+        self.assertIn("-video_size", spawned_commands[0])
+        self.assertIn("nv12", spawned_commands[1])
+        self.assertNotIn("-video_size", spawned_commands[1])
+        self.assertIn("uyvy422", spawned_commands[2])
+        self.assertTrue(p1.terminated and p1.stdout.closed)
+        self.assertTrue(p2.terminated and p2.stdout.closed)
+        self.assertTrue(p3.terminated and p3.stdout.closed)
+
+    def test_capture_macos_camera_jpeg_falls_back_across_tiers(self):
+        commands = []
+
+        def fake_run(cmd, **_kwargs):
+            commands.append(cmd)
+            if len(commands) == 1:
+                return SimpleNamespace(returncode=1, stdout=b"", stderr=b"nv12 1280x720 failed")
+            if len(commands) == 2:
+                raise subprocess.TimeoutExpired(cmd, 1.0)
+            return SimpleNamespace(returncode=0, stdout=b"\xff\xd8\xff\xe0jpeg\xff\xd9", stderr=b"")
+
+        with patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.subprocess.run", side_effect=fake_run):
+            payload = capture_macos_camera_jpeg(0, timeout=5.0)
+
+        self.assertEqual(payload, b"\xff\xd8\xff\xe0jpeg\xff\xd9")
+        self.assertEqual(len(commands), 3)
+        self.assertIn("nv12", commands[0])
+        self.assertIn("uyvy422", commands[2])
+
+    def test_macos_yuv420p_1280x720_encodes_direct_without_bgr24_roundtrip(self):
+        import io
+
+        width, height = DEFAULT_CAMERA.width, DEFAULT_CAMERA.height
+        y_plane = np.full((height, width), 120, dtype=np.uint8)
+        y_plane[200:520, 400:880] = 220
+        u_plane = np.full((height // 2, width // 2), 128, dtype=np.uint8)
+        v_plane = np.full((height // 2, width // 2), 128, dtype=np.uint8)
+        raw_frame = y_plane.tobytes() + u_plane.tobytes() + v_plane.tobytes()
+        self.assertEqual(len(raw_frame), width * height * 3 // 2)
+
+        class _RepeatingYuvStream:
+            def __init__(self, frame_bytes):
+                self._frame = frame_bytes
+                self.closed = False
+
+            def read(self, size=-1):
+                if self.closed:
+                    return b""
+                time.sleep(0.002)
+                return self._frame[:size] if size > 0 else self._frame
+
+            def close(self):
+                self.closed = True
+
+        stream = _RepeatingYuvStream(raw_frame)
+        fake_proc = SimpleNamespace(
+            stdout=stream,
+            poll=lambda: None,
+            terminate=lambda: stream.close(),
+            kill=lambda: stream.close(),
+            wait=lambda timeout=None: 0,
+        )
+
+        with patch("camera_video_source.sys", SimpleNamespace(platform="darwin")), \
+                patch("camera_video_source.shutil.which", return_value="/usr/bin/ffmpeg"), \
+                patch("camera_video_source.subprocess.Popen", return_value=fake_proc), \
+                patch.object(av.VideoFrame, "from_ndarray", side_effect=AssertionError("should not use bgr24 from_ndarray")):
+            source = CameraVideoSource(0, profile=DEFAULT_CAMERA)
+            try:
+                frame1, key1 = source.next_frame(force_key=True)
+                frame2, key2 = source.next_frame(force_key=False)
+                frame3, key3 = source.next_frame(force_key=True)
+            finally:
+                source.close()
+
+        self.assertTrue(frame1.startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01")))
+        self.assertTrue(key1)
+        self.assertFalse(key2)
+        self.assertTrue(key3)
+        decoder = av.CodecContext.create("h264", "r")
+        decoded = decoder.decode(av.Packet(frame1)) + decoder.decode(None)
+        self.assertGreaterEqual(len(decoded), 1)
+        self.assertEqual((decoded[0].width, decoded[0].height), (1280, 720))
+        self.assertEqual(decoder.profile, "Constrained Baseline")
+
+    def test_camera_frame_seq_deduplication_and_force_key_immediate(self):
+        allow_second = threading.Event()
+        second_delivered = threading.Event()
+        stop_capture = threading.Event()
+        encoded_values = []
+
+        class _GatedCapture(_FakeCapture):
+            def __init__(self):
+                super().__init__()
+                self.count = 0
+
+            def read(self):
+                self.count += 1
+                if self.count == 1:
+                    return True, np.full((240, 320, 3), 10, dtype=np.uint8)
+                if self.count == 2:
+                    allow_second.wait(2.0)
+                    if stop_capture.is_set() or not self.opened:
+                        return False, None
+                    second_delivered.set()
+                    return True, np.full((240, 320, 3), 90, dtype=np.uint8)
+                # Pause subsequent frames until test completes.
+                stop_capture.wait(2.0)
+                return False, None
+
+        class _TrackingCodec(_FakeCodec):
+            def encode(self, frame):
+                encoded_values.append((int(frame.image[0, 0, 0]), frame.pict_type == "I"))
+                return super().encode(frame)
+
+        class _TrackingCodecContext(_FakeCodecContext):
+            @classmethod
+            def create(cls, name, mode):
+                cls.created = _TrackingCodec()
+                return cls.created
+
+        class _CV2(_FakeCv2):
+            def __init__(self):
+                super().__init__()
+                self.capture = _GatedCapture()
+
+            def VideoCapture(self, index, backend=None):
+                return self.capture
+
+        fake_av = SimpleNamespace(
+            CodecContext=_TrackingCodecContext,
+            VideoFrame=_FakeVideoFrame,
+            video=SimpleNamespace(frame=SimpleNamespace(PictureType=SimpleNamespace(I="I"))),
+        )
+        source = CameraVideoSource(0, profile=CameraProfile(320, 240, 200_000, 25), cv2_module=_CV2(), av_module=fake_av)
+        try:
+            # First frame is already ready.
+            _, is_key = source.next_frame(force_key=True)
+            self.assertTrue(is_key)
+            self.assertEqual(encoded_values[-1], (10, True))
+
+            # force_key=True returns immediately even when no new frame has arrived yet.
+            t0 = time.monotonic()
+            _, is_key2 = source.next_frame(force_key=True)
+            self.assertTrue(is_key2)
+            self.assertLess(time.monotonic() - t0, 0.03)
+            self.assertEqual(encoded_values[-1], (10, True))
+
+            # Non-key frame waits for new frame 2 instead of immediately re-encoding frame 1.
+            result_holder = []
+            reader = threading.Thread(target=lambda: result_holder.append(source.next_frame(force_key=False)))
+            reader.start()
+            time.sleep(0.01)
+            self.assertEqual(result_holder, [])
+            allow_second.set()
+            reader.join(timeout=1.0)
+            self.assertFalse(reader.is_alive())
+            self.assertTrue(second_delivered.is_set())
+            self.assertEqual(encoded_values[-1], (90, False))
+
+            # When capture stalls beyond one frame interval, next_frame falls back cleanly without hanging.
+            t1 = time.monotonic()
+            _, is_key3 = source.next_frame(force_key=False)
+            elapsed = time.monotonic() - t1
+            self.assertFalse(is_key3)
+            self.assertGreaterEqual(elapsed, 0.025)
+            self.assertLess(elapsed, 0.3)
+        finally:
+            stop_capture.set()
+            allow_second.set()
             source.close()
 
     def test_length_prefixed_nals_are_converted_to_annexb(self):
