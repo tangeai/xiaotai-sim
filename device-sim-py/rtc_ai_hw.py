@@ -12,9 +12,10 @@ start_session() 的 audio_file 参数保留但忽略。
 
 import desktop_sound
 from rtc_ai_aec import WebRtcAiAudio, create_webrtc_ai_audio
-import audioop
+from audio_resampler import AudioResampler
 import ctypes
 import json
+import numpy as np
 import os
 import queue
 import sys
@@ -82,6 +83,7 @@ AI_START_RESPONSE_TIMEOUT_SEC = 10.0
 
 # 下行播放队列：on_audio 回调只复制帧，播放线程负责日志、解码和声卡 I/O
 _play_queue: "queue.Queue[tuple[bytes, int, int, int] | None]" = queue.Queue(maxsize=100)
+_playback_flush_event = threading.Event()
 
 # 音频设备（由 _select_audio_devices 在 AI 业务激活时自动选定）
 _mic_device: "int | None" = None
@@ -543,8 +545,9 @@ def _handle_ai_message(hconn_val: int, msg: dict) -> None:
         _log("AI round_start")
 
     elif method == "round_end":
-        # 用户开始说话；记录时刻用于计算 AI 延迟
+        # 用户开始说话 / 打断；立即清空待播残留队列并记录时刻用于计算 AI 延迟
         global _round_end_ts, _round_first_frame
+        _flush_ai_playback()
         _round_end_ts    = time.monotonic()
         _round_first_frame = True
 
@@ -560,6 +563,28 @@ def _handle_ai_message(hconn_val: int, msg: dict) -> None:
             reply,
             name="ai-hw-device-action-reply",
         )
+
+
+def _flush_ai_playback() -> None:
+    """Drain queued AI downlink audio immediately on user barge-in / round_end."""
+    saw_sentinel = False
+    while True:
+        try:
+            item = _play_queue.get_nowait()
+        except queue.Empty:
+            break
+        if item is None:
+            saw_sentinel = True
+            break
+    if saw_sentinel:
+        try:
+            _play_queue.put_nowait(None)
+        except queue.Full:
+            pass
+    _playback_flush_event.set()
+    echo = _echo_gate
+    if echo is not None and hasattr(echo, "flush_playback"):
+        echo.flush_playback()
 
 
 def _handle_audio(
@@ -634,9 +659,13 @@ def _mic_stream_worker(hconn_val: int, generation: int) -> None:
     webrtc_audio = echo if isinstance(echo, WebRtcAiAudio) else None
 
     encoder = None
+    capture_resampler = None
+    wire_resampler = None
     try:
         encoder = AudioCodec(_up_audio_format, encode=True)
-        from audio_device import open_input_stream
+        import audio_device as _audio_device
+        open_input_stream = _audio_device.open_input_stream
+        _stream_latency_ms = getattr(_audio_device, "stream_latency_ms", lambda _s: 0.0)
         if webrtc_audio is None:
             mic, actual = open_input_stream(device, SAMPLE_RATE, CHANNELS, AUDIO_PKT_MS)
         else:
@@ -644,16 +673,26 @@ def _mic_stream_worker(hconn_val: int, generation: int) -> None:
                 device, SAMPLE_RATE, CHANNELS, webrtc_audio.frame_ms,
                 callback=webrtc_audio.input_callback,
             )
-        rate_note = f"{actual}Hz" if actual == SAMPLE_RATE else f"{actual}Hz → 重采样到 {SAMPLE_RATE}Hz"
-        _info(f"麦克风采集线程启动  设备=[{device}] {sd.query_devices(device)['name']}  {rate_note}")
         wire = AUDIO_FORMATS[_up_audio_format]
+        direct_wire = echo is None
+        capture_target_rate = wire.sample_rate if direct_wire else SAMPLE_RATE
+        rate_note = (
+            f"{actual}Hz"
+            if actual == capture_target_rate
+            else f"{actual}Hz → AudioResampler → {capture_target_rate}Hz"
+        )
+        _info(f"麦克风采集线程启动  设备=[{device}] {sd.query_devices(device)['name']}  {rate_note}")
         _info(
             f"发送音频格式: {_up_audio_format} codec={wire.codec} "
             f"sample_rate={wire.sample_rate}Hz"
         )
 
-        capture_resample_state = None
-        wire_resample_state = None
+        if actual != capture_target_rate:
+            capture_resampler = AudioResampler(actual, capture_target_rate, channels=CHANNELS)
+        if not direct_wire and wire.sample_rate != SAMPLE_RATE:
+            wire_resampler = AudioResampler(SAMPLE_RATE, wire.sample_rate, channels=CHANNELS)
+
+        pkt_pcm_bytes = capture_target_rate * 2 * CHANNELS * AUDIO_PKT_MS // 1000
         audio_ts_ms = 0
         pending_pcm = bytearray()
         with mic:
@@ -661,65 +700,69 @@ def _mic_stream_worker(hconn_val: int, generation: int) -> None:
             while not _stream_stop.is_set():
                 if webrtc_audio is None:
                     pkt, overflowed = mic.read(frames)
-                    raw = desktop_sound.microphone_pcm(bytes(pkt))
+                    raw = desktop_sound.microphone_pcm(bytes(pkt), sample_rate=actual)
                 else:
                     capture = webrtc_audio.read_capture()
                     if capture is None:
                         if not mic.active:
                             raise RuntimeError("AI audio input stream stopped")
-                        _stream_stop.wait(0.003)
+                        webrtc_audio.wait_capture(0.005)
                         continue
                     raw, adc_time, overflowed = capture
                     if overflowed:
-                        capture_resample_state = None
+                        if capture_resampler is not None:
+                            capture_resampler.reset()
                         pending_pcm.clear()
                 if overflowed:
                     _warn("麦克风输入溢出")
 
-                if actual != SAMPLE_RATE:
-                    raw, capture_resample_state = audioop.ratecv(
-                        raw, 2, CHANNELS, actual, SAMPLE_RATE,
-                        capture_resample_state,
-                    )
+                if capture_resampler is not None:
+                    raw = capture_resampler.process(raw)
                 if webrtc_audio is not None:
                     raw = webrtc_audio.process_capture(raw, adc_time, overflowed)
 
                 pending_pcm.extend(raw)
-                if len(pending_pcm) < AUDIO_PKT_SIZE:
-                    continue
-                raw = bytes(pending_pcm[:AUDIO_PKT_SIZE])
-                del pending_pcm[:AUDIO_PKT_SIZE]
-                if webrtc_audio is not None:
-                    raw = desktop_sound.microphone_pcm(raw)
-                elif echo is not None:
-                    raw = echo.process(raw)
+                while len(pending_pcm) >= pkt_pcm_bytes and not _stream_stop.is_set():
+                    chunk = bytes(pending_pcm[:pkt_pcm_bytes])
+                    del pending_pcm[:pkt_pcm_bytes]
+                    if webrtc_audio is not None:
+                        chunk = desktop_sound.microphone_pcm(chunk, sample_rate=SAMPLE_RATE)
+                    elif echo is not None:
+                        if hasattr(echo, "set_input_delay_ms"):
+                            in_delay = (
+                                _stream_latency_ms(mic)
+                                + (capture_resampler.latency_ms if capture_resampler is not None else 0.0)
+                                + len(pending_pcm) * 1000.0 / (2 * SAMPLE_RATE)
+                            )
+                            chunk = echo.process(chunk, input_delay_ms=in_delay)
+                        else:
+                            chunk = echo.process(chunk)
 
-                wire_data = raw
-                if wire.sample_rate != SAMPLE_RATE:
-                    wire_data, wire_resample_state = audioop.ratecv(
-                        wire_data, 2, CHANNELS, SAMPLE_RATE,
-                        wire.sample_rate, wire_resample_state,
-                    )
-                wire_data = encoder.encode(wire_data)
+                    wire_data = wire_resampler.process(chunk) if wire_resampler is not None else chunk
+                    wire_data = encoder.encode(wire_data)
 
-                fi = TIRTCFRAMEINFO()
-                fi.stream_id = AI_AUDIO_STREAM_ID
-                fi.media     = wire.media
-                fi.flags     = wire.flags
-                fi.reserved  = 0
-                fi.ts        = audio_ts_ms & 0xFFFFFFFF
-                fi.length    = len(wire_data)
+                    fi = TIRTCFRAMEINFO()
+                    fi.stream_id = AI_AUDIO_STREAM_ID
+                    fi.media     = wire.media
+                    fi.flags     = wire.flags
+                    fi.reserved  = 0
+                    fi.ts        = audio_ts_ms & 0xFFFFFFFF
+                    fi.length    = len(wire_data)
 
-                buf = (ctypes.c_uint8 * len(wire_data)).from_buffer_copy(wire_data)
-                rc = sdk.TiRtcSendAudioStream(hconn, ctypes.byref(fi), buf)
-                if rc in CONN_FATAL_ERRORS:
-                    _media_failed(generation, "AI 音频连接已关闭，请重新发起对话")
-                    break
-                audio_ts_ms += AUDIO_PKT_MS
+                    buf = (ctypes.c_uint8 * len(wire_data)).from_buffer_copy(wire_data)
+                    rc = sdk.TiRtcSendAudioStream(hconn, ctypes.byref(fi), buf)
+                    if rc in CONN_FATAL_ERRORS:
+                        _media_failed(generation, "AI 音频连接已关闭，请重新发起对话")
+                        return
+                    audio_ts_ms += AUDIO_PKT_MS
 
     except Exception:
         _media_failed(generation, "AI 麦克风采集失败，请检查设备后重新发起对话")
     finally:
+        if capture_resampler is not None:
+            capture_resampler.close()
+        if wire_resampler is not None:
+            wire_resampler.close()
         if encoder is not None:
             encoder.close()
         _log("麦克风采集线程退出")
@@ -734,11 +777,14 @@ def _speaker_play_worker(generation: int) -> None:
 
     decoder = None
     recorder = None
+    playback_resampler = None
     recording_failed = False
     receive_dir, device_id = _receive_dir, _device_id
     try:
         decoder = AudioCodec(_down_audio_format, encode=False)
-        from audio_device import open_output_stream
+        import audio_device as _audio_device
+        open_output_stream = _audio_device.open_output_stream
+        _stream_latency_ms = getattr(_audio_device, "stream_latency_ms", lambda _s: 0.0)
         if webrtc_audio is None:
             spk, actual = open_output_stream(device, SAMPLE_RATE, CHANNELS, AI_PLAYBACK_PKT_MS)
         else:
@@ -747,24 +793,41 @@ def _speaker_play_worker(generation: int) -> None:
                 callback=webrtc_audio.output_callback,
             )
             webrtc_audio.playback_rate = actual
-        rate_note = f"{actual}Hz" if actual == SAMPLE_RATE else f"{SAMPLE_RATE}Hz → 重采样到 {actual}Hz"
+        rate_note = f"{actual}Hz" if actual == SAMPLE_RATE else f"{SAMPLE_RATE}Hz → AudioResampler → {actual}Hz"
         _info(f"扬声器播放线程启动  设备=[{device}] {sd.query_devices(device)['name']}  {rate_note}")
 
-        playback_resample_state = None
         playback_resample_rates = None
-        frames  = actual * AI_PLAYBACK_PKT_MS // 1000
+        frames = actual * AI_PLAYBACK_PKT_MS // 1000
         target_bytes = frames * 2
         silence = b'\x00' * target_bytes
+        last_sample = 0
+        need_fade_in = False
+        fade_ms = 4.0
 
         with spk:
             while not _stream_stop.is_set():
+                if _playback_flush_event.is_set():
+                    _playback_flush_event.clear()
+                    if playback_resampler is not None:
+                        playback_resampler.reset()
+                    if webrtc_audio is None and last_sample != 0:
+                        tail = desktop_sound.make_fade_out_tail(last_sample, fade_ms, actual, frames)
+                        last_sample = 0
+                        need_fade_in = True
+                        spk.write(tail)
                 try:
                     item = _play_queue.get(timeout=AI_PLAYBACK_PKT_MS / 1000)
                 except queue.Empty:
                     if _stream_stop.is_set():
                         break
                     if webrtc_audio is None:
-                        spk.write(silence)
+                        if last_sample != 0:
+                            tail = desktop_sound.make_fade_out_tail(last_sample, fade_ms, actual, frames)
+                            last_sample = 0
+                            spk.write(tail)
+                        else:
+                            spk.write(silence)
+                        need_fade_in = True
                     elif not spk.active:
                         raise RuntimeError("AI audio output stream stopped")
                     continue
@@ -815,30 +878,51 @@ def _speaker_play_worker(generation: int) -> None:
                         recording_failed = True
                         _warn("AI 下行录音失败，请检查磁盘空间和目录权限；继续播放")
                 data = decoder.decode(data)
+                if not data:
+                    continue
+
+                scaled_src = desktop_sound.speaker_pcm(data, sample_rate=source_rate)
+                if webrtc_audio is None and need_fade_in:
+                    scaled_src = desktop_sound.apply_fade_in(scaled_src, fade_ms, source_rate, start_sample=0)
+                    need_fade_in = False
+                ref_pcm = scaled_src
 
                 if source_rate != actual:
                     rates = (source_rate, actual)
-                    if playback_resample_rates != rates:
-                        playback_resample_state = None
+                    if playback_resampler is None or playback_resample_rates != rates:
+                        if playback_resampler is not None:
+                            playback_resampler.close()
+                        playback_resampler = AudioResampler(source_rate, actual, channels=CHANNELS)
                         playback_resample_rates = rates
-                    data, playback_resample_state = audioop.ratecv(
-                        data, 2, CHANNELS, source_rate, actual,
-                        playback_resample_state,
-                    )
+                    pcm = playback_resampler.process(scaled_src)
                 else:
-                    playback_resample_state = None
+                    if playback_resampler is not None:
+                        playback_resampler.close()
+                        playback_resampler = None
                     playback_resample_rates = None
-                if data:
-                    pcm = desktop_sound.speaker_pcm(data)
+                    pcm = scaled_src
+
+                if pcm:
                     if webrtc_audio is not None:
                         webrtc_audio.queue_playback(pcm, spk, _stream_stop)
                     else:
+                        if len(pcm) >= 2:
+                            last_sample = int(np.frombuffer(pcm[-2:], dtype=np.int16)[0])
                         if echo is not None:
-                            echo.feed_far_end(pcm, source_rate=actual)
+                            out_delay = (
+                                _stream_latency_ms(spk)
+                                + (playback_resampler.latency_ms if playback_resampler is not None else 0.0)
+                            )
+                            if hasattr(echo, "set_output_delay_ms"):
+                                echo.feed_far_end(ref_pcm, source_rate=source_rate, output_delay_ms=out_delay)
+                            else:
+                                echo.feed_far_end(ref_pcm, source_rate=source_rate)
                         spk.write(pcm)
     except Exception:
         _media_failed(generation, "AI 扬声器播放失败，请检查设备后重新发起对话")
     finally:
+        if playback_resampler is not None:
+            playback_resampler.close()
         if decoder is not None:
             decoder.close()
         if recorder is not None:
@@ -915,6 +999,7 @@ def start_session(peer_id: str, token: str, audio_file: str = "", device_id: str
                 _play_queue.get_nowait()
             except queue.Empty:
                 break
+        _playback_flush_event.clear()
         _session_state = "CONNECTING"
         _device_id = device_id
 

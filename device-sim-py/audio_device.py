@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-"""audio_device.py — 音频设备抽象（Windows: WASAPI/MME；Linux/macOS: PortAudio 默认）
+"""audio_device.py — 音频设备抽象（Windows: WASAPI 优先 + MME 兜底；Linux/macOS: PortAudio 默认）
 
-依赖：sounddevice（requirements-audio.txt）、numpy/soxr（requirements.txt）
+依赖：sounddevice（requirements-audio.txt）、numpy/av（requirements.txt）
 """
 
 try:
@@ -19,6 +19,7 @@ except ImportError:
     soxr = None
     HAS_SOXR = False
 
+from collections import deque
 import desktop_sound
 import queue
 import sys
@@ -27,11 +28,18 @@ import time
 
 import numpy as np
 
+from audio_resampler import AudioResampler
+
 SAMPLE_RATE = 16000
 CHANNELS = 1
 DTYPE = "int16"
 AUDIO_PKT_MS = 40
 AUDIO_PKT_BYTES = SAMPLE_RATE * 2 * CHANNELS * AUDIO_PKT_MS // 1000  # 1280 bytes PCM
+
+DEFAULT_JITTER_BUFFER_MS = 60
+DEFAULT_HIGH_WATER_MS = 180
+DEFAULT_TARGET_WATER_MS = 60
+DEFAULT_FADE_MS = 4
 
 # ── 设备选择关键词 ────────────────────────────────────────────────────────
 _MIC_PREFER = [
@@ -44,86 +52,260 @@ _SPK_PREFER = [
 ]
 
 
-def open_input_stream(device: "int | None", target_rate: int = 16000,
-                      channels: int = 1, pkt_ms: int = 20, *, callback=None) -> "tuple[object, int]":
-    """打开麦克风输入流：target_rate → MME target_rate → 原生率+soxr
+# ── 多声道降混 / 上混与流延迟工具 ──────────────────────────────────────────
 
-    返回 (RawInputStream, actual_rate)。多平台通用（Win/Mac/Linux）。
+def downmix_to_mono(pcm: bytes, channels: int) -> bytes:
+    """Overflow-safe int16 multi-channel average downmix to mono."""
+    if channels <= 1 or not pcm:
+        return pcm if isinstance(pcm, bytes) else bytes(pcm)
+    samples = np.frombuffer(pcm, dtype=np.int16)
+    usable = (len(samples) // channels) * channels
+    if usable == 0:
+        return b""
+    frames = samples[:usable].reshape(-1, channels).astype(np.int32)
+    mono = np.clip(np.rint(frames.mean(axis=1)), -32768.0, 32767.0).astype(np.int16)
+    return mono.tobytes()
+
+
+def upmix_from_mono(pcm: bytes, channels: int) -> bytes:
+    """Replicate mono int16 samples evenly across all output channels."""
+    if channels <= 1 or not pcm:
+        return pcm if isinstance(pcm, bytes) else bytes(pcm)
+    usable = (len(pcm) // 2) * 2
+    if usable == 0:
+        return b""
+    mono = np.frombuffer(pcm, dtype=np.int16, count=usable // 2)
+    return np.repeat(mono, channels).tobytes()
+
+
+def stream_latency_ms(stream) -> float:
+    """Safely read PortAudio stream latency in milliseconds (0.0 if unavailable)."""
+    if stream is None:
+        return 0.0
+    raw = getattr(stream, "latency", None)
+    if isinstance(raw, (tuple, list)) and raw:
+        raw = raw[-1]
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if 0.0 <= raw <= 2.0:
+            return float(raw) * 1000.0
+    return 0.0
+
+
+class _MonoInputStreamWrapper:
+    """Wraps a multi-channel RawInputStream to expose mono int16 frames transparently."""
+
+    def __init__(self, stream, actual_channels: int):
+        self._stream = stream
+        self.channels = 1
+        self.actual_channels = actual_channels
+
+    def read(self, frames: int):
+        data, overflowed = self._stream.read(frames)
+        return downmix_to_mono(bytes(data), self.actual_channels), overflowed
+
+    def __enter__(self):
+        self._stream.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._stream.__exit__(*args)
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+class _MonoOutputStreamWrapper:
+    """Wraps a multi-channel RawOutputStream to accept mono int16 frames transparently."""
+
+    def __init__(self, stream, actual_channels: int):
+        self._stream = stream
+        self.channels = 1
+        self.actual_channels = actual_channels
+
+    def write(self, data):
+        return self._stream.write(upmix_from_mono(bytes(data), self.actual_channels))
+
+    def __enter__(self):
+        self._stream.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._stream.__exit__(*args)
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+def _query_device_info(device: "int | None", want_input: bool) -> "dict | None":
+    if not HAS_SD or not hasattr(sd, "query_devices"):
+        return None
+    kind = "input" if want_input else "output"
+    try:
+        info = sd.query_devices(device, kind=kind)
+        if isinstance(info, dict):
+            return info
+    except TypeError:
+        # Some minimal test fakes define query_devices(device) without kind=.
+        if device is not None:
+            try:
+                info = sd.query_devices(device)
+                if isinstance(info, dict):
+                    return info
+            except Exception:
+                return None
+    except Exception:
+        return None
+    return None
+
+
+def _fallback_channel_counts(dev_info: "dict | None", want_input: bool, requested: int) -> list[int]:
+    if requested != 1 or not dev_info:
+        return []
+    key = "max_input_channels" if want_input else "max_output_channels"
+    max_ch = int(dev_info.get(key, 0) or 0)
+    if max_ch <= 1:
+        return []
+    candidates = []
+    for ch in (min(2, max_ch), max_ch):
+        if ch > 1 and ch not in candidates:
+            candidates.append(ch)
+    return candidates
+
+
+def _open_audio_stream(
+    device: "int | None",
+    target_rate: int,
+    channels: int = 1,
+    pkt_ms: int = 20,
+    *,
+    want_input: bool,
+    callback=None,
+    start_stream: bool = False,
+) -> "tuple[object, int]":
+    """统一打开策略：目标率 → 本设备原生率（WASAPI/CoreAudio + AudioResampler）→ MME 兜底。
+
+    每个候选采样率均优先尝试 requested channels，失败时自动回退至设备支持的多声道并透明降混/上混。
     """
     if not HAS_SD:
         raise RuntimeError("sounddevice 未安装")
-    options = {"callback": callback} if callback is not None else {}
 
-    def _try(dev, rate):
+    stream_cls = sd.RawInputStream if want_input else sd.RawOutputStream
+    last_error: "Exception | None" = None
+
+    def _try_one(dev, rate: int, ch: int):
+        nonlocal last_error
+        blocksize = (rate * pkt_ms // 1000) if pkt_ms > 0 else 0
+        options = {}
+        if callback is not None:
+            if channels == 1 and ch > 1:
+                if want_input:
+                    def _wrapped_in_cb(indata, frames, timing, status):
+                        callback(downmix_to_mono(bytes(indata), ch), frames, timing, status)
+                    options["callback"] = _wrapped_in_cb
+                else:
+                    def _wrapped_out_cb(outdata, frames, timing, status):
+                        mono_buf = bytearray(frames * 2)
+                        callback(mono_buf, frames, timing, status)
+                        outdata[:] = upmix_from_mono(mono_buf, ch)
+                    options["callback"] = _wrapped_out_cb
+            else:
+                options["callback"] = callback
+
+        stream = None
         try:
-            return sd.RawInputStream(
-                samplerate=rate, channels=channels, dtype="int16",
-                blocksize=rate * pkt_ms // 1000,
-                device=dev, latency="low", **options,
+            stream = stream_cls(
+                samplerate=rate,
+                channels=ch,
+                dtype=DTYPE,
+                blocksize=blocksize,
+                device=dev,
+                latency="low",
+                **options,
             )
-        except sd.PortAudioError:
+            if start_stream:
+                stream.start()
+            if channels == 1 and ch > 1 and callback is None:
+                if want_input:
+                    stream = _MonoInputStreamWrapper(stream, ch)
+                else:
+                    stream = _MonoOutputStreamWrapper(stream, ch)
+            return stream
+        except sd.PortAudioError as exc:
+            last_error = exc
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
             return None
 
-    s = _try(device, target_rate)
-    if s:
+    # 1a. 优先直接以目标采样率 + 请求声道数打开（不额外查询设备信息，兼容极简 mock）。
+    s = _try_one(device, target_rate, channels)
+    if s is not None:
         return s, target_rate
 
-    # MME fallback (Windows only, safe to try everywhere)
-    if device is not None:
-        mme = _find_mme_peer(device, want_input=True)
-        if mme is not None:
-            s = _try(mme, target_rate)
-            if s:
-                return s, target_rate
+    # 仅在 1a 失败后查询一次当前设备信息（供多声道回退与原生采样率共用）。
+    dev_info = _query_device_info(device, want_input)
+    extra_channels = _fallback_channel_counts(dev_info, want_input, channels)
 
-    # 兜底：原生采样率 + 调用方用 soxr 重采样
-    native = int(sd.query_devices(device, kind="input")["default_samplerate"])
-    s = sd.RawInputStream(
-        samplerate=native, channels=channels, dtype="int16",
-        blocksize=native * pkt_ms // 1000,
-        device=device, latency="low", **options,
+    # 1b. 同设备目标采样率 + 多声道回退（如仅支持 2ch/4ch/6ch 的 WASAPI/CoreAudio 设备）。
+    for ch in extra_channels:
+        s = _try_one(device, target_rate, ch)
+        if s is not None:
+            return s, target_rate
+
+    # 2. 同设备原生采样率（优先保留 WASAPI/CoreAudio 低延迟通路，配合高质量 AudioResampler）。
+    native = int(dev_info["default_samplerate"]) if dev_info and dev_info.get("default_samplerate") else 0
+    if native > 0 and native != target_rate:
+        for ch in [channels, *extra_channels]:
+            s = _try_one(device, native, ch)
+            if s is not None:
+                return s, native
+
+    # 3. Windows MME 兜底（仅当 WASAPI 目标率与原生率均无法打开时才回退）。
+    if device is not None:
+        mme = _find_mme_peer(device, want_input=want_input)
+        if mme is not None:
+            mme_info = _query_device_info(mme, want_input)
+            mme_extra_ch = _fallback_channel_counts(mme_info, want_input, channels)
+            for ch in [channels, *mme_extra_ch]:
+                s = _try_one(mme, target_rate, ch)
+                if s is not None:
+                    return s, target_rate
+            mme_native = int(mme_info["default_samplerate"]) if mme_info and mme_info.get("default_samplerate") else 0
+            if mme_native > 0 and mme_native != target_rate:
+                for ch in [channels, *mme_extra_ch]:
+                    s = _try_one(mme, mme_native, ch)
+                    if s is not None:
+                        return s, mme_native
+
+    if last_error is not None:
+        raise last_error
+    raise sd.PortAudioError(f"无法打开音频流 device={device} target_rate={target_rate}")
+
+
+def open_input_stream(device: "int | None", target_rate: int = 16000,
+                      channels: int = 1, pkt_ms: int = 20, *, callback=None) -> "tuple[object, int]":
+    """打开麦克风输入流：WASAPI/默认目标率 → 原生率+AudioResampler → MME 兜底（含多声道降混）。
+
+    返回 (RawInputStream, actual_rate)。多平台通用（Win/Mac/Linux）。
+    """
+    return _open_audio_stream(
+        device, target_rate, channels=channels, pkt_ms=pkt_ms,
+        want_input=True, callback=callback, start_stream=False,
     )
-    return s, native
 
 
 def open_output_stream(device: "int | None", target_rate: int = 16000,
                        channels: int = 1, pkt_ms: int = 20, *, callback=None) -> "tuple[object, int]":
-    """打开扬声器输出流：target_rate → MME target_rate → 原生率+soxr
+    """打开扬声器输出流：WASAPI/默认目标率 → 原生率+AudioResampler → MME 兜底（含多声道上混）。
 
     返回 (RawOutputStream, actual_rate)。多平台通用（Win/Mac/Linux）。
     """
-    if not HAS_SD:
-        raise RuntimeError("sounddevice 未安装")
-    options = {"callback": callback} if callback is not None else {}
-
-    def _try(dev, rate):
-        try:
-            return sd.RawOutputStream(
-                samplerate=rate, channels=channels, dtype="int16",
-                blocksize=rate * pkt_ms // 1000,
-                device=dev, latency="low", **options,
-            )
-        except sd.PortAudioError:
-            return None
-
-    s = _try(device, target_rate)
-    if s:
-        return s, target_rate
-
-    if device is not None:
-        mme = _find_mme_peer(device, want_input=False)
-        if mme is not None:
-            s = _try(mme, target_rate)
-            if s:
-                return s, target_rate
-
-    native = int(sd.query_devices(device, kind="output")["default_samplerate"])
-    s = sd.RawOutputStream(
-        samplerate=native, channels=channels, dtype="int16",
-        blocksize=native * pkt_ms // 1000,
-        device=device, latency="low", **options,
+    return _open_audio_stream(
+        device, target_rate, channels=channels, pkt_ms=pkt_ms,
+        want_input=False, callback=callback, start_stream=False,
     )
-    return s, native
 
 
 _MME_MAX_NAME_LEN = 31
@@ -144,12 +326,15 @@ def _mme_name_matches(target_name: str, mme_name: str) -> bool:
 
 def _find_mme_peer(device_idx: int, want_input: bool) -> "int | None":
     """找同名硬件的 MME 设备 index（兼容 Windows MME 31 字符名称截断）。"""
-    if not HAS_SD:
+    if not HAS_SD or not hasattr(sd, "query_devices") or not hasattr(sd, "query_hostapis"):
         return None
-    devices = sd.query_devices()
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return None
     if not isinstance(device_idx, int) or device_idx < 0 or device_idx >= len(devices):
         return None
-    hostapis = sd.query_hostapis()
     mme_api = next((i for i, h in enumerate(hostapis) if "MME" in h["name"]), None)
     if mme_api is None:
         return None
@@ -349,65 +534,27 @@ class MicCapture:
 
     def _open(self):
         dev = self._device if self._device is not None else sd.default.device[0]
-        frames = SAMPLE_RATE * self._pkt_ms // 1000
+        if self._resampler is not None and hasattr(self._resampler, "close"):
+            self._resampler.close()
         self._resampler = None
         self._rate = SAMPLE_RATE
 
-        # 三级策略：直开 → MME → 原生率+重采样
-        s = self._try_open_input(dev, SAMPLE_RATE, self._pkt_ms)
-        if s:
-            self._stream = s
-            self._rate = SAMPLE_RATE
-            return
+        stream, actual_rate = _open_audio_stream(
+            dev, SAMPLE_RATE, channels=CHANNELS, pkt_ms=self._pkt_ms,
+            want_input=True, start_stream=True,
+        )
+        self._stream = stream
+        self._rate = actual_rate
+        if actual_rate != SAMPLE_RATE:
+            self._resampler = AudioResampler(actual_rate, SAMPLE_RATE, channels=CHANNELS)
+            print(f"[audio_device] 麦克风: 原生 {actual_rate}Hz → AudioResampler 重采样到 16kHz")
 
-        mme = _find_mme_peer(dev, want_input=True)
-        if mme is not None:
-            s = self._try_open_input(mme, SAMPLE_RATE, self._pkt_ms)
-            if s:
-                self._stream = s
-                self._rate = SAMPLE_RATE
-                return
-
-        if HAS_SOXR:
-            native = int(sd.query_devices(dev, kind="input")["default_samplerate"])
-            frames = native * self._pkt_ms // 1000
-            stream = sd.RawInputStream(
-                samplerate=native, channels=CHANNELS, dtype=DTYPE,
-                blocksize=frames, device=dev, latency="low",
-            )
-            try:
-                stream.start()
-            except Exception:
-                stream.close()
-                raise
-            self._stream = stream
-            self._resampler = soxr.ResampleStream(
-                native, SAMPLE_RATE, CHANNELS,
-                dtype='int16', quality='HQ',
-            )
-            self._rate = native
-            print(f"[audio_device] 麦克风: 原生 {native}Hz → soxr 重采样到 16kHz")
-        else:
-            raise RuntimeError("无法以 16kHz 打开麦克风，且 soxr 未安装")
-
-    @staticmethod
-    def _try_open_input(device: int, rate: int, pkt_ms: int = AUDIO_PKT_MS) -> "sd.RawInputStream | None":
-        frames = rate * pkt_ms // 1000
-        stream = None
-        try:
-            stream = sd.RawInputStream(
-                samplerate=rate, channels=CHANNELS, dtype=DTYPE,
-                blocksize=frames, device=device, latency="low",
-            )
-            stream.start()
-            return stream
-        except sd.PortAudioError:
-            if stream is not None:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
-            return None
+    def input_delay_ms(self) -> float:
+        """Estimated capture-to-read latency in ms (PortAudio ADC + resampler + pending)."""
+        adc_ms = stream_latency_ms(self._stream)
+        resampler_ms = float(getattr(self._resampler, "latency_ms", 0.0) or 0.0)
+        pending_ms = len(self._pcm_pending) * 1000.0 / (2 * SAMPLE_RATE)
+        return adc_ms + resampler_ms + pending_ms
 
     def read(self) -> bytes:
         """返回连续的指定帧长 PCM；重采样器输出按样本缓存，不补零或截断。"""
@@ -427,13 +574,17 @@ class MicCapture:
                         self._open()
                     else:
                         raise
-            pcm = np.frombuffer(bytes(pkt), dtype=np.int16)
+            raw_chunk = bytes(pkt)
             if self._resampler is not None:
-                pcm = self._resampler.resample_chunk(pcm)
-            self._pcm_pending.extend(pcm.tobytes())
+                if hasattr(self._resampler, "process"):
+                    raw_chunk = self._resampler.process(raw_chunk)
+                else:
+                    pcm = np.frombuffer(raw_chunk, dtype=np.int16)
+                    raw_chunk = self._resampler.resample_chunk(pcm).tobytes()
+            self._pcm_pending.extend(raw_chunk)
         raw = bytes(self._pcm_pending[:self._packet_bytes])
         del self._pcm_pending[:self._packet_bytes]
-        return desktop_sound.microphone_pcm(raw)
+        return desktop_sound.microphone_pcm(raw, sample_rate=SAMPLE_RATE)
 
     def close(self):
         self._pcm_pending.clear()
@@ -444,14 +595,173 @@ class MicCapture:
             except Exception:
                 pass
             self._stream = None
+        if self._resampler is not None and hasattr(self._resampler, "close"):
+            self._resampler.close()
+        self._resampler = None
 
 
-# ── SpeakerPlayback ────────────────────────────────────────────────────────
+# ── PlaybackJitterBuffer & SpeakerPlayback ─────────────────────────────────
+
+class PlaybackJitterBuffer:
+    """Thread-safe jitter buffer with pre-buffering, high-water trimming, and flush signaling."""
+
+    def __init__(
+        self,
+        jitter_buffer_ms: float = DEFAULT_JITTER_BUFFER_MS,
+        high_water_ms: float = DEFAULT_HIGH_WATER_MS,
+        target_water_ms: float = DEFAULT_TARGET_WATER_MS,
+    ):
+        self.jitter_buffer_ms = max(0.0, float(jitter_buffer_ms))
+        self.high_water_ms = max(self.jitter_buffer_ms, float(high_water_ms))
+        self.target_water_ms = min(self.high_water_ms, max(0.0, float(target_water_ms)))
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._frames: "deque[tuple[bytes, int, float]]" = deque()
+        self._buffered_ms = 0.0
+        self._buffering = self.jitter_buffer_ms > 0.0
+        self._dropped = 0
+        self._closed = False
+        self._splice_occurred = False
+        self._flushed = False
+        self._need_resume_fade = True
+
+    @property
+    def buffered_ms(self) -> float:
+        with self._lock:
+            return self._buffered_ms
+
+    @property
+    def dropped(self) -> int:
+        with self._lock:
+            return self._dropped
+
+    @property
+    def is_buffering(self) -> bool:
+        with self._lock:
+            return self._buffering
+
+    def qsize(self) -> int:
+        with self._lock:
+            return len(self._frames)
+
+    def empty(self) -> bool:
+        with self._lock:
+            return not self._frames
+
+    def push(self, data: bytes, source_rate: int) -> int:
+        if not data or source_rate <= 0:
+            return 0
+        frame_ms = len(data) * 1000.0 / (2 * source_rate)
+        dropped_now = 0
+        with self._cond:
+            if self._closed:
+                return 0
+            self._frames.append((data, int(source_rate), frame_ms))
+            self._buffered_ms += frame_ms
+            if self._buffered_ms > self.high_water_ms:
+                while len(self._frames) > 1 and self._buffered_ms > self.target_water_ms:
+                    _, _, old_ms = self._frames.popleft()
+                    self._buffered_ms = max(0.0, self._buffered_ms - old_ms)
+                    self._dropped += 1
+                    dropped_now += 1
+                if dropped_now > 0 and not self._buffering:
+                    self._splice_occurred = True
+            if self._buffering and self._buffered_ms >= self.jitter_buffer_ms:
+                self._buffering = False
+                self._need_resume_fade = True
+            self._cond.notify_all()
+        return dropped_now
+
+    def pop(self, timeout: float = 0.01) -> "tuple[bytes | None, int, str]":
+        """Pop the next frame or return a state event.
+
+        Events: 'closed', 'flushed', 'buffering', 'underflow', 'audio', 'audio_resume', 'audio_splice'.
+        """
+        with self._cond:
+            if self._closed:
+                return None, 0, "closed"
+            if self._flushed:
+                self._flushed = False
+                return None, 0, "flushed"
+
+            if self._buffering:
+                if self._buffered_ms < self.jitter_buffer_ms and timeout > 0:
+                    self._cond.wait(timeout=timeout)
+                    if self._closed:
+                        return None, 0, "closed"
+                    if self._flushed:
+                        self._flushed = False
+                        return None, 0, "flushed"
+                if self._buffered_ms < self.jitter_buffer_ms:
+                    return None, 0, "buffering"
+                self._buffering = False
+                self._need_resume_fade = True
+
+            if not self._frames:
+                if timeout > 0:
+                    self._cond.wait(timeout=timeout)
+                    if self._closed:
+                        return None, 0, "closed"
+                    if self._flushed:
+                        self._flushed = False
+                        return None, 0, "flushed"
+                if not self._frames:
+                    self._buffering = self.jitter_buffer_ms > 0.0
+                    self._splice_occurred = False
+                    self._need_resume_fade = True
+                    return None, 0, "underflow"
+
+            data, source_rate, frame_ms = self._frames.popleft()
+            self._buffered_ms = max(0.0, self._buffered_ms - frame_ms)
+            if self._need_resume_fade:
+                self._need_resume_fade = False
+                self._splice_occurred = False
+                return data, source_rate, "audio_resume"
+            if self._splice_occurred:
+                self._splice_occurred = False
+                return data, source_rate, "audio_splice"
+            return data, source_rate, "audio"
+
+    def flush(self) -> None:
+        with self._cond:
+            was_playing = not self._buffering
+            self._frames.clear()
+            self._buffered_ms = 0.0
+            self._buffering = self.jitter_buffer_ms > 0.0
+            self._splice_occurred = False
+            self._need_resume_fade = True
+            if was_playing:
+                self._flushed = True
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._frames.clear()
+            self._buffered_ms = 0.0
+            self._cond.notify_all()
+
+
+def _feed_echo_far_end(echo, pcm: bytes, source_rate: int, output_delay_ms: float) -> None:
+    if hasattr(echo, "set_output_delay_ms"):
+        echo.feed_far_end(pcm, source_rate=source_rate, output_delay_ms=output_delay_ms)
+    else:
+        echo.feed_far_end(pcm, source_rate=source_rate)
+
 
 class SpeakerPlayback:
-    """扬声器播放：接收 PCM int16，自动重采样到扬声器原生率"""
+    """扬声器播放：60ms 抖动缓冲 + 淡入淡出防爆音 + 高质量抗混叠重采样到原生率。"""
 
-    def __init__(self, device: "int | None" = None, diagnostic=False):
+    def __init__(
+        self,
+        device: "int | None" = None,
+        diagnostic=False,
+        *,
+        jitter_buffer_ms: float = DEFAULT_JITTER_BUFFER_MS,
+        high_water_ms: float = DEFAULT_HIGH_WATER_MS,
+        target_water_ms: float = DEFAULT_TARGET_WATER_MS,
+        fade_ms: float = DEFAULT_FADE_MS,
+    ):
         if not HAS_SD:
             raise RuntimeError("sounddevice 未安装，无法使用扬声器")
         self._diagnostic = diagnostic
@@ -464,142 +774,180 @@ class SpeakerPlayback:
         self._stream = None
         self._native_rate = SAMPLE_RATE
         self._current_source_rate: "int | None" = None
-        self._queue: "queue.Queue[tuple[bytes, int] | None]" = queue.Queue(maxsize=20)
+        self._jitter_buffer = PlaybackJitterBuffer(
+            jitter_buffer_ms=jitter_buffer_ms,
+            high_water_ms=high_water_ms,
+            target_water_ms=target_water_ms,
+        )
+        self._fade_ms = max(0.0, float(fade_ms))
+        self._volume_smoother = desktop_sound.GainSmoother()
         self._stop_event = threading.Event()
-        self._resampler = None
+        self._resampler: "AudioResampler | None" = None
         self._opened = threading.Event()
+        self._open_error: "Exception | None" = None
         self._thread = threading.Thread(
             target=self._worker, daemon=True, name="spk-worker",
         )
         self._thread.start()
         self._opened.wait(timeout=5.0)
+        if self._open_error is not None:
+            raise RuntimeError(f"无法打开扬声器设备 [{self._device}]") from self._open_error
 
     def set_diagnostics(self, enabled):
         self._diagnostic = bool(enabled)
         self._next_diagnostic = 0
 
-    def _open_output(self, device: int, rate: int) -> "sd.RawOutputStream | None":
-        try:
-            return sd.RawOutputStream(
-                samplerate=rate, channels=CHANNELS, dtype=DTYPE,
-                blocksize=0, device=device, latency="low",
-            )
-        except sd.PortAudioError:
-            return None
+    def output_delay_ms(self) -> float:
+        """Estimated write-to-DAC latency in ms (PortAudio DAC + resampler)."""
+        dac_ms = stream_latency_ms(self._stream)
+        resampler_ms = float(getattr(self._resampler, "latency_ms", 0.0) or 0.0)
+        return dac_ms + resampler_ms
 
     def _worker(self):
-        import numpy as np
         dev = self._device if self._device is not None else sd.default.device[1]
-
-        # 三级打开策略
-        s = self._open_output(dev, SAMPLE_RATE)
-        if not s:
-            mme = _find_mme_peer(dev, want_input=False)
-            if mme is not None:
-                s = self._open_output(mme, SAMPLE_RATE)
-            if not s and HAS_SOXR:
-                native = int(sd.query_devices(dev, kind="output")["default_samplerate"])
-                self._native_rate = native
-                s = sd.RawOutputStream(
-                    samplerate=native, channels=CHANNELS, dtype=DTYPE,
-                    blocksize=0, device=dev, latency="low",
-                )
-                self._resampler = soxr.ResampleStream(
-                    SAMPLE_RATE, native, CHANNELS, dtype='int16', quality='QQ',
-                )
-                self._current_source_rate = SAMPLE_RATE
-            elif not s:
-                raise RuntimeError(f"无法打开扬声器设备 [{dev}]")
+        try:
+            s, actual_rate = _open_audio_stream(
+                dev, SAMPLE_RATE, channels=CHANNELS, pkt_ms=0,
+                want_input=False, start_stream=False,
+            )
+        except Exception as exc:
+            self._open_error = exc
+            self._opened.set()
+            raise RuntimeError(f"无法打开扬声器设备 [{dev}]") from exc
 
         self._stream = s
-        native_frames = self._native_rate * 20 // 1000
-        silence = b'\x00' * native_frames * 2
+        self._native_rate = actual_rate
+        if actual_rate != SAMPLE_RATE:
+            self._resampler = AudioResampler(SAMPLE_RATE, actual_rate, channels=CHANNELS)
+            self._current_source_rate = SAMPLE_RATE
+
+        # 10ms silence quantum keeps PortAudio continuously fed without 500ms starvation.
+        idle_samples = max(1, self._native_rate * 10 // 1000)
+        silence = bytes(idle_samples * 2)
+        last_native_sample = 0
 
         with self._stream:
             self._opened.set()
             while not self._stop_event.is_set():
-                try:
-                    item = self._queue.get(timeout=0.5)
-                except queue.Empty:
-                    self._stream.write(silence)
-                    continue
-                if item is None:
+                wait_sec = 0.010 if self._jitter_buffer.is_buffering else 0.005
+                data, source_rate, event = self._jitter_buffer.pop(timeout=wait_sec)
+                if event == "closed":
                     break
-                data, source_rate = item
+                if event in ("underflow", "flushed"):
+                    if self._resampler is not None:
+                        self._resampler.reset()
+                    tail = desktop_sound.make_fade_out_tail(
+                        last_native_sample, self._fade_ms, self._native_rate, idle_samples,
+                    )
+                    had_signal = last_native_sample != 0
+                    last_native_sample = 0
+                    try:
+                        if had_signal:
+                            echo = self.echo
+                            if echo is not None:
+                                _feed_echo_far_end(
+                                    echo, tail, self._native_rate,
+                                    output_delay_ms=stream_latency_ms(self._stream),
+                                )
+                        self._stream.write(tail)
+                    except sd.PortAudioError:
+                        if self._diagnostic:
+                            print('[room-audio] 扬声器声卡写入失败，播放线程停止', flush=True)
+                        break
+                    continue
+                if event == "buffering" or data is None:
+                    try:
+                        self._stream.write(silence)
+                    except sd.PortAudioError:
+                        if self._diagnostic:
+                            print('[room-audio] 扬声器声卡写入失败，播放线程停止', flush=True)
+                        break
+                    continue
 
-                # 动态重采样：当 source_rate 变化时重建 ResampleStream（QQ 为实时逐帧低延迟模式）
+                # Apply smooth volume gain at source_rate so AEC far-end reference
+                # shares exact gain and avoids 16k -> 48k -> 16k roundtrip distortion.
+                target_gain = max(0.0, desktop_sound.volume / 100.0)
+                scaled_src = self._volume_smoother.apply(data, target_gain, sample_rate=source_rate)
+
+                if event == "audio_resume":
+                    scaled_src = desktop_sound.apply_fade_in(
+                        scaled_src, self._fade_ms, source_rate, start_sample=0,
+                    )
+                elif event == "audio_splice":
+                    scaled_src = desktop_sound.apply_fade_in(
+                        scaled_src, self._fade_ms, source_rate, start_sample=last_native_sample,
+                    )
+
+                ref_pcm = scaled_src
                 if source_rate != self._native_rate:
-                    if (self._resampler is None
-                            or self._current_source_rate != source_rate):
-                        if HAS_SOXR:
-                            self._resampler = soxr.ResampleStream(
-                                source_rate, self._native_rate, CHANNELS,
-                                dtype='int16', quality='QQ',
-                            )
-                            self._current_source_rate = source_rate
-                        else:
-                            # 没有 soxr 就无法重采样，跳过
-                            continue
-                    pcm = np.frombuffer(data, dtype=np.int16)
-                    pcm = self._resampler.resample_chunk(pcm)
-                    if len(pcm) == 0:
+                    if self._resampler is None or self._current_source_rate != source_rate:
+                        if self._resampler is not None:
+                            self._resampler.close()
+                        self._resampler = AudioResampler(source_rate, self._native_rate, channels=CHANNELS)
+                        self._current_source_rate = source_rate
+                    out_pcm = self._resampler.process(scaled_src)
+                    if not out_pcm:
                         continue
-                    data = pcm.tobytes()
                 else:
-                    self._resampler = None
+                    if self._resampler is not None:
+                        self._resampler.close()
+                        self._resampler = None
                     self._current_source_rate = None
+                    out_pcm = scaled_src
+
+                if len(out_pcm) >= 2:
+                    last_native_sample = int(np.frombuffer(out_pcm[-2:], dtype=np.int16)[0])
+
                 try:
-                    pcm = desktop_sound.speaker_pcm(data)
                     echo = self.echo
                     if echo is not None:
-                        echo.feed_far_end(pcm, source_rate=self._native_rate)
-                    self._stream.write(pcm)
-                    self._written_samples += len(data) // 2
+                        _feed_echo_far_end(
+                            echo, ref_pcm, source_rate,
+                            output_delay_ms=self.output_delay_ms(),
+                        )
+                    self._stream.write(out_pcm)
+                    self._written_samples += len(out_pcm) // 2
                     self._written_frames += 1
                     if self._diagnostic and time.monotonic() >= self._next_diagnostic:
                         self._next_diagnostic = time.monotonic() + 2
                         print(f'[room-audio] 扬声器声卡写入 frames={self._written_frames} '
                               f'rate={self._native_rate} audio_ms={self._written_samples*1000//self._native_rate} '
-                              f'queue={self._queue.qsize()} dropped={self._playback_dropped}', flush=True)
+                              f'queue={self._jitter_buffer.qsize()} buf_ms={self._jitter_buffer.buffered_ms:.0f} '
+                              f'dropped={self._playback_dropped}', flush=True)
                 except sd.PortAudioError:
                     if self._diagnostic:
                         print('[room-audio] 扬声器声卡写入失败，播放线程停止', flush=True)
                     break
 
     def play(self, data: bytes, source_rate: int = 16000):
-        """推入播放队列。source_rate: 输入数据的采样率（默认 16kHz）。"""
-        if not self._opened.is_set() or not self._thread.is_alive():
+        """推入抖动缓冲队列。source_rate: 输入数据的采样率（默认 16kHz）。"""
+        if not self._opened.is_set() or not self._thread or not self._thread.is_alive():
             if self._diagnostic and time.monotonic() >= self._next_diagnostic:
                 self._next_diagnostic = time.monotonic() + 2
                 print('[room-audio] 扬声器未就绪或播放线程已停止，音频未入队', flush=True)
             return
-        try:
-            self._queue.put_nowait((data, source_rate))
-        except queue.Full:
-            self._playback_dropped += 1
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self._queue.put_nowait((data, source_rate))
-            except queue.Full:
-                pass
+        dropped = self._jitter_buffer.push(data, source_rate)
+        if dropped:
+            self._playback_dropped += dropped
 
     def flush(self):
         """Drop queued audio after the last remote talkback sender leaves."""
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
+        jb = getattr(self, "_jitter_buffer", None)
+        if jb is not None:
+            jb.flush()
+        legacy_q = getattr(self, "_queue", None)
+        if legacy_q is not None:
+            while True:
+                try:
+                    legacy_q.get_nowait()
+                except queue.Empty:
+                    break
 
     def close(self):
         self._stop_event.set()
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
+        jb = getattr(self, "_jitter_buffer", None)
+        if jb is not None:
+            jb.close()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5.0)
         if self._stream:
@@ -609,8 +957,9 @@ class SpeakerPlayback:
             except Exception:
                 pass
             self._stream = None
-        # Release nanobind-backed soxr objects before interpreter shutdown.
-        self._resampler = None
+        if self._resampler is not None:
+            self._resampler.close()
+            self._resampler = None
         self._current_source_rate = None
         self._thread = None
 

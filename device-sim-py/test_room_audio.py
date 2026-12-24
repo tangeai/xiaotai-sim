@@ -83,3 +83,20 @@ class RoomAudioDiagnosticsTests(unittest.TestCase):
         self.assertEqual(closed_after_read, ['read-done', 'closed'])
         self.assertEqual(len(result), 1)
         self.assertIsNone(audio.capture())
+
+    def test_room_audio_16k_to_8k_uses_anti_aliasing_resampler(self):
+        audio = RoomAudio('pcm_s16le_8khz', 'pcm_s16le_8khz')
+        t = np.arange(16000, dtype=np.float64) / 16000.0
+        tone_5500 = (np.sin(2.0 * np.pi * 5500.0 * t) * 20000.0).astype(np.int16)
+        chunks = [tone_5500[i:i + 320].tobytes() for i in range(0, 16000, 320)]
+        audio.mic = mock.Mock()
+        audio.mic.read.side_effect = chunks
+        audio.mic.input_delay_ms.return_value = 20.0
+
+        outs = [np.frombuffer(audio.capture()[0], dtype=np.int16) for _ in range(50)]
+        y = np.concatenate(outs).astype(np.float64)[800:-800]
+        in_rms = float(np.sqrt(np.mean(tone_5500.astype(np.float64) ** 2)))
+        out_rms = float(np.sqrt(np.mean(y ** 2)))
+        db = 20.0 * np.log10(max(out_rms, 1e-12) / in_rms)
+        self.assertLess(db, -70.0)
+        audio.close()

@@ -98,6 +98,52 @@ class AcousticEchoCancellerTests(unittest.TestCase):
                     auto_gain_control=False,
                 )
 
+    def test_stream_delay_uses_dac_and_adc_latencies_with_10ms_subframe_stepping(self):
+        apm = Mock()
+        frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
+        rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
+        with patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            echo = AcousticEchoCanceller(sample_rate=16000)
+        self.addCleanup(echo.close)
+
+        pcm_20ms = b"\x01\x02" * 320
+        pcm_40ms = b"\x03\x04" * 640
+        # Speaker DAC latency = 40ms; feed 20ms (2 subframes -> render leads 40ms, 50ms).
+        with patch("rtc_aec.time.monotonic", return_value=10.000):
+            echo.feed_far_end(pcm_20ms, source_rate=16000, output_delay_ms=40.0)
+        # Process 40ms (4 subframes) with Mic ADC latency = 30ms.
+        # Subframes captured at ages 60, 50, 40, 30ms -> delays = 50 + [60, 50, 40, 30] = [110, 100, 90, 80].
+        with patch("rtc_aec.time.monotonic", return_value=10.005):
+            echo.process(pcm_40ms, input_delay_ms=30.0)
+
+        delays = [call.args[0] for call in apm.set_stream_delay_ms.call_args_list]
+        self.assertEqual(delays, [110, 100, 90, 80])
+
+    def test_stream_delay_clamped_to_0_500_ms_and_resamples_48k_far_end(self):
+        apm = Mock()
+        frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
+        rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
+        with patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            echo = AcousticEchoCanceller(sample_rate=16000)
+        self.addCleanup(echo.close)
+
+        # Feed 20ms @ 48kHz (960 samples) -> must produce 2x10ms reverse frames at 16kHz.
+        pcm_48k_20ms = bytes(960 * 2)
+        with patch("rtc_aec.time.monotonic", return_value=20.000):
+            echo.feed_far_end(pcm_48k_20ms, source_rate=48000, output_delay_ms=400.0)
+        self.assertEqual(apm.process_reverse_stream.call_count, 2)
+
+        # Huge input delay -> clamped to 500ms.
+        with patch("rtc_aec.time.monotonic", return_value=20.010):
+            echo.process(bytes(320), input_delay_ms=300.0)
+        self.assertEqual(apm.set_stream_delay_ms.call_args.args[0], 500)
+
+        # Negative timing -> clamped to 0ms.
+        with patch("rtc_aec.time.monotonic", return_value=20.010):
+            echo.feed_far_end(bytes(320), source_rate=16000, dac_time=19.900)
+            echo.process(bytes(320), adc_time=20.100)
+        self.assertEqual(apm.set_stream_delay_ms.call_args.args[0], 0)
+
 
 class WebRtcAiAudioTests(unittest.TestCase):
     def test_capture_gap_is_reported_on_first_retained_frame_and_clocks_align(self):
@@ -168,3 +214,69 @@ class WebRtcAiAudioTests(unittest.TestCase):
         near_end_amplitude = 2 * np.hypot(np.mean(double_talk * np.sin(phase)),
                                          np.mean(double_talk * np.cos(phase)))
         self.assertGreater(near_end_amplitude, .4 * 4500)
+
+    def test_output_callback_fades_out_on_underflow_and_fades_in_on_resume(self):
+        apm = Mock()
+        frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
+        rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
+        with patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            audio = WebRtcAiAudio()
+        self.addCleanup(audio.close)
+
+        stream = SimpleNamespace(active=True)
+        stop = threading.Event()
+        status = SimpleNamespace(input_overflow=False, output_underflow=False)
+        timing = SimpleNamespace(currentTime=10.0, outputBufferDacTime=10.02)
+        tone = np.full(audio.frame_samples, 16000, dtype=np.int16).tobytes()
+        out = bytearray(audio.frame_bytes)
+
+        # 1) Play one full frame cleanly.
+        audio.queue_playback(tone, stream, stop)
+        audio.output_callback(out, audio.frame_samples, timing, status)
+        self.assertEqual(bytes(out), tone)
+
+        # 2) Queue empty -> underflow fades smoothly from 16000 down to 0 (no abrupt jump).
+        audio.output_callback(out, audio.frame_samples, timing, status)
+        fade_out = np.frombuffer(out, dtype=np.int16)
+        self.assertGreater(int(fade_out[0]), 12000)
+        self.assertEqual(int(fade_out[-1]), 0)
+        self.assertLess(int(np.max(np.abs(np.diff(fade_out.astype(np.int32))))), 500)
+
+        # 3) Resume after underflow -> fades smoothly in from 0 up to 16000.
+        audio.queue_playback(tone, stream, stop)
+        audio.output_callback(out, audio.frame_samples, timing, status)
+        fade_in = np.frombuffer(out, dtype=np.int16)
+        self.assertEqual(int(fade_in[0]), 0)
+        self.assertEqual(int(fade_in[-1]), 16000)
+        self.assertLess(int(np.max(np.abs(np.diff(fade_in.astype(np.int32))))), 500)
+
+    def test_flush_playback_clears_queued_audio_with_fade_out(self):
+        apm = Mock()
+        frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
+        rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
+        with patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            audio = WebRtcAiAudio()
+        self.addCleanup(audio.close)
+
+        stream = SimpleNamespace(active=True)
+        stop = threading.Event()
+        status = SimpleNamespace(input_overflow=False, output_underflow=False)
+        timing = SimpleNamespace(currentTime=10.0, outputBufferDacTime=10.02)
+        tone = np.full(audio.frame_samples, 16000, dtype=np.int16).tobytes()
+        out = bytearray(audio.frame_bytes)
+
+        for _ in range(3):
+            audio.queue_playback(tone, stream, stop)
+        audio.output_callback(out, audio.frame_samples, timing, status)
+        self.assertEqual(bytes(out), tone)
+
+        # User interrupts -> flush drops remaining queued frames and fades smoothly to 0.
+        audio.flush_playback()
+        audio.output_callback(out, audio.frame_samples, timing, status)
+        flushed = np.frombuffer(out, dtype=np.int16)
+        self.assertGreater(int(flushed[0]), 12000)
+        self.assertEqual(int(flushed[-1]), 0)
+
+        # Next callback is pure silence (no stale queued tail!).
+        audio.output_callback(out, audio.frame_samples, timing, status)
+        self.assertEqual(bytes(out), bytes(audio.frame_bytes))

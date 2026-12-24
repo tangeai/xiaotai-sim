@@ -24,7 +24,6 @@ _STATE_FIELDS = {
     "recv_video_path": "_recv_video_path",
     "stream_thread": "_stream_thread",
     "mic_thread": "_mic_thread",
-    "speaker_thread": "_speaker_thread",
     "video_thread": "_video_thread",
     "hconn": "_hconn",
     "hw_audio": "_hw_audio",
@@ -32,7 +31,6 @@ _STATE_FIELDS = {
     "hw_mic_device": "_hw_mic_device",
     "hw_spk_device": "_hw_spk_device",
     "hw_spk": "_hw_spk",
-    "play_queue": "_play_queue",
     "receive_work": "_receive_work",
     "echo_gate": "_echo_gate",
     "session_video_capable": "_session_video_capable",
@@ -237,10 +235,26 @@ class RtcCallMediaTests(unittest.TestCase):
 
             self.assertIsNotNone(rtc_call_media._mic_thread)
             self.assertTrue(rtc_call_media._mic_thread.started)
-            self.assertIsNotNone(rtc_call_media._speaker_thread)
-            self.assertTrue(rtc_call_media._speaker_thread.started)
             self.assertIsNone(rtc_call_media._stream_thread)
             rtc_call_media.stop()
+
+    def test_process_audio_frame_feeds_speaker_directly_without_double_queue(self):
+        rtc_call_media._hw_audio = True
+        rtc_call_media._hw_spk = mock.Mock()
+        rtc_call_media._stream_stop.clear()
+
+        fi = rtc_call_media.TIRTCFRAMEINFO()
+        fi.media = rtc_call_media.TIRTC_AUDIO_ALAW
+        fi.flags = rtc_call_media.TIRTC_AUDIOSAMPLE_16K16B1C
+        fi.length = 320
+        alaw_payload = b"\xd5" * 320
+
+        rtc_call_media._process_audio_frame(fi, alaw_payload)
+
+        rtc_call_media._hw_spk.play.assert_called_once()
+        pcm_arg = rtc_call_media._hw_spk.play.call_args.args[0]
+        self.assertEqual(len(pcm_arg), 640)
+        self.assertEqual(rtc_call_media._hw_spk.play.call_args.kwargs["source_rate"], 16000)
 
     def test_start_ignores_duplicate_start_when_media_thread_is_alive(self):
         with tempfile.TemporaryDirectory() as root:
