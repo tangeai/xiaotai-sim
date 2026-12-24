@@ -863,12 +863,29 @@ class TerminalControllerTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
 
         loop_stop = threading.Event()
-        with mock.patch.object(sys, "stdin", io.StringIO("quit\n")), \
-                redirect_stdout(io.StringIO()) as loop_out:
+        terminal._readline = mock.Mock(side_effect=["quit\n", ""])
+        with redirect_stdout(io.StringIO()) as loop_out:
             terminal.run_cmd_loop(loop_stop)
         self.assertTrue(loop_stop.is_set())
         self.assertIn("quit", loop_out.getvalue())
         self.assertNotIn("未知命令", loop_out.getvalue())
+
+        # Verify Windows interactive console (msvcrt) also exits cleanly on "quit".
+        win_terminal = TerminalController(coordinator, voip, ai, call)
+        win_stop = threading.Event()
+        console = mock.Mock()
+        console.kbhit.return_value = True
+        console.getwch.side_effect = list("quit\r")
+        stdin = mock.Mock()
+        stdin.isatty.return_value = True
+        with mock.patch("session_router.os.name", "nt"), \
+                mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.dict(sys.modules, {"msvcrt": console}), \
+                mock.patch.object(sys, "stdin", stdin), \
+                redirect_stdout(io.StringIO()) as win_out:
+            win_terminal.run_cmd_loop(win_stop)
+        self.assertTrue(win_stop.is_set())
+        self.assertNotIn("未知命令", win_out.getvalue())
 
 
 if __name__ == "__main__":
