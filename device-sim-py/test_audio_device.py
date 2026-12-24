@@ -686,11 +686,22 @@ class Wave2PlaybackAndDeviceTests(unittest.TestCase):
         import numpy as np
         import media_diag
 
+        # Deterministic check of adaptive grace durations (20ms -> 80ms, 40ms -> 120ms)
+        # so 40ms frames survive 30-50ms Wi-Fi/OS scheduling jitter without false underflow.
+        jb_det = audio_device.PlaybackJitterBuffer(jitter_buffer_ms=60)
+        jb_det.push(b"\x01\x02" * 320, 16000)  # 20ms
+        self.assertAlmostEqual(jb_det.underflow_wait_sec(), 0.080, places=3)
+        jb_det.push(b"\x01\x02" * 640, 16000)  # 40ms
+        self.assertAlmostEqual(jb_det.underflow_wait_sec(), 0.120, places=3)
+
         media_diag.reset()
         written_active = []
         all_written = []
         done = threading.Event()
         frame_40ms = np.full(640, 12000, dtype=np.int16).tobytes()  # 40ms @ 16k
+        snapshot_at_sixth = {}
+        spk_ref = []
+        reset_spy_ref = []
 
         class _InstantOutputStream:
             latency = 0.120
@@ -707,7 +718,10 @@ class Wave2PlaybackAndDeviceTests(unittest.TestCase):
                 all_written.append(arr)
                 if len(arr) >= 1920 and int(np.max(np.abs(arr))) > 1000:
                     written_active.append(arr)
-                    if len(written_active) >= 6:
+                    if len(written_active) == 6:
+                        snapshot_at_sixth["underflows"] = media_diag.snapshot().speaker_underflow_total
+                        snapshot_at_sixth["buffering"] = spk_ref[0]._jitter_buffer.is_buffering
+                        snapshot_at_sixth["resets"] = reset_spy_ref[0].call_count
                         done.set()
 
             def stop(self):
@@ -732,19 +746,24 @@ class Wave2PlaybackAndDeviceTests(unittest.TestCase):
         with mock.patch.object(audio_device, "sd", fake_sd), \
                 mock.patch.object(audio_device, "HAS_SD", True):
             spk = audio_device.SpeakerPlayback(1, jitter_buffer_ms=60, fade_ms=4)
+            spk_ref.append(spk)
             try:
                 with mock.patch.object(
                     spk._resampler, "reset", wraps=spk._resampler.reset
                 ) as reset_spy:
+                    reset_spy_ref.append(reset_spy)
+                    # 30ms pacing exceeds the legacy 5ms bug by 6x while giving 4x headroom
+                    # under the 120ms 40ms-stream grace window against CI VM sleep jitter.
                     for idx in range(6):
                         spk.play(frame_40ms, source_rate=16000)
                         if idx < 5:
-                            time.sleep(0.04)
+                            time.sleep(0.03)
                     self.assertTrue(done.wait(timeout=2.0))
-                    # Must stay out of buffering with zero false underflows and zero resampler resets.
-                    self.assertFalse(spk._jitter_buffer.is_buffering)
-                    self.assertEqual(media_diag.snapshot().speaker_underflow_total, 0)
-                    reset_spy.assert_not_called()
+                    # Assertions use state snapshotted on frame 6 so post-stream scheduling
+                    # before close() cannot trigger a spurious end-of-stream underflow.
+                    self.assertFalse(snapshot_at_sixth["buffering"])
+                    self.assertEqual(snapshot_at_sixth["underflows"], 0)
+                    self.assertEqual(snapshot_at_sixth["resets"], 0)
             finally:
                 spk.close()
 

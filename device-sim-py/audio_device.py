@@ -42,8 +42,8 @@ DEFAULT_HIGH_WATER_MS = 180
 DEFAULT_TARGET_WATER_MS = 60
 DEFAULT_FADE_MS = 4
 DEFAULT_MAX_BUFFER_WAIT_MS = 80
-DEFAULT_UNDERFLOW_GRACE_MS = 60
-DEFAULT_UNDERFLOW_GRACE_MAX_MS = 150
+DEFAULT_UNDERFLOW_GRACE_MS = 80
+DEFAULT_UNDERFLOW_GRACE_MAX_MS = 180
 
 # ── 设备选择关键词 ────────────────────────────────────────────────────────
 _MIC_PREFER = [
@@ -654,7 +654,7 @@ class PlaybackJitterBuffer:
             if self._underflow_grace_ms is not None:
                 return self._underflow_grace_ms / 1000.0
             frame_based_ms = (
-                self._last_frame_ms * 1.5 + 20.0
+                self._last_frame_ms * 2.0 + 40.0
                 if self._last_frame_ms > 0.0
                 else 0.0
             )
