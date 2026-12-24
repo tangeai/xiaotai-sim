@@ -48,6 +48,20 @@ from tirtc_sdk import (
 TALKBACK_STREAM_ID = 14
 TALKBACK_VIDEO_STREAM_ID = 15
 MAX_STREAM_CONNECTIONS = sdk.TIRTC_REFERENCE_MAX_CONNECTIONS
+_BUSY_KEYFRAME_BACKOFF_MS = 250
+_AUDIO_MAX_CONSECUTIVE_ERRORS = 10
+
+
+def _send_buffer_ready(hconn_val: int) -> bool:
+    """Return True when the connection send buffer is below 50% capacity."""
+    fn = getattr(sdk, "TiRtcGetSendBufferUsed", None)
+    if not callable(fn):
+        return True
+    try:
+        used = int(fn(ctypes.c_void_p(hconn_val)))
+    except Exception:
+        return True
+    return used < (sdk.TIRTC_MAX_SEND_BUFFER_BYTES // 2)
 
 
 @dataclass
@@ -58,6 +72,8 @@ class _StreamConnection:
     talkback_subscribed: bool = False
     talkback_video_subscribed: bool = False
     video_waiting_for_key_frame: bool = False
+    busy_recovery_pending: bool = False
+    busy_until_ms: int = 0
     received_video_subscription: bool = False
     consecutive_send_failures: int = 0
 
@@ -372,6 +388,17 @@ def _now_ms() -> int:
     return int(time.monotonic() * 1000)
 
 
+def _video_frame_ms(source: MediaSource) -> float:
+    getter = getattr(source, "video_fps", None)
+    fps = getter() if callable(getter) else getter
+    if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0:
+        return 1000.0 / float(fps)
+    return VIDEO_FRAME_MS
+
+
+def _video_catchup_limit_ms(frame_ms: float) -> float:
+    return max(200.0, 4.0 * frame_ms)
+
 
 def _stream_worker(source: MediaSource) -> None:
     global _active_thread, _live_video
@@ -380,15 +407,21 @@ def _stream_worker(source: MediaSource) -> None:
     _log("共享推流线程启动")
 
     has_video = source.has_video()
-    audio_pts_ms  = 0
+    video_frame_ms = _video_frame_ms(source)
+    video_catchup_limit_ms = _video_catchup_limit_ms(video_frame_ms)
+    decoupled_audio = live_audio and has_video
+    audio_pts_ms  = 0.0
     video_pts_ms  = 0.0 if has_video else float("inf")
     first_video   = True
     wall_start_ms = _now_ms()
     audio_was_enabled = False
     video_was_enabled = False
+    audio_stop = threading.Event()
+    audio_thread: threading.Thread | None = None
 
     def _send_to_targets(targets, fi, buf, is_video: bool,
-                         is_key_frame: bool = False) -> None:
+                         is_key_frame: bool = False,
+                         elapsed_ms: int = 0) -> None:
         for hconn_val in targets:
             with _send_lock:
                 with _state_lock:
@@ -423,6 +456,8 @@ def _stream_worker(source: MediaSource) -> None:
                         if connection.video_waiting_for_key_frame:
                             _info(f"H5 关键帧已发送 hconn={hconn_val:#x} stream={fi.stream_id} bytes={fi.length}")
                         connection.video_waiting_for_key_frame = False
+                        connection.busy_recovery_pending = False
+                        connection.busy_until_ms = 0
                 elif rc not in (
                         TIRTC_E_BUSY, TIRTC_E_INVALID_HANDLE,
                         TIRTC_E_CONN_CLOSED) and not disconnect:
@@ -431,18 +466,10 @@ def _stream_worker(source: MediaSource) -> None:
             if rc == TIRTC_E_BUSY and is_video:
                 with _state_lock:
                     connection = _connections.get(hconn_val)
-                    newly_waiting = (
-                        connection is not None and
-                        not connection.video_waiting_for_key_frame
-                    )
                     if connection is not None:
                         connection.video_waiting_for_key_frame = True
-                    video_subscribers = sum(
-                        not item.pending and item.send_video_subscribed
-                        for item in _connections.values()
-                    )
-                if newly_waiting and video_subscribers == 1:
-                    _request_key_frame()
+                        connection.busy_recovery_pending = True
+                        connection.busy_until_ms = elapsed_ms + _BUSY_KEYFRAME_BACKOFF_MS
             elif rc < 0 and rc not in (
                     TIRTC_E_BUSY, TIRTC_E_INVALID_HANDLE,
                     TIRTC_E_CONN_CLOSED) and not disconnect:
@@ -459,29 +486,99 @@ def _stream_worker(source: MediaSource) -> None:
                     _schedule_flush_talkback_if_unused()
                     sdk.TiRtcDisconnect(hconn)
 
-    def _send_audio(targets) -> bool:
+    def _maybe_request_busy_key_frame(targets, elapsed_ms: int) -> None:
+        candidates = []
+        with _state_lock:
+            video_subscribers = sum(
+                not item.pending and item.send_video_subscribed
+                for item in _connections.values()
+            )
+            if not (video_subscribers == 1 or _live_video):
+                return
+            for hconn_val in targets:
+                connection = _connections.get(hconn_val)
+                if (connection is not None and not connection.pending
+                        and connection.busy_recovery_pending
+                        and elapsed_ms >= connection.busy_until_ms):
+                    candidates.append(hconn_val)
+        ready = [hconn_val for hconn_val in candidates if _send_buffer_ready(hconn_val)]
+        if not ready:
+            return
+        should_request = False
+        with _state_lock:
+            for hconn_val in ready:
+                connection = _connections.get(hconn_val)
+                if connection is not None and connection.busy_recovery_pending:
+                    connection.busy_recovery_pending = False
+                    should_request = True
+        if should_request:
+            _request_key_frame()
+
+    def _send_audio(targets, pts_ms: float | None = None, *,
+                    live_clock: bool = False) -> "tuple[bool, float]":
         nonlocal audio_pts_ms
         packet = source.next_audio_packet()
         if packet is None:
-            return False
+            return False, (audio_pts_ms if pts_ms is None else pts_ms)
+        if _stop_event.is_set() or audio_stop.is_set():
+            return False, (audio_pts_ms if pts_ms is None else pts_ms)
         pkt, duration_ms = packet
         audio_format = source.get_audio_format()
+        if live_clock:
+            elapsed = max(0, _now_ms() - wall_start_ms)
+            prev_pts = audio_pts_ms if pts_ms is None else pts_ms
+            current_pts = float(elapsed) if prev_pts < 0 or elapsed > prev_pts else prev_pts + duration_ms
+        else:
+            current_pts = audio_pts_ms if pts_ms is None else pts_ms
 
         fi = TIRTCFRAMEINFO()
         fi.stream_id = AUDIO_STREAM_ID
         fi.media     = audio_format.media
         fi.flags     = audio_format.flags
         fi.reserved  = 0
-        fi.ts        = int(audio_pts_ms) & 0xFFFFFFFF
+        fi.ts        = int(current_pts) & 0xFFFFFFFF
         fi.length    = len(pkt)
 
         buf = (ctypes.c_uint8 * len(pkt)).from_buffer_copy(pkt)
         _send_to_targets(targets, fi, buf, False)
-        audio_pts_ms += duration_ms
-        return True
+        next_pts = current_pts if live_clock else current_pts + duration_ms
+        if pts_ms is None:
+            audio_pts_ms = next_pts
+        return True, next_pts
 
-    def _send_video(targets) -> bool:
+    def _audio_worker() -> None:
+        last_audio_pts_ms = -1.0
+        consecutive_errors = 0
+        while not (_stop_event.is_set() or audio_stop.is_set()):
+            with _state_lock:
+                audio_targets = tuple(
+                    hconn_val for hconn_val, connection in _connections.items()
+                    if not connection.pending and
+                    connection.send_audio_subscribed
+                )
+            if not audio_targets:
+                audio_stop.wait(0.01)
+                continue
+            try:
+                ok, last_audio_pts_ms = _send_audio(
+                    audio_targets, last_audio_pts_ms, live_clock=True
+                )
+                if not ok:
+                    break
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                _err(f"上行音频采集发送异常 ({consecutive_errors}): {exc}")
+                if _stop_event.is_set() or audio_stop.is_set():
+                    break
+                if consecutive_errors >= _AUDIO_MAX_CONSECUTIVE_ERRORS:
+                    _err(f"上行音频连续异常 {_AUDIO_MAX_CONSECUTIVE_ERRORS} 次，停止音频采集线程")
+                    break
+                audio_stop.wait(0.05)
+
+    def _send_video(targets, elapsed_ms: int = 0) -> bool:
         nonlocal video_pts_ms, first_video
+        _maybe_request_busy_key_frame(targets, elapsed_ms)
         key_requested = _take_key_frame_request()
         force_key = first_video or key_requested
 
@@ -501,12 +598,19 @@ def _stream_worker(source: MediaSource) -> None:
         fi.length    = len(frame_data)
 
         buf = (ctypes.c_uint8 * len(frame_data)).from_buffer_copy(frame_data)
-        _send_to_targets(targets, fi, buf, True, is_key)
+        _send_to_targets(targets, fi, buf, True, is_key, elapsed_ms=elapsed_ms)
         first_video = False
-        video_pts_ms += VIDEO_FRAME_MS
+        video_pts_ms += video_frame_ms
         return True
 
     try:
+        if decoupled_audio:
+            audio_thread = threading.Thread(
+                target=_audio_worker,
+                daemon=True,
+                name="tirtc-stream-audio",
+            )
+            audio_thread.start()
         while not _stop_event.is_set():
             with _state_lock:
                 audio_targets = tuple(
@@ -534,15 +638,26 @@ def _stream_worker(source: MediaSource) -> None:
             # track is being viewed.  H5 commonly subscribes video first and
             # audio later; pausing the unrequested reader would make its
             # content start behind the already-playing track even if PTS match.
-            audio_clock_enabled = audio_enabled or not live_audio
+            audio_clock_enabled = (not decoupled_audio) and (audio_enabled or not live_audio)
             video_clock_enabled = has_video and (video_enabled or not _live_video)
+            if not audio_clock_enabled and not video_clock_enabled:
+                video_was_enabled = False
+                time.sleep(0.01)
+                continue
+            if audio_clock_enabled and live_audio and not video_clock_enabled:
+                ok, _ = _send_audio(audio_targets, live_clock=True)
+                if not ok:
+                    break
+                continue
             elapsed = _now_ms() - wall_start_ms
             if audio_clock_enabled and not audio_was_enabled:
-                audio_pts_ms = max(audio_pts_ms, elapsed)
+                audio_pts_ms = max(audio_pts_ms, float(elapsed))
             if video_clock_enabled and not video_was_enabled:
                 video_pts_ms = max(video_pts_ms, float(elapsed))
                 first_video = True
                 _request_key_frame()
+            elif video_clock_enabled and elapsed - video_pts_ms > video_catchup_limit_ms:
+                video_pts_ms = float(elapsed)
             audio_was_enabled = audio_clock_enabled
             video_was_enabled = video_clock_enabled
             target_pts = (
@@ -555,12 +670,18 @@ def _stream_worker(source: MediaSource) -> None:
                 continue
 
             if audio_clock_enabled and (not video_clock_enabled or audio_pts_ms <= video_pts_ms):
-                if not _send_audio(audio_targets):
+                ok, _ = _send_audio(audio_targets)
+                if not ok:
                     break
             else:
-                if not _send_video(video_targets):
+                if not _send_video(video_targets, elapsed_ms=elapsed):
                     break
     finally:
+        audio_stop.set()
+        if audio_thread is not None and audio_thread.is_alive():
+            audio_thread.join(timeout=2.0)
+            if audio_thread.is_alive():
+                _warn("上行音频采集线程未在 2 秒内退出")
         source.close()
         with _state_lock:
             if _active_thread is threading.current_thread():

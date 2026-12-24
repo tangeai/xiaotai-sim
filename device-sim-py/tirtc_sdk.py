@@ -99,6 +99,7 @@ TIRTC_OPT_DEVICE_SECRET_KEY  = 2
 TIRTC_OPT_MAX_CONNECTIONS    = 3
 TIRTC_OPT_CLIENT_ID          = 11
 TIRTC_OPT_MAX_SEND_BUFFER    = 8
+TIRTC_MAX_SEND_BUFFER_BYTES  = 512 * 1024
 TIRTC_REFERENCE_MAX_CONNECTIONS = 4
 
 TIRTC_E_BUSY                 = -40006
@@ -214,6 +215,10 @@ TiRtcConnSetUserData = _bind("TiRtcConnSetUserData", ctypes.c_int,
 TiRtcConnGetUserData = _bind("TiRtcConnGetUserData", ctypes.c_void_p,
                                ctypes.c_void_p)
 TiRtcDisconnect      = _bind("TiRtcDisconnect",    ctypes.c_int, ctypes.c_void_p)
+TiRtcGetSendBufferUsed = (
+    _bind("TiRtcGetSendBufferUsed", ctypes.c_size_t, ctypes.c_void_p)
+    if hasattr(_lib, "TiRtcGetSendBufferUsed") else None
+)
 TiRtcSendVideoStream = _bind("TiRtcSendVideoStream", ctypes.c_int,
                                ctypes.c_void_p,
                                ctypes.POINTER(TIRTCFRAMEINFO),

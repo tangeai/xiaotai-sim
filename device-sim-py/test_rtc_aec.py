@@ -65,6 +65,39 @@ class AcousticEchoCancellerTests(unittest.TestCase):
                                           np.mean(double_talk * np.cos(phase)))
         self.assertGreater(near_end_amplitude, .4 * 4500)
 
+    def test_apm_enables_hpf_ns_agc_by_default_and_honors_env_overrides(self):
+        import os
+
+        for cls in (AcousticEchoCanceller, WebRtcAiAudio):
+            with self.subTest(cls=cls.__name__):
+                apm_cls = Mock(return_value=Mock())
+                rtc = SimpleNamespace(AudioFrame=Mock(), AudioProcessingModule=apm_cls)
+                with patch.dict(os.environ, {}, clear=True), \
+                        patch.dict(sys.modules, {"livekit.rtc": rtc}):
+                    inst = cls()
+                    inst.close()
+                apm_cls.assert_called_once_with(
+                    echo_cancellation=True,
+                    high_pass_filter=True,
+                    noise_suppression=True,
+                    auto_gain_control=True,
+                )
+
+                apm_cls.reset_mock()
+                with patch.dict(os.environ, {
+                    "XIAOTAI_AUDIO_HPF": "0",
+                    "XIAOTAI_AUDIO_NS": "false",
+                    "XIAOTAI_AUDIO_AGC": "off",
+                }, clear=True), patch.dict(sys.modules, {"livekit.rtc": rtc}):
+                    inst = cls()
+                    inst.close()
+                apm_cls.assert_called_once_with(
+                    echo_cancellation=True,
+                    high_pass_filter=False,
+                    noise_suppression=False,
+                    auto_gain_control=False,
+                )
+
 
 class WebRtcAiAudioTests(unittest.TestCase):
     def test_capture_gap_is_reported_on_first_retained_frame_and_clocks_align(self):

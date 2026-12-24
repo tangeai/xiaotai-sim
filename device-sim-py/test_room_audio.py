@@ -50,3 +50,36 @@ class RoomAudioDiagnosticsTests(unittest.TestCase):
         self.assertIn('下行解码', output.getvalue())
         args = audio.speaker.play.call_args.args
         self.assertEqual((len(args[0]), args[1]), (640, 8000))
+
+    def test_close_waits_for_in_flight_capture_and_prevents_reopen(self):
+        import threading
+
+        audio = RoomAudio('alaw_8khz', 'alaw_8khz')
+        entered = threading.Event()
+        release = threading.Event()
+        closed_after_read = []
+
+        class _BlockingMic:
+            def read(self):
+                entered.set()
+                release.wait(2.0)
+                closed_after_read.append('read-done')
+                return bytes(640)
+
+            def close(self):
+                closed_after_read.append('closed')
+
+        audio.mic = _BlockingMic()
+        result = []
+        reader = threading.Thread(target=lambda: result.append(audio.capture()))
+        reader.start()
+        self.assertTrue(entered.wait(1.0))
+        closer = threading.Thread(target=audio.close)
+        closer.start()
+        self.assertEqual(closed_after_read, [])
+        release.set()
+        reader.join(2.0)
+        closer.join(2.0)
+        self.assertEqual(closed_after_read, ['read-done', 'closed'])
+        self.assertEqual(len(result), 1)
+        self.assertIsNone(audio.capture())

@@ -1,4 +1,5 @@
 """Local Room microphone and speaker; no cloud recording or microphone control."""
+import threading
 import time
 import numpy as np
 from media_formats import AUDIO_FORMATS
@@ -16,6 +17,8 @@ class RoomAudio:
         self.echo = echo
         self._owned_echo = None
         self._stats = {}
+        self._mic_lock = threading.Lock()
+        self._closed = False
 
     def _level(self, direction, pcm):
         if not self.diagnostic:
@@ -49,9 +52,12 @@ class RoomAudio:
 
     def capture(self):
         from audio_device import MicCapture, select_mic
-        if self.mic is None:
-            self.mic = MicCapture(select_mic(), pkt_ms=20)
-        pcm = self.mic.read()
+        with self._mic_lock:
+            if self._closed:
+                return None
+            if self.mic is None:
+                self.mic = MicCapture(select_mic(), pkt_ms=20)
+            pcm = self.mic.read()
         if self.echo is not None:
             pcm = self.echo.process(pcm)
         self._level("麦克风采集16k", pcm)
@@ -74,13 +80,19 @@ class RoomAudio:
         self.speaker.play(payload, self.down.sample_rate)
 
     def release_mic(self):
-        if self.mic is not None:
-            self.mic.close()
-            self.mic = None
-            self._stats.pop("麦克风采集16k", None)
+        with self._mic_lock:
+            if self.mic is not None:
+                self.mic.close()
+                self.mic = None
+                self._stats.pop("麦克风采集16k", None)
 
     def close(self):
-        self.release_mic()
+        with self._mic_lock:
+            self._closed = True
+            if self.mic is not None:
+                self.mic.close()
+                self.mic = None
+                self._stats.pop("麦克风采集16k", None)
         if self.speaker is not None:
             self.speaker.close()
             self.speaker = None

@@ -15,9 +15,10 @@ class WebRtcAiAudio:
 
     def __init__(self):
         from livekit.rtc import AudioFrame, AudioProcessingModule
+        from rtc_aec import apm_options
 
         self._audio_frame = AudioFrame
-        self._apm = AudioProcessingModule(echo_cancellation=True)
+        self._apm = AudioProcessingModule(**apm_options())
         self._capture = deque(maxlen=8)
         self._capture_sequence = count()
         self._next_capture = 0

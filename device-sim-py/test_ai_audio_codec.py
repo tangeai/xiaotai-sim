@@ -165,3 +165,28 @@ class CodecLifecycleTests(unittest.TestCase):
                     {'input_audio': up, 'output_audio': dict(down, channels=True)}):
             with self.assertRaises(ValueError):
                 validate_ai_audio_response(bad, 'opus_16k', 'alaw_16khz')
+
+    def test_cleared_environment_missing_path_does_not_raise_keyerror(self):
+        from ai_audio_codec import is_opus_encode_available, resolve_default_ai_up_audio_format
+
+        package = mock.Mock()
+        package.locate_file.return_value = 'installed/opus.dll'
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch('ai_audio_codec.sys.platform', 'win32'), \
+                mock.patch('ai_audio_codec.find_library', side_effect=KeyError('PATH')), \
+                mock.patch('ai_audio_codec.distribution', return_value=package), \
+                mock.patch('ai_audio_codec.C.CDLL') as load:
+            self.assertIs(_library('opus'), load.return_value)
+        load.assert_called_once_with('installed/opus.dll')
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch('ai_audio_codec.sys.platform', 'win32'), \
+                mock.patch('ai_audio_codec.find_library', side_effect=KeyError('PATH')), \
+                mock.patch('ai_audio_codec.distribution', side_effect=PackageNotFoundError):
+            self.assertFalse(is_opus_encode_available())
+            self.assertEqual(
+                resolve_default_ai_up_audio_format(
+                    with_mic=True, explicit_format=None, up_audio_format='alaw_8khz',
+                ),
+                'alaw_8khz',
+            )

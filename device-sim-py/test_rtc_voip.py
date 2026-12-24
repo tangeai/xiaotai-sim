@@ -309,7 +309,8 @@ class RtcVoipTests(unittest.TestCase):
                 mock.patch.object(rtc_voip, "open_video_source", return_value=reader) as opened, \
                 mock.patch.object(rtc_voip.sdk, "TiRtcSendVideoStream", side_effect=send) as submit:
             rtc_voip._video_stream_worker(123, "camera://0", media_start_ms=10000)
-        opened.assert_called_once_with("camera://0", "h264", profile=(320, 240, 200000), rotation=0)
+        opened.assert_called_once_with("camera://0", "h264", profile=rtc_voip.WECHAT_CAMERA, rotation=0)
+        self.assertEqual(rtc_voip.WECHAT_CAMERA, (320, 240, 200000, 15))
         self.assertEqual(submit.call_count, 2)
         self.assertEqual(reader.next_frame.call_args_list, [mock.call(force_key=True)] * 2)
 
@@ -886,6 +887,124 @@ class RtcVoipTests(unittest.TestCase):
 
         self.assertEqual(operations, ["send returned", old_handle])
         ended.assert_not_called()
+
+    def test_voip_video_worker_busy_does_not_kill_thread_and_recovers_with_keyframe(self):
+        stop = threading.Event()
+        now = [10.0]
+        buffer_used = [rtc_voip.sdk.TIRTC_MAX_SEND_BUFFER_BYTES]
+        force_keys = []
+        send_calls = 0
+
+        class _Reader:
+            def next_frame(self, force_key=False):
+                force_keys.append((round((now[0] - 10.0) * 1000), force_key))
+                return b"\x00\x00\x00\x01\x65" if force_key else b"\x00\x00\x00\x01\x41", force_key
+
+            def close(self):
+                pass
+
+        def fake_sleep(seconds):
+            now[0] += max(0.067, seconds)
+            if now[0] >= 14.0:
+                buffer_used[0] = 0
+
+        def send_video(_conn, info, _data):
+            nonlocal send_calls
+            send_calls += 1
+            if send_calls <= 12:
+                # 12 consecutive BUSY errors (more than the fatal limit of 10) must NOT kill the thread.
+                now[0] += 0.30
+                return rtc_voip.TIRTC_E_BUSY
+            if send_calls == 13:
+                self.assertEqual(info._obj.flags, rtc_voip.TIRTC_FRAME_FLAG_KEY_FRAME)
+                return 10
+            stop.set()
+            return 10
+
+        with mock.patch.object(rtc_voip, "_stream_stop", stop), \
+                mock.patch.object(rtc_voip, "_up_video_format", "h264"), \
+                mock.patch.object(rtc_voip, "_check_first_h264_frame"), \
+                mock.patch.object(rtc_voip.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(rtc_voip.time, "sleep", side_effect=fake_sleep), \
+                mock.patch.object(rtc_voip, "open_video_source", return_value=_Reader()), \
+                mock.patch.object(rtc_voip.sdk, "TiRtcGetSendBufferUsed",
+                                  side_effect=lambda _h: buffer_used[0]), \
+                mock.patch.object(rtc_voip.sdk, "TiRtcSendVideoStream", side_effect=send_video):
+            rtc_voip._video_stream_worker(0x1234, "camera://0", media_start_ms=10000)
+
+        self.assertEqual(send_calls, 14)
+        self.assertTrue(force_keys[-2][1])
+        self.assertFalse(force_keys[-1][1])
+
+    def test_voip_defers_mic_open_until_connected_skips_sleep_and_preserves_ratecv_state(self):
+        import audioop
+        import numpy as np
+
+        old_hw = rtc_voip._hardware_audio_enabled
+        old_mic_dev = rtc_voip._mic_device
+        old_up_fmt = rtc_voip._up_audio_format
+        old_echo = rtc_voip._audio_echo
+        old_playback = rtc_voip._playback_enabled
+        try:
+            # 1) configure_hardware_audio(True) must NOT instantiate MicCapture during ringing.
+            fake_speaker = mock.Mock()
+            with mock.patch("audio_device.select_mic", return_value=7), \
+                    mock.patch("audio_device.MicCapture") as mic_cls, \
+                    mock.patch.object(rtc_voip, "configure_playback",
+                                      side_effect=lambda enable: setattr(rtc_voip, "_speaker", fake_speaker if enable else None)), \
+                    mock.patch("rtc_aec.create_desktop_aec", return_value=None):
+                rtc_voip.configure_hardware_audio(True, fmt="alaw_8khz")
+                mic_cls.assert_not_called()
+                self.assertIsNone(rtc_voip._mic_capture)
+                self.assertTrue(rtc_voip._hardware_audio_enabled)
+                self.assertEqual(rtc_voip._mic_device, 7)
+
+            # 2) On 0x2000 (_audio_stream_worker), MicCapture opens lazily, uses no software sleep,
+            #    preserves audioop.ratecv state across 40ms frames, and closes on exit.
+            t = np.arange(1280) / 16000.0
+            full_pcm = (np.sin(2 * np.pi * 440.0 * t) * 12000).astype(np.int16).tobytes()
+            chunk1, chunk2 = full_pcm[:1280], full_pcm[1280:]
+            expected_8k, _ = audioop.ratecv(full_pcm, 2, 1, 16000, 8000, None)
+            expected_alaw = rtc_voip.alaw_encode(expected_8k)
+
+            fake_mic = mock.Mock()
+            fake_mic.read.side_effect = [chunk1, chunk2]
+            sent_payloads = []
+            ratecv_states_passed = []
+            real_ratecv = audioop.ratecv
+
+            def tracking_ratecv(fragment, width, nchannels, inrate, outrate, state):
+                ratecv_states_passed.append(state)
+                return real_ratecv(fragment, width, nchannels, inrate, outrate, state)
+
+            def fake_send(_hconn, info, buf):
+                sent_payloads.append(bytes(buf)[:info._obj.length])
+                if len(sent_payloads) >= 2:
+                    rtc_voip._stream_stop.set()
+                return info._obj.length
+
+            rtc_voip._up_audio_format = "alaw_8khz"
+            rtc_voip._audio_echo = None
+            rtc_voip._stream_stop.clear()
+            with mock.patch("audio_device.MicCapture", return_value=fake_mic) as mic_cls, \
+                    mock.patch.object(rtc_voip.audioop, "ratecv", side_effect=tracking_ratecv), \
+                    mock.patch.object(rtc_voip.time, "sleep") as sleep_mock, \
+                    mock.patch.object(rtc_voip.sdk, "TiRtcSendAudioStream", side_effect=fake_send):
+                rtc_voip._audio_stream_worker(0x1234, "", media_start_ms=0)
+
+            mic_cls.assert_called_once_with(7)
+            fake_mic.close.assert_called_once_with()
+            sleep_mock.assert_not_called()
+            self.assertEqual(len(ratecv_states_passed), 2)
+            self.assertIsNone(ratecv_states_passed[0])
+            self.assertIsNotNone(ratecv_states_passed[1])
+            self.assertEqual(b"".join(sent_payloads), expected_alaw)
+        finally:
+            rtc_voip._hardware_audio_enabled = old_hw
+            rtc_voip._mic_device = old_mic_dev
+            rtc_voip._up_audio_format = old_up_fmt
+            rtc_voip._audio_echo = old_echo
+            rtc_voip._playback_enabled = old_playback
 
 
 if __name__ == "__main__":

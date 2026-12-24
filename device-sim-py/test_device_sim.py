@@ -479,6 +479,41 @@ class DeviceSimulatorTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 device_flow.fetch_services("https://open.example")
 
+    def test_default_log_level_is_info_and_hardware_ai_uplink_prefers_opus_16khz(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "platform", "win32"), \
+                mock.patch.object(device_sim_main.sys, "argv", ["device_sim_main.py", "--with-mic"]), \
+                mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
+                mock.patch.dict("sys.modules", {"rtc_ai_hw": mock.Mock()}), \
+                mock.patch("ai_audio_codec.is_opus_encode_available", return_value=True), \
+                mock.patch("ai_audio_codec.validate_live_codecs") as validate_codecs, \
+                mock.patch("audio_device.configure_audio_devices"), \
+                mock.patch.object(device_sim_main, "set_log_level") as set_level, \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                self.assertRaisesRegex(RuntimeError, "discovery"):
+            device_sim_main.main()
+        validate_codecs.assert_called_once_with("opus_16khz", "opus_16khz")
+        set_level.assert_called_once_with("info")
+
+        # Explicit --ai-up-audio-format and --log-level debug remain honored.
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(device_sim_main.sys, "platform", "win32"), \
+                mock.patch.object(device_sim_main.sys, "argv", [
+                    "device_sim_main.py", "--with-mic",
+                    "--ai-up-audio-format", "alaw_8khz", "--log-level", "debug",
+                ]), \
+                mock.patch.object(device_sim_main, "_find_missing_deps", return_value=[]), \
+                mock.patch.dict("sys.modules", {"rtc_ai_hw": mock.Mock()}), \
+                mock.patch("ai_audio_codec.is_opus_encode_available", return_value=True), \
+                mock.patch("ai_audio_codec.validate_live_codecs") as validate_codecs, \
+                mock.patch("audio_device.configure_audio_devices"), \
+                mock.patch.object(device_sim_main, "set_log_level") as set_level, \
+                mock.patch.object(device_sim_main, "fetch_services", side_effect=RuntimeError("discovery")), \
+                self.assertRaisesRegex(RuntimeError, "discovery"):
+            device_sim_main.main()
+        validate_codecs.assert_called_once_with("alaw_8khz", "opus_16khz")
+        set_level.assert_called_once_with("debug")
+
 
 if __name__ == "__main__":
     unittest.main()

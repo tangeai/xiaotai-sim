@@ -30,6 +30,7 @@ from tirtc_sdk import (
     TIRTC_FRAME_FLAG_KEY_FRAME,
     TIRTC_AUDIOSAMPLE_8K16B1C, TIRTC_AUDIOSAMPLE_16K16B1C,
     CONN_FATAL_ERRORS,
+    TIRTC_E_BUSY,
 )
 from media_file_reader import AudioFileReader
 from media_formats import (
@@ -82,6 +83,19 @@ def _err(msg):
 
 AUDIO_PKT_MS   = 20
 VIDEO_FRAME_MS = 1000 / 15  # 15fps
+_BUSY_KEYFRAME_BACKOFF_MS = 250
+
+
+def _send_buffer_ready(hconn) -> bool:
+    """Return True when the connection send buffer is below 50% capacity."""
+    fn = getattr(sdk, "TiRtcGetSendBufferUsed", None)
+    if not callable(fn) or hconn is None:
+        return True
+    try:
+        used = int(fn(hconn))
+    except Exception:
+        return True
+    return used < (sdk.TIRTC_MAX_SEND_BUFFER_BYTES // 2)
 
 
 # ── 媒体流状态 ────────────────────────────────────────────────────────────────
@@ -671,26 +685,54 @@ def _speaker_worker() -> None:
 
 # ── 硬件模式：纯视频发送 ──────────────────────────────────────────────────────
 
+def _reader_video_frame_ms(reader) -> float:
+    fps = getattr(reader, "fps", None)
+    if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0:
+        return 1000.0 / float(fps)
+    return VIDEO_FRAME_MS
+
+
 def _video_only_worker() -> None:
     """文件或摄像头视频 → TiRtcSendVideoStream"""
-    video_pts_ms = 0
+    video_pts_ms = 0.0
     first_video = True
     wall_start_ms = _now_ms()
     seen_generation = -1
+    waiting_for_key_frame = False
+    busy_until_ms = 0
 
     reader = None
     try:
         reader = open_video_source(_send_video_path, _send_video_fmt)
+        video_frame_ms = _reader_video_frame_ms(reader)
+        catchup_limit_ms = max(200.0, 4.0 * video_frame_ms)
         while not _stream_stop.is_set():
             _, video_enabled, generation = _video_state()
             if not video_enabled:
                 time.sleep(0.02)
                 continue
+            elapsed = _now_ms() - wall_start_ms
             if generation != seen_generation:
-                video_pts_ms = max(0, _now_ms() - wall_start_ms)
+                video_pts_ms = max(0.0, float(elapsed))
                 first_video = True
+                waiting_for_key_frame = False
+                busy_until_ms = 0
                 seen_generation = generation
-            result = reader.next_frame(force_key=first_video)
+            elif elapsed - video_pts_ms > catchup_limit_ms:
+                video_pts_ms = float(elapsed)
+            if waiting_for_key_frame:
+                if elapsed < busy_until_ms or not _send_buffer_ready(_hconn):
+                    video_pts_ms += video_frame_ms
+                    elapsed = _now_ms() - wall_start_ms
+                    if video_pts_ms > elapsed:
+                        time.sleep((video_pts_ms - elapsed) / 1000.0)
+                    else:
+                        time.sleep(video_frame_ms / 1000.0)
+                    continue
+                force_key = True
+            else:
+                force_key = first_video
+            result = reader.next_frame(force_key=force_key)
             if result is None:
                 break
             frame_data, is_key = result
@@ -698,7 +740,7 @@ def _video_only_worker() -> None:
             fi = TIRTCFRAMEINFO()
             fi.stream_id = VIDEO_STREAM_ID
             fi.media     = VIDEO_FORMATS[_send_video_fmt].media
-            fi.flags     = TIRTC_FRAME_FLAG_KEY_FRAME if (is_key or first_video) else 0
+            fi.flags     = TIRTC_FRAME_FLAG_KEY_FRAME if (is_key or force_key) else 0
             fi.reserved  = 0
             fi.ts        = int(video_pts_ms) & 0xFFFFFFFF
             fi.length    = len(frame_data)
@@ -709,8 +751,14 @@ def _video_only_worker() -> None:
             rc = sdk.TiRtcSendVideoStream(_hconn, ctypes.byref(fi), buf)
             if rc in CONN_FATAL_ERRORS:
                 break
-            first_video = False
-            video_pts_ms += VIDEO_FRAME_MS
+            if rc == TIRTC_E_BUSY:
+                waiting_for_key_frame = True
+                busy_until_ms = (_now_ms() - wall_start_ms) + _BUSY_KEYFRAME_BACKOFF_MS
+            else:
+                if rc >= 0 and (is_key or force_key):
+                    waiting_for_key_frame = False
+                first_video = False
+            video_pts_ms += video_frame_ms
 
             elapsed = _now_ms() - wall_start_ms
             if video_pts_ms > elapsed:
@@ -746,6 +794,8 @@ def _media_worker(hconn_val: int) -> None:
         _err(f"无法打开设备通话视频源: {exc}")
         return
 
+    video_frame_ms = _reader_video_frame_ms(video_reader)
+    catchup_limit_ms = max(200.0, 4.0 * video_frame_ms)
     audio_pts_ms  = 0
     video_pts_ms  = 0.0 if has_video else float("inf")
     first_video   = True
@@ -753,6 +803,8 @@ def _media_worker(hconn_val: int) -> None:
     seen_generation = -1
     audio_was_enabled = False
     video_was_enabled = False
+    waiting_for_key_frame = False
+    busy_until_ms = 0
 
     def _send_audio_pkt() -> bool:
         nonlocal audio_pts_ms
@@ -776,11 +828,18 @@ def _media_worker(hconn_val: int) -> None:
         audio_pts_ms += duration_ms
         return True
 
-    def _send_video_frame() -> bool:
-        nonlocal video_pts_ms, first_video
+    def _send_video_frame(elapsed_ms: int) -> bool:
+        nonlocal video_pts_ms, first_video, waiting_for_key_frame, busy_until_ms
         if video_reader is None or video_spec is None:
             return False
-        result = video_reader.next_frame(force_key=first_video)
+        if waiting_for_key_frame:
+            if elapsed_ms < busy_until_ms or not _send_buffer_ready(hconn):
+                video_pts_ms += video_frame_ms
+                return True
+            force_key = True
+        else:
+            force_key = first_video
+        result = video_reader.next_frame(force_key=force_key)
         if result is None:
             return False
         frame_data, is_key = result
@@ -788,7 +847,7 @@ def _media_worker(hconn_val: int) -> None:
         fi = TIRTCFRAMEINFO()
         fi.stream_id = VIDEO_STREAM_ID
         fi.media     = video_spec.media
-        fi.flags     = TIRTC_FRAME_FLAG_KEY_FRAME if (is_key or first_video) else 0
+        fi.flags     = TIRTC_FRAME_FLAG_KEY_FRAME if (is_key or force_key) else 0
         fi.reserved  = 0
         fi.ts        = int(video_pts_ms) & 0xFFFFFFFF
         fi.length    = len(frame_data)
@@ -797,8 +856,14 @@ def _media_worker(hconn_val: int) -> None:
         rc = sdk.TiRtcSendVideoStream(hconn, ctypes.byref(fi), buf)
         if rc in CONN_FATAL_ERRORS:
             return False
-        first_video = False
-        video_pts_ms += VIDEO_FRAME_MS
+        if rc == TIRTC_E_BUSY:
+            waiting_for_key_frame = True
+            busy_until_ms = elapsed_ms + _BUSY_KEYFRAME_BACKOFF_MS
+        else:
+            if rc >= 0 and (is_key or force_key):
+                waiting_for_key_frame = False
+            first_video = False
+        video_pts_ms += video_frame_ms
         return True
 
     try:
@@ -815,6 +880,10 @@ def _media_worker(hconn_val: int) -> None:
                     not video_was_enabled or generation != seen_generation):
                 video_pts_ms = max(video_pts_ms, float(elapsed))
                 first_video = True
+                waiting_for_key_frame = False
+                busy_until_ms = 0
+            elif video_enabled and elapsed - video_pts_ms > catchup_limit_ms:
+                video_pts_ms = float(elapsed)
             audio_was_enabled = audio_enabled
             video_was_enabled = video_enabled
             seen_generation = generation
@@ -833,7 +902,7 @@ def _media_worker(hconn_val: int) -> None:
                 if not _send_audio_pkt():
                     break
             else:
-                if not _send_video_frame():
+                if not _send_video_frame(elapsed):
                     break
     except Exception as e:
         _err(f"媒体推流线程异常: {e}")

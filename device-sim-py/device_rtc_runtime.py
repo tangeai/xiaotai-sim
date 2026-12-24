@@ -54,7 +54,7 @@ class RuntimeConfig:
     up_video_format: str = "h264"
     down_video_format: str = "h264"
     hardware_audio: bool = False
-    log_level: str = "debug"
+    log_level: str = "info"
     device_server: str = ""
     recognition_server: str = ""
     ai_up_audio_format: str = ""
@@ -616,7 +616,7 @@ class DeviceRtcRuntime:
             "down_audio_streamid": TALKBACK_STREAM_ID, "down_video_streamid": 15,
             "up_audio_mt": [up.codec], "up_video_mt": video,
             "down_audio_mt": ["alaw"], "down_video_mt": [],
-            "audio_rate": 8000, "audio_channels": 1,
+            "audio_rate": up.sample_rate, "audio_channels": 1,
         }
         presentation = _stream_presentation_env()
         if "aspect_ratio" not in presentation:
@@ -673,6 +673,12 @@ class DeviceRtcRuntime:
     @staticmethod
     def _resolve_ai_defaults(config: RuntimeConfig) -> tuple[str, str, str]:
         """Resolve AI media independently of the shared downlink format."""
+        from ai_audio_codec import resolve_default_ai_up_audio_format
+        ai_up = resolve_default_ai_up_audio_format(
+            with_mic=config.hardware_audio,
+            explicit_format=config.ai_up_audio_format or None,
+            up_audio_format=config.up_audio_format,
+        )
         return (config.ai_up_audio_file or config.up_audio_file,
-                config.ai_up_audio_format or config.up_audio_format,
+                ai_up,
                 config.ai_down_audio_format or DEFAULT_AI_DOWN_AUDIO_FORMAT)
