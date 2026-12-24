@@ -52,6 +52,8 @@ TALKBACK_VIDEO_STREAM_ID = 15
 MAX_STREAM_CONNECTIONS = sdk.TIRTC_REFERENCE_MAX_CONNECTIONS
 _BUSY_KEYFRAME_BACKOFF_MS = 250
 _AUDIO_MAX_CONSECUTIVE_ERRORS = 10
+_MIC_IDLE_RELEASE_SEC = 1.5
+_VIEWER_IDLE_RELEASE_SEC = 3.0
 
 
 def _send_buffer_ready(hconn_val: int) -> bool:
@@ -293,11 +295,18 @@ def _apply_effective_bitrate_unlocked() -> None:
             for conn in _connections.values()
             if not conn.pending and conn.estimated_bitrate_bps > 0
         ]
-    if source is None or not estimates:
+    if source is None:
         return
     updater = getattr(source, "update_video_bitrate", None)
-    if callable(updater):
+    if not callable(updater):
+        return
+    if estimates:
         updater(min(estimates))
+        return
+    bounds_fn = getattr(source, "video_bitrate_bounds", None)
+    bounds = bounds_fn() if callable(bounds_fn) else None
+    if isinstance(bounds, tuple) and len(bounds) == 3 and bounds[2] > 0:
+        updater(int(bounds[2]))
 
 
 def _activate_connection_after_callback(hconn_val: int) -> None:
@@ -321,7 +330,8 @@ def _activate_connection_after_callback(hconn_val: int) -> None:
                 with _state_lock:
                     connection = _connections.pop(hconn_val, None)
                 if connection is not None:
-                    sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
+                    with _send_lock:
+                        sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
                 return
 
         with _state_lock:
@@ -421,7 +431,6 @@ def start_service(
 
 def stop_service() -> None:
     global _service_active, _active_thread, _talkback_work
-    media_diag.stop_periodic()
     with _activation_lock:
         if not _service_active:
             _close_talkback_playback()
@@ -563,8 +572,11 @@ def _stream_worker(source: MediaSource) -> None:
                 with _state_lock:
                     connection = _connections.pop(hconn_val, None)
                 if connection is not None:
+                    if connection.estimated_bitrate_bps > 0:
+                        _apply_effective_bitrate_unlocked()
                     _schedule_flush_talkback_if_unused()
-                    sdk.TiRtcDisconnect(hconn)
+                    with _send_lock:
+                        sdk.TiRtcDisconnect(hconn)
         return sent_ok
 
     def _maybe_request_busy_key_frame(targets, elapsed_ms: int) -> None:
@@ -627,9 +639,19 @@ def _stream_worker(source: MediaSource) -> None:
             audio_pts_ms = next_pts
         return True, next_pts
 
+    def _release_source_mic() -> None:
+        release_fn = getattr(source, "release_mic", None)
+        if callable(release_fn):
+            try:
+                release_fn()
+            except Exception as exc:
+                _warn(f"空闲释放麦克风失败: {exc}")
+
     def _audio_worker() -> None:
         last_audio_pts_ms = -1.0
         consecutive_errors = 0
+        mic_active = False
+        mic_idle_since: float | None = None
         while not (_stop_event.is_set() or audio_stop.is_set()):
             with _state_lock:
                 audio_targets = tuple(
@@ -638,8 +660,19 @@ def _stream_worker(source: MediaSource) -> None:
                     connection.send_audio_subscribed
                 )
             if not audio_targets:
-                audio_stop.wait(0.01)
+                if mic_active:
+                    now = time.monotonic()
+                    if mic_idle_since is None:
+                        mic_idle_since = now
+                    elif now - mic_idle_since >= _MIC_IDLE_RELEASE_SEC:
+                        _release_source_mic()
+                        mic_active = False
+                        mic_idle_since = None
+                poll_sec = min(0.01, max(0.002, _MIC_IDLE_RELEASE_SEC / 4.0))
+                audio_stop.wait(poll_sec)
                 continue
+            mic_idle_since = None
+            mic_active = True
             try:
                 ok, last_audio_pts_ms = _send_audio(
                     audio_targets, last_audio_pts_ms, live_clock=True
@@ -688,6 +721,10 @@ def _stream_worker(source: MediaSource) -> None:
         video_pts_ms += video_frame_ms
         return True
 
+    source_closed = False
+    viewer_idle_since: float | None = None
+    main_mic_active = False
+    main_mic_idle_since: float | None = None
     try:
         if decoupled_audio:
             audio_thread = threading.Thread(
@@ -698,6 +735,7 @@ def _stream_worker(source: MediaSource) -> None:
             audio_thread.start()
         while not _stop_event.is_set():
             with _state_lock:
+                has_connections = bool(_connections)
                 audio_targets = tuple(
                     hconn_val for hconn_val, connection in _connections.items()
                     if not connection.pending and
@@ -708,8 +746,56 @@ def _stream_worker(source: MediaSource) -> None:
                     if not connection.pending and has_video and
                     connection.send_video_subscribed
                 )
+            if has_connections:
+                viewer_idle_since = None
+            else:
+                now = time.monotonic()
+                if viewer_idle_since is None:
+                    viewer_idle_since = now
+                elif now - viewer_idle_since >= _VIEWER_IDLE_RELEASE_SEC:
+                    with _activation_lock:
+                        with _state_lock:
+                            stopped = _stop_event.is_set()
+                            reconnected = bool(_connections)
+                            idle_release = not stopped and not reconnected
+                        if idle_release:
+                            audio_stop.set()
+                            if audio_thread is not None and audio_thread.is_alive():
+                                audio_thread.join(timeout=2.0)
+                                if audio_thread.is_alive():
+                                    _warn("上行音频采集线程未在 2 秒内退出")
+                            try:
+                                source.close()
+                            finally:
+                                source_closed = True
+                                _close_talkback_file()
+                                with _state_lock:
+                                    if _active_thread is threading.current_thread():
+                                        _active_thread = None
+                                    if _active_source is source:
+                                        _active_source = None
+                                    _live_video = False
+                            _info("所有实时流观看者已断开，已释放媒体采集资源")
+                            break
+                        if stopped:
+                            break
+                        viewer_idle_since = None
+                    continue
+
             audio_enabled = bool(audio_targets)
             video_enabled = bool(video_targets)
+            if live_audio and not decoupled_audio:
+                if audio_enabled:
+                    main_mic_idle_since = None
+                    main_mic_active = True
+                elif main_mic_active:
+                    now = time.monotonic()
+                    if main_mic_idle_since is None:
+                        main_mic_idle_since = now
+                    elif now - main_mic_idle_since >= _MIC_IDLE_RELEASE_SEC:
+                        _release_source_mic()
+                        main_mic_active = False
+                        main_mic_idle_since = None
             media_active = audio_enabled or video_enabled
             if not media_active:
                 # Preserve transition detection across a zero-subscriber gap.
@@ -717,7 +803,12 @@ def _stream_worker(source: MediaSource) -> None:
                 # tries to catch up the whole idle interval at full speed.
                 audio_was_enabled = False
                 video_was_enabled = False
-                time.sleep(0.01)
+                idle_poll = (
+                    min(0.01, max(0.002, _VIEWER_IDLE_RELEASE_SEC / 4.0))
+                    if not has_connections
+                    else 0.01
+                )
+                time.sleep(idle_poll)
                 continue
             # Keep both source read positions on one media clock while either
             # track is being viewed.  H5 commonly subscribes video first and
@@ -767,7 +858,8 @@ def _stream_worker(source: MediaSource) -> None:
             audio_thread.join(timeout=2.0)
             if audio_thread.is_alive():
                 _warn("上行音频采集线程未在 2 秒内退出")
-        source.close()
+        if not source_closed:
+            source.close()
         with _state_lock:
             if _active_thread is threading.current_thread():
                 _active_thread = None

@@ -477,7 +477,13 @@ class CameraVideoSourceTests(unittest.TestCase):
             source.close()
 
     def test_opencv_capture_requests_30fps_for_high_fps_profiles_and_15fps_for_wechat(self):
-        from camera_video_source import open_opencv_camera_capture
+        from camera_video_source import (
+            clear_windows_opencv_backend_cache,
+            open_opencv_camera_capture,
+        )
+
+        clear_windows_opencv_backend_cache()
+        self.addCleanup(clear_windows_opencv_backend_cache)
 
         for profile, expected_fps in (
             (DEFAULT_CAMERA, 30),
@@ -1258,7 +1264,14 @@ class CameraEnumerationAndFallbackTests(unittest.TestCase):
         import io
         from contextlib import redirect_stdout
         import media_diag
-        from camera_video_source import decode_fourcc, open_opencv_camera_capture
+        from camera_video_source import (
+            clear_windows_opencv_backend_cache,
+            decode_fourcc,
+            open_opencv_camera_capture,
+        )
+
+        clear_windows_opencv_backend_cache()
+        self.addCleanup(clear_windows_opencv_backend_cache)
 
         def _fourcc(*chars):
             return (
@@ -1324,7 +1337,13 @@ class CameraEnumerationAndFallbackTests(unittest.TestCase):
         import io
         from contextlib import redirect_stdout
         import media_diag
-        from camera_video_source import open_opencv_camera_capture
+        from camera_video_source import (
+            clear_windows_opencv_backend_cache,
+            open_opencv_camera_capture,
+        )
+
+        clear_windows_opencv_backend_cache()
+        self.addCleanup(clear_windows_opencv_backend_cache)
 
         def _fourcc(*chars):
             return (
@@ -1401,6 +1420,7 @@ class CameraEnumerationAndFallbackTests(unittest.TestCase):
         )
         stdout = io.StringIO()
         with patch("camera_video_source.sys", SimpleNamespace(platform="win32")), \
+                patch("camera_video_source._WINDOWS_OPENCV_REOPEN_DELAY_SEC", 0.0), \
                 redirect_stdout(stdout):
             chosen = open_opencv_camera_capture(0, cv2_module=fake_cv2, profile=DEFAULT_CAMERA)
         self.assertEqual(chosen.backend, "MSMF")
@@ -1408,9 +1428,16 @@ class CameraEnumerationAndFallbackTests(unittest.TestCase):
         self.assertIn("Windows OpenCV(MSMF) 采集已启动: 1280x720@30.0fps (MJPG)", stdout.getvalue())
         self.assertEqual(media_diag.snapshot().capture_mode, "OpenCV(MSMF) 1280x720@30.0fps (MJPG)")
 
-        # Case 2: Both DSHOW and MSMF return 10fps -> safely retains DSHOW without breaking.
-        dshow_cap = _BackendCap("DSHOW", fps=10.0, fourcc=yuy2_code, opened=True)
-        msmf_cap = _BackendCap("MSMF", fps=10.0, fourcc=yuy2_code, opened=True)
+        # Case 2: Both DSHOW and MSMF return 10fps -> releases DSHOW before MSMF probe, then safely re-opens DSHOW.
+        clear_windows_opencv_backend_cache()
+        case2_caps = []
+
+        def fake_videocapture_same(idx, backend=None):
+            name = "DSHOW" if backend == 700 else "MSMF"
+            cap = _BackendCap(name, fps=10.0, fourcc=yuy2_code, opened=True)
+            case2_caps.append(cap)
+            return cap
+
         fake_cv2_same = SimpleNamespace(
             CAP_DSHOW=700,
             CAP_MSMF=1400,
@@ -1420,14 +1447,221 @@ class CameraEnumerationAndFallbackTests(unittest.TestCase):
             CAP_PROP_FPS=5,
             CAP_PROP_BUFFERSIZE=38,
             VideoWriter_fourcc=_fourcc,
-            VideoCapture=lambda idx, backend=None: dshow_cap if backend == 700 else msmf_cap,
+            VideoCapture=fake_videocapture_same,
         )
         with patch("camera_video_source.sys", SimpleNamespace(platform="win32")), \
+                patch("camera_video_source._WINDOWS_OPENCV_REOPEN_DELAY_SEC", 0.0), \
                 redirect_stdout(io.StringIO()):
             kept = open_opencv_camera_capture(0, cv2_module=fake_cv2_same, profile=DEFAULT_CAMERA)
-        self.assertIs(kept, dshow_cap)
-        self.assertFalse(dshow_cap.released)
-        self.assertTrue(msmf_cap.released)
+        self.assertEqual(kept.backend, "DSHOW")
+        self.assertEqual([c.backend for c in case2_caps], ["DSHOW", "MSMF", "DSHOW"])
+        self.assertTrue(case2_caps[0].released)
+        self.assertTrue(case2_caps[1].released)
+        self.assertFalse(kept.released)
+
+    def test_windows_opencv_exception_releases_handle_reopen_order_and_backend_cache(self):
+        import io
+        from contextlib import redirect_stdout
+        from camera_video_source import (
+            clear_windows_opencv_backend_cache,
+            open_opencv_camera_capture,
+        )
+
+        clear_windows_opencv_backend_cache()
+        self.addCleanup(clear_windows_opencv_backend_cache)
+
+        def _fourcc(*chars):
+            return (
+                ord(chars[0])
+                | (ord(chars[1]) << 8)
+                | (ord(chars[2]) << 16)
+                | (ord(chars[3]) << 24)
+            )
+
+        mjpg_code = _fourcc(*"MJPG")
+        yuy2_code = _fourcc(*"YUY2")
+
+        # 1) Exception during _configure_opencv_capture reliably releases the opened capture.
+        leaked_check = []
+
+        class _ExplodingCap:
+            def __init__(self):
+                self.released = False
+                leaked_check.append(self)
+
+            def isOpened(self):
+                return not self.released
+
+            def set(self, prop, value):
+                raise RuntimeError("simulated cv2.error in set()")
+
+            def get(self, prop):
+                return 0.0
+
+            def release(self):
+                self.released = True
+
+        fake_cv2_err = SimpleNamespace(
+            CAP_DSHOW=700,
+            CAP_MSMF=1400,
+            CAP_PROP_FOURCC=6,
+            CAP_PROP_FRAME_WIDTH=3,
+            CAP_PROP_FRAME_HEIGHT=4,
+            CAP_PROP_FPS=5,
+            CAP_PROP_BUFFERSIZE=38,
+            VideoWriter_fourcc=_fourcc,
+            VideoCapture=lambda idx, backend=None: _ExplodingCap(),
+        )
+        with patch("camera_video_source.sys", SimpleNamespace(platform="win32")), \
+                self.assertRaisesRegex(RuntimeError, "simulated cv2.error"):
+            open_opencv_camera_capture(0, cv2_module=fake_cv2_err, profile=DEFAULT_CAMERA)
+        self.assertEqual(len(leaked_check), 1)
+        self.assertTrue(leaked_check[0].released)
+
+        # 2) DSHOW -> MSMF strictly releases DSHOW and waits before opening MSMF, then caches winner;
+        #    if cached MSMF fails to open later, cache clears and re-probes cleanly.
+        events = []
+        msmf_should_fail = [False]
+
+        class _OrderedCap:
+            def __init__(self, name, fps, fourcc, opened=True):
+                self.backend = name
+                self._fps = fps
+                self._fourcc = fourcc
+                self.opened = opened
+                self.released = False
+                events.append(("open", name, opened))
+
+            def isOpened(self):
+                return self.opened and not self.released
+
+            def set(self, prop, value):
+                return True
+
+            def get(self, prop):
+                if prop == 3:
+                    return 1280.0
+                if prop == 4:
+                    return 720.0
+                if prop == 5:
+                    return self._fps
+                if prop == 6:
+                    return float(self._fourcc)
+                return 0.0
+
+            def release(self):
+                self.released = True
+                events.append(("release", self.backend))
+
+        def ordered_vc(idx, backend=None):
+            if backend == 700:
+                return _OrderedCap("DSHOW", fps=7.5, fourcc=yuy2_code, opened=True)
+            return _OrderedCap("MSMF", fps=30.0, fourcc=mjpg_code, opened=not msmf_should_fail[0])
+
+        fake_cv2_order = SimpleNamespace(
+            CAP_DSHOW=700,
+            CAP_MSMF=1400,
+            CAP_PROP_FOURCC=6,
+            CAP_PROP_FRAME_WIDTH=3,
+            CAP_PROP_FRAME_HEIGHT=4,
+            CAP_PROP_FPS=5,
+            CAP_PROP_BUFFERSIZE=38,
+            VideoWriter_fourcc=_fourcc,
+            VideoCapture=ordered_vc,
+        )
+        with patch("camera_video_source.sys", SimpleNamespace(platform="win32")), \
+                patch("camera_video_source._wait_before_opencv_reopen", side_effect=lambda: events.append(("wait",))) as wait_mock, \
+                redirect_stdout(io.StringIO()):
+            cap1 = open_opencv_camera_capture(0, cv2_module=fake_cv2_order, profile=DEFAULT_CAMERA)
+            self.assertEqual(cap1.backend, "MSMF")
+            # Strictly released DSHOW and waited BEFORE opening MSMF (never double-opened).
+            self.assertEqual(events, [
+                ("open", "DSHOW", True),
+                ("release", "DSHOW"),
+                ("wait",),
+                ("open", "MSMF", True),
+            ])
+            wait_mock.assert_called_once()
+
+            # Second open hits cache: directly opens MSMF without touching DSHOW or waiting.
+            events.clear()
+            cap2 = open_opencv_camera_capture(0, cv2_module=fake_cv2_order, profile=DEFAULT_CAMERA)
+            self.assertEqual(cap2.backend, "MSMF")
+            self.assertEqual(events, [("open", "MSMF", True)])
+
+            # Third open: cached MSMF fails -> clears cache and falls back to DSHOW cleanly.
+            events.clear()
+            msmf_should_fail[0] = True
+            cap3 = open_opencv_camera_capture(0, cv2_module=fake_cv2_order, profile=DEFAULT_CAMERA)
+            self.assertEqual(cap3.backend, "DSHOW")
+            # Cached MSMF failed & released, waited, then full probe ran and fell back to DSHOW.
+            self.assertEqual(events[0], ("open", "MSMF", False))
+            self.assertEqual(events[1], ("release", "MSMF"))
+            self.assertEqual(events[2], ("wait",))
+            self.assertEqual(events[-1], ("open", "DSHOW", True))
+
+    def test_macos_cached_probed_candidates_all_fail_invalidates_cache(self):
+        import io
+        from camera_video_source import (
+            _MACOS_MODES_CACHE,
+            _MacCameraCapture,
+            clear_macos_avfoundation_modes_cache,
+            parse_macos_avfoundation_modes,
+            probe_macos_avfoundation_modes,
+        )
+
+        clear_macos_avfoundation_modes_cache()
+        self.addCleanup(clear_macos_avfoundation_modes_cache)
+
+        modes = parse_macos_avfoundation_modes(self._MAC_MINI_SUPPORTED_MODES)
+        probe_calls = []
+
+        def fake_probe_run(cmd, **_kwargs):
+            probe_calls.append(cmd)
+            return SimpleNamespace(
+                returncode=1,
+                stdout=b"",
+                stderr=self._MAC_MINI_SUPPORTED_MODES.encode("utf-8"),
+            )
+
+        with patch("camera_video_source.subprocess.run", side_effect=fake_probe_run):
+            probed = probe_macos_avfoundation_modes(0, ffmpeg_bin="/opt/ffmpeg")
+        self.assertEqual(probed, modes)
+        self.assertIn(("/opt/ffmpeg", 0), _MACOS_MODES_CACHE)
+
+        expected_frame = bytes(range(12))
+
+        def _fake_proc(payload):
+            proc = SimpleNamespace(
+                stdout=io.BytesIO(payload),
+                poll=lambda: None,
+            )
+            proc.terminate = lambda: None
+            proc.kill = lambda: None
+            proc.wait = lambda timeout=None: 0
+            return proc
+
+        # Candidates 0 & 1 (cached probed modes nv12/uyvy422) fail with EOF; candidate 2 (generic) delivers a frame.
+        procs = [_fake_proc(b""), _fake_proc(b""), _fake_proc(expected_frame)]
+        spawned = []
+
+        def fake_popen(cmd, **_kwargs):
+            spawned.append(cmd)
+            return procs[len(spawned) - 1]
+
+        with patch("camera_video_source.shutil.which", return_value="/opt/ffmpeg"), \
+                patch("camera_video_source.subprocess.Popen", side_effect=fake_popen):
+            cap = _MacCameraCapture(0, CameraProfile(4, 2, 1000, 30))
+            try:
+                ok, frame = cap.read()
+                self.assertTrue(ok)
+                self.assertEqual(frame, expected_frame)
+            finally:
+                cap.release()
+
+        self.assertEqual(len(spawned), 3)
+        # Stale cache entry for camera 0 must have been evicted upon falling back to generic tier.
+        self.assertNotIn(("/opt/ffmpeg", 0), _MACOS_MODES_CACHE)
 
     # ── TiRTC 动态码率自适应（防抖 / 15% 阈值 / VBV 重配 / 强制 IDR）────────
 
@@ -1507,6 +1741,8 @@ class CameraEnumerationAndFallbackTests(unittest.TestCase):
             self.assertEqual(len(created_codecs), 3)
             self.assertEqual(source.current_bitrate_bps, 1_500_000)
             self.assertEqual(created_codecs[-1].bit_rate, 1_500_000)
+            # bitrate_bounds() always preserves immutable initial nominal start_bps (1200k), not current 1500k.
+            self.assertEqual(source.bitrate_bounds(), (400_000, 1_500_000, 1_200_000))
         finally:
             source.close()
 

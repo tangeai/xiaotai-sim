@@ -688,11 +688,204 @@ class TiRtcRuntimeTests(unittest.TestCase):
             cbs.on_update_bitrate(ctypes.c_void_p(0xA2), 11, 600_000)
             self.assertEqual(fake_source.update_video_bitrate.call_args_list[-2].args, (900_000,))
             self.assertEqual(fake_source.update_video_bitrate.call_args_list[-1].args, (600_000,))
+
+            # Weak viewer 0xA2 leaves -> recovers to remaining viewer 0xA1 (900k).
+            cbs.on_disconnected(ctypes.c_void_p(0xA2))
+            self.assertEqual(fake_source.update_video_bitrate.call_args_list[-1].args, (900_000,))
+
+            # Last viewer 0xA1 leaves -> resets to initial nominal start_bps (1200k).
+            cbs.on_disconnected(ctypes.c_void_p(0xA1))
+            self.assertEqual(fake_source.update_video_bitrate.call_args_list[-1].args, (1_200_000,))
+
+            # Good-network viewer 0xB1 (estimated_bitrate_bps==0) + weak viewer 0xB2 (400k);
+            # when weak viewer 0xB2 leaves, remaining viewer 0xB1 resets to 1200k.
+            rtc_stream._connections[0xB1] = rtc_stream._StreamConnection(pending=False, send_video_subscribed=True)
+            rtc_stream._connections[0xB2] = rtc_stream._StreamConnection(pending=False, send_video_subscribed=True)
+            cbs.on_update_bitrate(ctypes.c_void_p(0xB2), 11, 400_000)
+            self.assertEqual(fake_source.update_video_bitrate.call_args_list[-1].args, (400_000,))
+            cbs.on_disconnected(ctypes.c_void_p(0xB2))
+            self.assertEqual(fake_source.update_video_bitrate.call_args_list[-1].args, (1_200_000,))
         finally:
             rtc_stream._connections.clear()
             rtc_stream._connections.update(old_conns)
             rtc_stream._active_source = old_source
             rtc_stream.callback_guard().close()
+
+    def test_stream_fatal_send_error_disconnects_under_send_lock(self):
+        import rtc_stream
+
+        fatal_rc = next(iter(rtc_stream.CONN_FATAL_ERRORS))
+        disconnected = threading.Event()
+        lock_state_in_disconnect = []
+        audio_sent = threading.Event()
+        concurrent_violation = []
+        in_sdk_call = threading.Event()
+
+        def fake_send_audio(hconn, fi, buf):
+            if in_sdk_call.is_set():
+                concurrent_violation.append("audio-overlap")
+            in_sdk_call.set()
+            audio_sent.set()
+            try:
+                threading.Event().wait(0.01)
+            finally:
+                in_sdk_call.clear()
+            return 0
+
+        def fake_send_video(hconn, fi, buf):
+            return fatal_rc
+
+        def fake_disconnect(hconn):
+            lock_state_in_disconnect.append(rtc_stream._send_lock.locked())
+            if in_sdk_call.is_set():
+                concurrent_violation.append("disconnect-overlap")
+            disconnected.set()
+            return 0
+
+        source = mock.Mock(live_audio=True, live_video=True)
+        source.has_video.return_value = True
+        source.video_fps.return_value = 30.0
+        source.video_bitrate_bounds.return_value = None
+        source.get_video_format.return_value = mock.Mock(media=9)
+        source.get_audio_format.return_value = mock.Mock(media=2, flags=0)
+        source.next_video.return_value = (b"\x00\x00\x00\x01\x65\xaa", True)
+        source.next_audio_packet.return_value = (b"\xd5" * 160, 20.0)
+
+        stop = threading.Event()
+        conn = rtc_stream._StreamConnection(
+            pending=False,
+            send_audio_subscribed=True,
+            send_video_subscribed=True,
+        )
+        with mock.patch.object(rtc_stream, "_connections", {0x777: conn}), \
+                mock.patch.object(rtc_stream, "_active_thread", None), \
+                mock.patch.object(rtc_stream, "_active_source", None), \
+                mock.patch.object(rtc_stream, "_stop_event", stop), \
+                mock.patch.object(rtc_stream, "_service_active", True), \
+                mock.patch.object(rtc_stream, "_talkback_recorder", None), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSendAudioStream", side_effect=fake_send_audio), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSendVideoStream", side_effect=fake_send_video), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcDisconnect", side_effect=fake_disconnect):
+            worker = threading.Thread(target=rtc_stream._stream_worker, args=(source,), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(disconnected.wait(2.0), "致命发送错误未触发 TiRtcDisconnect")
+            finally:
+                stop.set()
+                worker.join(2.0)
+
+        self.assertEqual(lock_state_in_disconnect, [True])
+        self.assertEqual(concurrent_violation, [])
+
+    def test_stream_idle_grace_releases_mic_camera_and_talkback_and_supports_reconnect(self):
+        import tempfile
+        import time
+        import rtc_stream
+        from audio_recorder import AudioRecorder
+
+        created_sources = []
+
+        def make_source():
+            src = mock.Mock(live_audio=True, live_video=True)
+            src.has_video.return_value = True
+            src.video_fps.return_value = 30.0
+            src.video_bitrate_bounds.return_value = None
+            src.get_video_format.return_value = mock.Mock(media=9)
+            src.get_audio_format.return_value = mock.Mock(media=2, flags=0)
+            src.next_video.return_value = (b"\x00\x00\x00\x01\x65\xaa", True)
+            src.next_audio_packet.side_effect = lambda: (time.sleep(0.005), (b"\xd5" * 160, 20.0))[1]
+            src.closed_event = threading.Event()
+            src.mic_released_event = threading.Event()
+            src.close.side_effect = src.closed_event.set
+            src.release_mic.side_effect = src.mic_released_event.set
+            created_sources.append(src)
+            return src
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recorder = AudioRecorder(tmpdir, "dev-idle", "received_audio.raw")
+            stop = threading.Event()
+            with mock.patch.object(rtc_stream, "_connections", {}), \
+                    mock.patch.object(rtc_stream, "_active_thread", None), \
+                    mock.patch.object(rtc_stream, "_active_source", None), \
+                    mock.patch.object(rtc_stream, "_stop_event", stop), \
+                    mock.patch.object(rtc_stream, "_service_active", True), \
+                    mock.patch.object(rtc_stream, "_media_factory", side_effect=make_source), \
+                    mock.patch.object(rtc_stream, "_talkback_recorder", recorder), \
+                    mock.patch.object(rtc_stream, "_talkback_work", None), \
+                    mock.patch.object(rtc_stream, "_talkback_speaker", None), \
+                    mock.patch.object(rtc_stream, "_MIC_IDLE_RELEASE_SEC", 0.04), \
+                    mock.patch.object(rtc_stream, "_VIEWER_IDLE_RELEASE_SEC", 0.12), \
+                    mock.patch.object(rtc_stream.sdk, "TiRtcSubscribeVideo", return_value=0), \
+                    mock.patch.object(rtc_stream.sdk, "TiRtcSubscribeAudio", return_value=0), \
+                    mock.patch.object(rtc_stream.sdk, "TiRtcSendVideoStream", return_value=0), \
+                    mock.patch.object(rtc_stream.sdk, "TiRtcSendAudioStream", return_value=0), \
+                    mock.patch.object(rtc_stream._callback_guard, "defer", return_value=True) as deferred:
+                cbs = rtc_stream.runtime_callbacks()
+                rtc_stream.callback_guard().start()
+                try:
+                    def connect_viewer(hval, with_audio=True):
+                        cbs.on_conn_accepted(ctypes.c_void_p(hval))
+                        activate, conn_id = deferred.call_args.args
+                        activate(conn_id)
+                        cbs.on_subscribe_video(ctypes.c_void_p(hval), 11)
+                        if with_audio:
+                            cbs.on_subscribe_audio(ctypes.c_void_p(hval), 10)
+
+                    # 1) Viewer connects with audio+video -> source created, talkback file opened.
+                    connect_viewer(0x1001, with_audio=True)
+                    self.assertEqual(len(created_sources), 1)
+                    src1 = created_sources[0]
+                    self.assertTrue(recorder.is_open)
+
+                    # Wait until at least one audio packet was captured, then unsubscribe audio only.
+                    deadline = time.monotonic() + 1.0
+                    while src1.next_audio_packet.call_count == 0 and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    self.assertGreater(src1.next_audio_packet.call_count, 0)
+
+                    cbs.on_unsubscribe_audio(ctypes.c_void_p(0x1001), 10)
+                    self.assertTrue(src1.mic_released_event.wait(1.0), "无音频订阅超过宽限期未释放麦克风")
+                    # Viewer still watching video -> source & talkback remain open.
+                    self.assertFalse(src1.closed_event.is_set())
+                    self.assertTrue(recorder.is_open)
+
+                    # 2) Viewer disconnects and another reconnects WITHIN viewer grace period -> reused.
+                    cbs.on_disconnected(ctypes.c_void_p(0x1001))
+                    time.sleep(0.03)
+                    connect_viewer(0x1002, with_audio=False)
+                    self.assertEqual(len(created_sources), 1)
+                    self.assertFalse(src1.closed_event.is_set())
+                    self.assertTrue(recorder.is_open)
+
+                    # 3) Last viewer disconnects and stays away past grace period -> camera & talkback closed.
+                    cbs.on_disconnected(ctypes.c_void_p(0x1002))
+                    self.assertTrue(src1.closed_event.wait(2.0), "所有观看者断开超过宽限期未释放视频源")
+                    deadline = time.monotonic() + 1.0
+                    while (rtc_stream._active_thread is not None or recorder.is_open) and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    self.assertIsNone(rtc_stream._active_thread)
+                    self.assertIsNone(rtc_stream._active_source)
+                    self.assertFalse(recorder.is_open)
+
+                    # 4) New viewer connects AFTER release -> cleanly spawns new source and re-opens talkback.
+                    connect_viewer(0x1003, with_audio=True)
+                    self.assertEqual(len(created_sources), 2)
+                    src2 = created_sources[1]
+                    self.assertIsNotNone(rtc_stream._active_thread)
+                    self.assertTrue(recorder.is_open)
+                    cbs.on_disconnected(ctypes.c_void_p(0x1003))
+                    self.assertTrue(src2.closed_event.wait(2.0))
+                    deadline = time.monotonic() + 1.0
+                    while (rtc_stream._active_thread is not None or recorder.is_open) and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    self.assertFalse(recorder.is_open)
+                finally:
+                    stop.set()
+                    worker = rtc_stream._active_thread
+                    if worker is not None:
+                        worker.join(2.0)
+                    recorder.close()
+                    rtc_stream.callback_guard().close()
 
 
 if __name__ == "__main__":

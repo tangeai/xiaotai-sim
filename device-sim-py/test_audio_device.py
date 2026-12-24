@@ -680,6 +680,175 @@ class Wave2PlaybackAndDeviceTests(unittest.TestCase):
         # Subsequent muted frame is pure silence.
         self.assertEqual(desktop_sound.microphone_pcm(tone_20ms, sample_rate=16000), bytes(len(tone_20ms)))
 
+    def test_40ms_stream_with_instant_driver_write_does_not_false_underflow(self):
+        import threading
+        import time
+        import numpy as np
+        import media_diag
+
+        media_diag.reset()
+        written_active = []
+        all_written = []
+        done = threading.Event()
+        frame_40ms = np.full(640, 12000, dtype=np.int16).tobytes()  # 40ms @ 16k
+
+        class _InstantOutputStream:
+            latency = 0.120
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def write(self, data):
+                # Simulates MME / Bluetooth large output buffer returning immediately.
+                arr = np.frombuffer(data, dtype=np.int16).copy()
+                all_written.append(arr)
+                if len(arr) >= 1920 and int(np.max(np.abs(arr))) > 1000:
+                    written_active.append(arr)
+                    if len(written_active) >= 6:
+                        done.set()
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        def fake_raw_output(**kwargs):
+            if kwargs["samplerate"] == 16000:
+                raise _FakePortAudioError("16k unsupported")
+            return _InstantOutputStream()
+
+        fake_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawOutputStream=fake_raw_output,
+            query_devices=lambda dev=None, kind=None: {"default_samplerate": 48000.0, "max_output_channels": 2},
+            query_hostapis=lambda: [{"name": "MME"}],
+            default=types.SimpleNamespace(device=(0, 1)),
+        )
+
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            spk = audio_device.SpeakerPlayback(1, jitter_buffer_ms=60, fade_ms=4)
+            try:
+                with mock.patch.object(
+                    spk._resampler, "reset", wraps=spk._resampler.reset
+                ) as reset_spy:
+                    for idx in range(6):
+                        spk.play(frame_40ms, source_rate=16000)
+                        if idx < 5:
+                            time.sleep(0.04)
+                    self.assertTrue(done.wait(timeout=2.0))
+                    # Must stay out of buffering with zero false underflows and zero resampler resets.
+                    self.assertFalse(spk._jitter_buffer.is_buffering)
+                    self.assertEqual(media_diag.snapshot().speaker_underflow_total, 0)
+                    reset_spy.assert_not_called()
+            finally:
+                spk.close()
+
+        # Verify active 40ms frames (1920 samples @ 48k) were written consecutively with no fade-out tail between them.
+        active_indices = [
+            i for i, a in enumerate(all_written)
+            if len(a) == 1920 and int(np.max(np.abs(a))) > 1000
+        ]
+        self.assertGreaterEqual(len(active_indices), 6)
+        self.assertEqual(active_indices[:6], list(range(active_indices[0], active_indices[0] + 6)))
+
+    def test_short_packet_below_watermark_is_released_after_max_wait_and_prebuffer_does_not_wake_early(self):
+        import threading
+        import time
+
+        now = [100.0]
+        jb = audio_device.PlaybackJitterBuffer(
+            jitter_buffer_ms=60,
+            high_water_ms=180,
+            target_water_ms=60,
+            max_buffer_wait_ms=80,
+            clock=lambda: now[0],
+        )
+        frame_40ms = b"\x10\x20" * 640  # 40ms @ 16k (< 60ms watermark)
+
+        # Single <60ms short packet stays buffering before max_buffer_wait_ms, then releases cleanly.
+        jb.push(frame_40ms, 16000)
+        self.assertEqual(jb.pop(timeout=0)[2], "buffering")
+        now[0] += 0.050
+        self.assertEqual(jb.pop(timeout=0)[2], "buffering")
+        now[0] += 0.035  # 85ms >= 80ms max_buffer_wait_ms
+        data, rate, ev = jb.pop(timeout=0)
+        self.assertEqual((ev, rate, len(data)), ("audio_resume", 16000, len(frame_40ms)))
+        self.assertFalse(jb.is_buffering)
+
+        # Pre-buffering push below watermark must NOT wake pop() early to inject extra silence.
+        jb_real = audio_device.PlaybackJitterBuffer(
+            jitter_buffer_ms=60,
+            high_water_ms=180,
+            target_water_ms=60,
+            max_buffer_wait_ms=200,
+        )
+        frame_20ms = b"\x01\x02" * 320  # 20ms @ 16k
+        pop_result = []
+
+        def waiter():
+            t0 = time.monotonic()
+            res = jb_real.pop(timeout=0.05)
+            pop_result.append((time.monotonic() - t0, res[2]))
+
+        t = threading.Thread(target=waiter, daemon=True)
+        t.start()
+        time.sleep(0.01)
+        jb_real.push(frame_20ms, 16000)  # 20ms < 60ms -> must not wake early
+        time.sleep(0.01)
+        jb_real.push(frame_20ms, 16000)  # 40ms < 60ms -> must not wake early
+        t.join(timeout=1.0)
+        self.assertEqual(len(pop_result), 1)
+        elapsed, ev = pop_result[0]
+        self.assertEqual(ev, "buffering")
+        self.assertGreaterEqual(elapsed, 0.042)
+
+        # Reaching watermark wakes pop() immediately.
+        pop_result.clear()
+        t2 = threading.Thread(target=waiter, daemon=True)
+        t2.start()
+        time.sleep(0.005)
+        jb_real.push(frame_20ms, 16000)  # 60ms >= 60ms -> immediate wake
+        t2.join(timeout=1.0)
+        self.assertEqual(pop_result[0][1], "audio_resume")
+        self.assertLess(pop_result[0][0], 0.04)
+
+    def test_flush_interrupts_active_underflow_grace_wait_immediately(self):
+        import threading
+        import time
+
+        jb = audio_device.PlaybackJitterBuffer(
+            jitter_buffer_ms=60,
+            underflow_grace_ms=300,
+        )
+        frame_40ms = b"\x05\x06" * 640
+        jb.push(frame_40ms, 16000)
+        jb.push(frame_40ms, 16000)
+        self.assertEqual(jb.pop(timeout=0)[2], "audio_resume")
+        self.assertEqual(jb.pop(timeout=0)[2], "audio")
+        self.assertFalse(jb.is_buffering)
+
+        result = []
+
+        def wait_underflow():
+            t0 = time.monotonic()
+            _, _, ev = jb.pop(timeout=jb.underflow_wait_sec())
+            result.append((time.monotonic() - t0, ev))
+
+        t = threading.Thread(target=wait_underflow, daemon=True)
+        t.start()
+        time.sleep(0.015)
+        jb.flush()
+        t.join(timeout=1.0)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0][1], "flushed")
+        self.assertLess(result[0][0], 0.15)
+        self.assertTrue(jb.is_buffering)
+
 
 if __name__ == "__main__":
     unittest.main()

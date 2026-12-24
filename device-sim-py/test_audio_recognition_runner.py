@@ -576,6 +576,69 @@ class AudioRecognitionIntegrationTests(unittest.TestCase):
         self.assertIn("讨论了二期架构", text)
         self.assertIn("8 句", text)
 
+    def test_wav_and_raw_pcm_resampling_uses_anti_aliasing_resampler_without_ratecv(self):
+        import inspect
+        import numpy as np
+        import audio_recognition_runner
+        from audio_recognition_runner import _resample_wav_stdlib
+
+        self.assertNotIn("ratecv", inspect.getsource(audio_recognition_runner))
+
+        # 48kHz 10kHz out-of-band sine -> 16kHz must strongly attenuate aliasing (>50 dB) for mono & stereo.
+        t48 = np.arange(48000 * 2, dtype=np.float64) / 48000.0
+        tone_10k = (np.sin(2 * np.pi * 10000.0 * t48) * 16000).astype(np.int16)
+
+        for target_ch in (1, 2):
+            with self.subTest(target_channels=target_ch):
+                src_pcm = (
+                    tone_10k.tobytes()
+                    if target_ch == 1
+                    else np.column_stack([tone_10k, tone_10k]).reshape(-1).tobytes()
+                )
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as w:
+                    w.setnchannels(target_ch)
+                    w.setsampwidth(2)
+                    w.setframerate(48000)
+                    w.writeframes(src_pcm)
+                out_wav = _resample_wav_stdlib(buf.getvalue(), target_rate=16000, target_channels=target_ch)
+                self.assertIsNotNone(out_wav)
+                with wave.open(io.BytesIO(out_wav), "rb") as w:
+                    self.assertEqual(w.getframerate(), 16000)
+                    self.assertEqual(w.getnchannels(), target_ch)
+                    self.assertEqual(w.getnframes(), 32000)
+                    pcm = w.readframes(w.getnframes())
+                samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float64)[1600 * target_ch:-1600 * target_ch]
+                rms_db = 20.0 * np.log10(max(float(np.sqrt(np.mean(samples ** 2))), 1e-12) / (16000 / np.sqrt(2)))
+                self.assertLess(rms_db, -50.0)
+
+        # Bare .pcm 48kHz stereo & 8kHz mono for audio_asr_llm transcode cleanly to 16kHz mono WAV.
+        pcm_48k_stereo = Path(self.tmp.name) / "raw48k_stereo.pcm"
+        pcm_48k_stereo.write_bytes(np.column_stack([tone_10k, tone_10k]).reshape(-1).tobytes())
+        prepared_stereo = prepare_audio_file_for_pipeline(
+            pcm_48k_stereo, "audio_asr_llm", pcm_sample_rate=48000, pcm_channels=2,
+        )
+        self.assertTrue(prepared_stereo.transcoded)
+        self.assertEqual(prepared_stereo.sample_rate, 16000)
+        self.assertEqual(prepared_stereo.channels, 1)
+        self.assertAlmostEqual(prepared_stereo.duration_sec, 2.0, places=2)
+        with wave.open(io.BytesIO(prepared_stereo.data), "rb") as w:
+            out_pcm = w.readframes(w.getnframes())
+        samples = np.frombuffer(out_pcm, dtype=np.int16).astype(np.float64)[1600:-1600]
+        rms_db = 20.0 * np.log10(max(float(np.sqrt(np.mean(samples ** 2))), 1e-12) / (16000 / np.sqrt(2)))
+        self.assertLess(rms_db, -50.0)
+
+        t8 = np.arange(8000 * 2, dtype=np.float64) / 8000.0
+        tone_440 = (np.sin(2 * np.pi * 440.0 * t8) * 12000).astype(np.int16)
+        pcm_8k_mono = Path(self.tmp.name) / "raw8k_mono.pcm"
+        pcm_8k_mono.write_bytes(tone_440.tobytes())
+        prepared_mono = prepare_audio_file_for_pipeline(
+            pcm_8k_mono, "audio_asr_llm", pcm_sample_rate=8000, pcm_channels=1,
+        )
+        self.assertTrue(prepared_mono.transcoded)
+        self.assertEqual(prepared_mono.sample_rate, 16000)
+        self.assertAlmostEqual(prepared_mono.duration_sec, 2.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

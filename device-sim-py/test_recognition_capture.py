@@ -172,3 +172,48 @@ class PlaybackTest(unittest.TestCase):
         player.submit('req2', 'item_1')
         self.assertEqual(download.call_count, 2)
         play.assert_called_once()
+
+
+class FilePcmSourceResampleTest(unittest.TestCase):
+    def test_file_pcm_source_uses_anti_aliasing_resampler_without_ratecv(self):
+        import inspect
+        import numpy as np
+        import recognition_capture
+        from alaw import alaw_encode
+        from recognition_capture import FilePcmSource
+
+        self.assertNotIn("ratecv", inspect.getsource(recognition_capture))
+
+        with tempfile.TemporaryDirectory() as directory:
+            # 1) 8kHz A-law -> 16kHz PCM
+            t8 = np.arange(8000, dtype=np.float64) / 8000.0
+            sig8 = (np.sin(2 * np.pi * 440.0 * t8) * 12000).astype(np.int16).tobytes()
+            alaw_path = Path(directory) / "sample.g711a"
+            alaw_path.write_bytes(alaw_encode(sig8))
+            src_alaw = FilePcmSource(str(alaw_path), audio_format="alaw_8khz", target_rate=16000)
+            src_alaw.open()
+            self.assertEqual(len(src_alaw._pcm), 16000 * 2)
+
+            # 2) 8kHz raw PCM -> 16kHz PCM
+            pcm_path = Path(directory) / "sample.pcm"
+            pcm_path.write_bytes(sig8)
+            src_pcm = FilePcmSource(str(pcm_path), audio_format="pcm_8khz", target_rate=16000)
+            src_pcm.open()
+            self.assertEqual(len(src_pcm._pcm), 16000 * 2)
+
+            # 3) 48kHz stereo WAV with 10kHz out-of-band tone -> 16kHz mono (anti-aliased)
+            t48 = np.arange(48000, dtype=np.float64) / 48000.0
+            tone_10k = (np.sin(2 * np.pi * 10000.0 * t48) * 16000).astype(np.int16)
+            stereo = np.column_stack([tone_10k, tone_10k]).reshape(-1).tobytes()
+            wav_path = Path(directory) / "tone48k.wav"
+            with wave.open(str(wav_path), "wb") as w:
+                w.setnchannels(2)
+                w.setsampwidth(2)
+                w.setframerate(48000)
+                w.writeframes(stereo)
+            src_wav = FilePcmSource(str(wav_path), audio_format="wav", target_rate=16000)
+            src_wav.open()
+            self.assertEqual(len(src_wav._pcm), 16000 * 2)
+            out = np.frombuffer(src_wav._pcm, dtype=np.int16).astype(np.float64)[800:-800]
+            rms_db = 20.0 * np.log10(max(float(np.sqrt(np.mean(out ** 2))), 1e-12) / (16000 / np.sqrt(2)))
+            self.assertLess(rms_db, -50.0)
