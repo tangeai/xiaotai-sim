@@ -376,12 +376,18 @@ class MediaDiagCollector:
         jb_ms = jb_fallback
         speaker = speaker_ref() if speaker_ref is not None else None
         if speaker is not None:
-            jb = getattr(speaker, "_jitter_buffer", None)
-            if jb is not None:
+            if hasattr(speaker, "buffered_ms"):
                 try:
-                    jb_ms = max(0.0, float(jb.buffered_ms))
+                    jb_ms = max(0.0, float(speaker.buffered_ms))
                 except Exception:
                     pass
+            else:
+                jb = getattr(speaker, "_jitter_buffer", None)
+                if jb is not None:
+                    try:
+                        jb_ms = max(0.0, float(jb.buffered_ms))
+                    except Exception:
+                        pass
         return viewer_count, send_buf_bytes, jb_ms
 
     def snapshot(self) -> MediaDiagSnapshot:

@@ -42,6 +42,9 @@ DEFAULT_HIGH_WATER_MS = 180
 DEFAULT_HIGH_WATER_MAX_MS = 500
 DEFAULT_TARGET_WATER_MS = 60
 DEFAULT_FADE_MS = 4
+CALLBACK_BLOCK_MS = 10
+DEFAULT_START_CUSHION_MS = 40.0
+DEFAULT_BURST_START_CUSHION_MS = 60.0
 DEFAULT_MAX_BUFFER_WAIT_MS = 80
 DEFAULT_UNDERFLOW_GRACE_MS = 80
 DEFAULT_UNDERFLOW_GRACE_MAX_MS = 320
@@ -77,14 +80,24 @@ def downmix_to_mono(pcm: bytes, channels: int) -> bytes:
 
 
 def upmix_from_mono(pcm: bytes, channels: int) -> bytes:
-    """Replicate mono int16 samples evenly across all output channels."""
+    """Upmix mono int16 samples to multi-channel output.
+
+    - 2ch stereo: replicate mono to L and R.
+    - >2ch (e.g. 4ch / 5.1 / 7.1): route mono to front L/R (ch0, ch1) only and
+      zero remaining surround/center/LFE channels so voice is not routed to a subwoofer.
+    """
     if channels <= 1 or not pcm:
         return pcm if isinstance(pcm, bytes) else bytes(pcm)
     usable = (len(pcm) // 2) * 2
     if usable == 0:
         return b""
     mono = np.frombuffer(pcm, dtype=np.int16, count=usable // 2)
-    return np.repeat(mono, channels).tobytes()
+    if channels == 2:
+        return np.repeat(mono, 2).tobytes()
+    out = np.zeros((len(mono), channels), dtype=np.int16)
+    out[:, 0] = mono
+    out[:, 1] = mono
+    return out.tobytes()
 
 
 def stream_latency_ms(stream) -> float:
@@ -886,6 +899,105 @@ class PlaybackJitterBuffer:
                 return data, source_rate, "audio_splice"
             return data, source_rate, "audio"
 
+    def pop_ready(self, timeout: float = 0.02) -> "tuple[bytes | None, int, str]":
+        """Pop the next ready frame without declaring underflow on empty timeout.
+
+        Used by callback-driven playback where the downstream audio callback
+        owns real underflow detection when the output ring actually runs dry.
+        Events: 'closed', 'flushed', 'buffering', 'empty', 'audio', 'audio_resume', 'audio_splice'.
+        """
+        with self._cond:
+            if self._closed:
+                return None, 0, "closed"
+            if self._flushed:
+                self._flushed = False
+                return None, 0, "flushed"
+
+            if self._buffering:
+                deadline = self._clock() + timeout if timeout > 0 else None
+                while self._buffering and not self._closed and not self._flushed:
+                    if self._buffered_ms >= self.jitter_buffer_ms:
+                        self._buffering = False
+                        self._buffering_since = None
+                        self._need_resume_fade = True
+                        break
+                    release_at = (
+                        self._buffering_since + self.max_buffer_wait_ms / 1000.0
+                        if (self._frames and self._buffering_since is not None)
+                        else None
+                    )
+                    now = self._clock()
+                    if release_at is not None and now >= release_at:
+                        self._buffering = False
+                        self._buffering_since = None
+                        self._need_resume_fade = True
+                        break
+                    if deadline is None:
+                        return None, 0, "buffering"
+                    wait_until = (
+                        min(deadline, release_at)
+                        if release_at is not None
+                        else deadline
+                    )
+                    remaining = wait_until - now
+                    if remaining <= 0:
+                        if release_at is not None and now >= release_at:
+                            self._buffering = False
+                            self._buffering_since = None
+                            self._need_resume_fade = True
+                            break
+                        return None, 0, "buffering"
+                    self._cond.wait(timeout=remaining)
+                if self._closed:
+                    return None, 0, "closed"
+                if self._flushed:
+                    self._flushed = False
+                    return None, 0, "flushed"
+
+            if not self._frames:
+                if timeout > 0:
+                    deadline = self._clock() + timeout
+                    while not self._frames and not self._closed and not self._flushed:
+                        remaining = deadline - self._clock()
+                        if remaining <= 0:
+                            break
+                        self._cond.wait(timeout=remaining)
+                    if self._closed:
+                        return None, 0, "closed"
+                    if self._flushed:
+                        self._flushed = False
+                        return None, 0, "flushed"
+                if not self._frames:
+                    return None, 0, "empty"
+
+            data, source_rate, frame_ms = self._frames.popleft()
+            self._buffered_ms = max(0.0, self._buffered_ms - frame_ms)
+            if self._need_resume_fade:
+                self._need_resume_fade = False
+                self._splice_occurred = False
+                return data, source_rate, "audio_resume"
+            if self._splice_occurred:
+                self._splice_occurred = False
+                return data, source_rate, "audio_splice"
+            return data, source_rate, "audio"
+
+    def enter_buffering_if_empty(self) -> bool:
+        """Re-arm pre-buffering after the downstream callback ring actually runs dry."""
+        with self._cond:
+            if self._closed or self._frames:
+                return False
+            self._buffering = self.jitter_buffer_ms > 0.0
+            self._buffering_since = None
+            self._splice_occurred = False
+            self._need_resume_fade = True
+            self._reset_burst_state_locked()
+            return True
+
+    def wake(self) -> None:
+        """Wake a consumer waiting in pop_ready() without modifying buffer state."""
+        with self._cond:
+            self._cond.notify_all()
+
     def flush(self) -> None:
         with self._cond:
             was_playing = not self._buffering
@@ -918,7 +1030,7 @@ def _feed_echo_far_end(echo, pcm: bytes, source_rate: int, output_delay_ms: floa
 
 
 class SpeakerPlayback:
-    """扬声器播放：60ms 抖动缓冲 + 淡入淡出防爆音 + 高质量抗混叠重采样到原生率。"""
+    """扬声器播放：PortAudio 10ms Callback 连续拉流 + 60ms 抖动缓冲 + 淡入淡出防爆音 + 高质量抗混叠重采样。"""
 
     def __init__(
         self,
@@ -931,6 +1043,7 @@ class SpeakerPlayback:
         fade_ms: float = DEFAULT_FADE_MS,
         max_buffer_wait_ms: "float | None" = None,
         underflow_grace_ms: "float | None" = None,
+        clock=time.monotonic,
     ):
         if not HAS_SD:
             raise RuntimeError("sounddevice 未安装，无法使用扬声器")
@@ -939,22 +1052,61 @@ class SpeakerPlayback:
         self._written_frames = 0
         self._written_samples = 0
         self._playback_dropped = 0
-        self._next_diagnostic = 0
+        self._next_diagnostic = 0.0
         self._device = device
         self._stream = None
         self._native_rate = SAMPLE_RATE
         self._current_source_rate: "int | None" = None
+        self._clock = clock
         self._jitter_buffer = PlaybackJitterBuffer(
             jitter_buffer_ms=jitter_buffer_ms,
             high_water_ms=high_water_ms,
             target_water_ms=target_water_ms,
             max_buffer_wait_ms=max_buffer_wait_ms,
             underflow_grace_ms=underflow_grace_ms,
+            clock=clock,
         )
         self._fade_ms = max(0.0, float(fade_ms))
         self._volume_smoother = desktop_sound.GainSmoother()
         self._stop_event = threading.Event()
         self._resampler: "AudioResampler | None" = None
+        self._callback_mode = False
+
+        # Lightweight PCM ring buffer consumed by the real-time PortAudio output callback.
+        self._ring_lock = threading.Lock()
+        self._ring_cond = threading.Condition(self._ring_lock)
+        self._ring = bytearray()
+        self._ring_pos = 0
+        self._ring_cap_ms = min(
+            max(30.0, float(self._jitter_buffer.jitter_buffer_ms)),
+            max(20.0, float(self._jitter_buffer.high_water_ms) * 0.5),
+        )
+        self._ring_cap_bytes = max(
+            2, int(round(self._native_rate * self._ring_cap_ms / 1000.0)) * 2,
+        )
+        self._start_cushion_ms = min(
+            float(DEFAULT_START_CUSHION_MS),
+            max(0.0, float(self._jitter_buffer.jitter_buffer_ms)),
+        )
+        self._burst_start_cushion_ms = min(
+            float(DEFAULT_BURST_START_CUSHION_MS),
+            max(0.0, float(self._jitter_buffer.jitter_buffer_ms)),
+        )
+        self._play_not_before: "float | None" = None
+        self._ring_active = False
+        self._ring_need_fade_in = False
+        self._flush_requested = False
+        self._flush_pending = False
+        self._underflow_pending = False
+        self._flush_gen = 0
+        self._closed = False
+        self._last_cb_sample = 0
+        self._cb_dac_lead_ms = 0.0
+        self._hw_underflow_count = 0
+        self._hw_underflow_log_pending = 0
+        self._next_hw_underflow_log = 0.0
+        self._buf_underflow_count = 0
+
         self._opened = threading.Event()
         self._open_error: "Exception | None" = None
         self._thread = threading.Thread(
@@ -965,23 +1117,516 @@ class SpeakerPlayback:
         if self._open_error is not None:
             raise RuntimeError(f"无法打开扬声器设备 [{self._device}]") from self._open_error
 
+    @property
+    def callback_mode(self) -> bool:
+        return self._callback_mode
+
+    @property
+    def hw_underflows(self) -> int:
+        return self._hw_underflow_count
+
+    @property
+    def buf_underflows(self) -> int:
+        return self._buf_underflow_count
+
+    def _ring_bytes_locked(self) -> int:
+        return max(0, len(self._ring) - self._ring_pos)
+
+    def _ring_buffered_ms(self) -> float:
+        rate = self._native_rate
+        if rate <= 0:
+            return 0.0
+        with self._ring_lock:
+            n_bytes = self._ring_bytes_locked()
+        return n_bytes * 1000.0 / (2.0 * rate)
+
+    @property
+    def buffered_ms(self) -> float:
+        return self._jitter_buffer.buffered_ms + self._ring_buffered_ms()
+
     def set_diagnostics(self, enabled):
         self._diagnostic = bool(enabled)
-        self._next_diagnostic = 0
+        self._next_diagnostic = 0.0
 
     def output_delay_ms(self) -> float:
-        """Estimated write-to-DAC latency in ms (PortAudio DAC + resampler)."""
-        dac_ms = stream_latency_ms(self._stream)
+        """Estimated write-to-DAC latency in ms (PortAudio DAC + resampler + callback ring)."""
+        dac_ms = max(stream_latency_ms(self._stream), self._cb_dac_lead_ms)
         resampler_ms = float(getattr(self._resampler, "latency_ms", 0.0) or 0.0)
-        return dac_ms + resampler_ms
+        extra_ms = 0.0
+        if self._callback_mode and self._native_rate > 0:
+            with self._ring_lock:
+                extra_ms = self._ring_bytes_locked() * 1000.0 / (2.0 * self._native_rate)
+                if not self._ring_active and self._play_not_before is not None:
+                    rem_ms = (self._play_not_before - self._clock()) * 1000.0
+                    if rem_ms > 0.0:
+                        extra_ms += rem_ms
+        return dac_ms + resampler_ms + extra_ms
+
+    def _open_playback_stream(self, dev):
+        """Open 10ms PortAudio callback stream; fall back safely to blocking mode if unsupported."""
+        try:
+            s, actual_rate = open_output_stream(
+                dev, SAMPLE_RATE, channels=CHANNELS,
+                pkt_ms=CALLBACK_BLOCK_MS, callback=self._audio_callback,
+            )
+            return s, actual_rate, True
+        except (sd.PortAudioError, TypeError) as cb_exc:
+            if isinstance(cb_exc, sd.PortAudioError):
+                try:
+                    s, actual_rate = open_output_stream(
+                        dev, SAMPLE_RATE, channels=CHANNELS,
+                        pkt_ms=0, callback=self._audio_callback,
+                    )
+                    return s, actual_rate, True
+                except (sd.PortAudioError, TypeError):
+                    pass
+            s, actual_rate = open_output_stream(
+                dev, SAMPLE_RATE, channels=CHANNELS, pkt_ms=0,
+            )
+            return s, actual_rate, False
+
+    def _audio_callback(self, outdata, _frames, timing, status) -> None:
+        """PortAudio real-time output callback: pulls 10ms mono PCM from _ring in <0.1ms."""
+        size = len(outdata)
+        if size <= 0:
+            return
+        total_samples = size // 2
+        rate = self._native_rate
+
+        if timing is not None:
+            cur_t = getattr(timing, "currentTime", None)
+            dac_t = getattr(timing, "outputBufferDacTime", None)
+            if isinstance(cur_t, (int, float)) and isinstance(dac_t, (int, float)):
+                lead = dac_t - cur_t
+                if 0.0 <= lead <= 0.5:
+                    self._cb_dac_lead_ms = lead * 1000.0
+
+        hw_underflow = bool(status is not None and getattr(status, "output_underflow", False))
+        if hw_underflow:
+            self._hw_underflow_count += 1
+            self._hw_underflow_log_pending += 1
+            media_diag.record_speaker_underflow()
+
+        now = self._clock()
+        pcm = None
+        partial = None
+        do_fade_in = False
+        fade_out_from = 0
+        underflowed = False
+        should_wake_jb = False
+
+        with self._ring_cond:
+            if self._closed:
+                outdata[:] = bytes(size)
+                return
+
+            if self._flush_requested:
+                self._flush_requested = False
+                # flush() already cleared pre-flush bytes synchronously under _ring_cond;
+                # emit the fade-out tail now without discarding any post-flush audio.
+                self._ring_active = False
+                self._ring_need_fade_in = True
+                fade_out_from = self._last_cb_sample
+                self._last_cb_sample = 0
+                self._ring_cond.notify_all()
+            else:
+                avail = self._ring_bytes_locked()
+                if not self._ring_active:
+                    ready_time = (
+                        self._play_not_before is None
+                        or now >= self._play_not_before
+                    )
+                    if avail > 0 and ready_time:
+                        self._ring_active = True
+                        self._play_not_before = None
+
+                if self._ring_active:
+                    if avail >= size:
+                        start = self._ring_pos
+                        end = start + size
+                        pcm = bytes(self._ring[start:end])
+                        self._ring_pos = end
+                        if self._ring_pos == len(self._ring):
+                            self._ring.clear()
+                            self._ring_pos = 0
+                        elif self._ring_pos >= 16384:
+                            del self._ring[:self._ring_pos]
+                            self._ring_pos = 0
+                        do_fade_in = self._ring_need_fade_in
+                        self._ring_need_fade_in = False
+                        if self._ring_bytes_locked() < self._ring_cap_bytes:
+                            self._ring_cond.notify_all()
+                    elif avail > 0:
+                        partial = bytes(self._ring[self._ring_pos:])
+                        self._ring.clear()
+                        self._ring_pos = 0
+                        do_fade_in = self._ring_need_fade_in
+                        self._ring_active = False
+                        self._ring_need_fade_in = True
+                        self._play_not_before = None
+                        self._underflow_pending = True
+                        self._buf_underflow_count += 1
+                        underflowed = True
+                        should_wake_jb = True
+                        self._ring_cond.notify_all()
+                    else:
+                        self._ring_active = False
+                        self._ring_need_fade_in = True
+                        self._play_not_before = None
+                        self._underflow_pending = True
+                        self._buf_underflow_count += 1
+                        fade_out_from = self._last_cb_sample
+                        self._last_cb_sample = 0
+                        underflowed = True
+                        should_wake_jb = True
+                        self._ring_cond.notify_all()
+
+        if pcm is not None:
+            if do_fade_in:
+                pcm = desktop_sound.apply_fade_in(pcm, self._fade_ms, rate, start_sample=0)
+            if len(pcm) >= 2:
+                self._last_cb_sample = int(np.frombuffer(pcm[-2:], dtype=np.int16)[0])
+            outdata[:] = pcm
+        elif partial is not None:
+            if do_fade_in:
+                partial = desktop_sound.apply_fade_in(partial, self._fade_ms, rate, start_sample=0)
+            usable = (len(partial) // 2) * 2
+            partial = partial[:usable]
+            rem_samples = max(0, (size - len(partial)) // 2)
+            fade_samples = (
+                max(1, int(round(rate * self._fade_ms / 1000.0)))
+                if self._fade_ms > 0.0 and rate > 0
+                else 0
+            )
+            last_s = (
+                int(np.frombuffer(partial[-2:], dtype=np.int16)[0])
+                if len(partial) >= 2
+                else self._last_cb_sample
+            )
+            if fade_samples > 0 and rem_samples >= fade_samples:
+                tail = desktop_sound.make_fade_out_tail(last_s, self._fade_ms, rate, rem_samples)
+                out_block = (partial + tail)[:size]
+            elif fade_samples > 0 and len(partial) >= 2:
+                out_block = desktop_sound.apply_fade_out(partial, self._fade_ms, rate)
+            else:
+                out_block = partial
+            if len(out_block) < size:
+                out_block = out_block + bytes(size - len(out_block))
+            self._last_cb_sample = 0
+            outdata[:] = out_block
+        elif fade_out_from != 0:
+            outdata[:] = desktop_sound.make_fade_out_tail(
+                fade_out_from, self._fade_ms, rate, total_samples,
+            )
+        else:
+            outdata[:] = bytes(size)
+
+        if underflowed:
+            media_diag.record_speaker_underflow()
+        if should_wake_jb:
+            self._jitter_buffer.wake()
+
+    def _process_audio_frame(
+        self,
+        data: bytes,
+        source_rate: int,
+        event: str,
+        last_native_sample: int,
+        last_source_sample: int,
+    ) -> "tuple[bytes, bytes]":
+        """Apply smooth gain, resume/splice fades, and anti-aliasing resample outside the callback."""
+        target_gain = max(0.0, desktop_sound.volume / 100.0)
+        scaled_src = self._volume_smoother.apply(data, target_gain, sample_rate=source_rate)
+
+        if event == "audio_resume":
+            scaled_src = desktop_sound.apply_fade_in(
+                scaled_src, self._fade_ms, source_rate, start_sample=0,
+            )
+
+        if source_rate != self._native_rate:
+            if self._resampler is None or self._current_source_rate != source_rate:
+                if self._resampler is not None:
+                    self._resampler.close()
+                self._resampler = AudioResampler(source_rate, self._native_rate, channels=CHANNELS)
+                self._current_source_rate = source_rate
+            elif event == "audio_splice":
+                # Flush stale pre-splice FIR history before resampling the post-splice frame.
+                self._resampler.reset()
+            if event == "audio_splice":
+                # Ramp resampler input from 0 to match zero-primed filter state without
+                # Gibbs step ringing, then crossfade output from last_native_sample.
+                src_for_resample = desktop_sound.apply_fade_in(
+                    scaled_src, self._fade_ms, source_rate, start_sample=0,
+                )
+                out_pcm = self._resampler.process(src_for_resample)
+                if not out_pcm:
+                    return b"", b""
+                out_pcm = desktop_sound.apply_fade_in(
+                    out_pcm, self._fade_ms, self._native_rate, start_sample=last_native_sample,
+                )
+                ref_pcm = desktop_sound.apply_fade_in(
+                    scaled_src, self._fade_ms, source_rate, start_sample=last_source_sample,
+                )
+            else:
+                out_pcm = self._resampler.process(scaled_src)
+                if not out_pcm:
+                    return b"", b""
+                ref_pcm = scaled_src
+        else:
+            if self._resampler is not None:
+                self._resampler.close()
+                self._resampler = None
+            self._current_source_rate = None
+            if event == "audio_splice":
+                out_pcm = desktop_sound.apply_fade_in(
+                    scaled_src, self._fade_ms, source_rate, start_sample=last_native_sample,
+                )
+            else:
+                out_pcm = scaled_src
+            ref_pcm = out_pcm
+        return out_pcm, ref_pcm
+
+    def _feed_fade_out_aec(
+        self,
+        last_native_sample: int,
+        last_source_rate: "int | None",
+        last_source_sample: int,
+        native_tail: "bytes | None" = None,
+    ) -> None:
+        had_signal = last_native_sample != 0 or last_source_sample != 0
+        if not had_signal:
+            return
+        echo = self.echo
+        if echo is None:
+            return
+        ref_rate = last_source_rate if last_source_rate is not None else self._native_rate
+        ref_start = last_source_sample if last_source_rate is not None else last_native_sample
+        if ref_rate == self._native_rate and native_tail is not None:
+            ref_tail = native_tail
+        else:
+            ref_samples = max(1, ref_rate * 10 // 1000)
+            ref_tail = desktop_sound.make_fade_out_tail(
+                ref_start, self._fade_ms, ref_rate, ref_samples,
+            )
+        dac_ms = max(stream_latency_ms(self._stream), self._cb_dac_lead_ms)
+        _feed_echo_far_end(echo, ref_tail, ref_rate, output_delay_ms=dac_ms)
+
+    def _log_hw_underflows_if_needed(self) -> None:
+        pending = self._hw_underflow_log_pending
+        if pending <= 0:
+            return
+        now = time.monotonic()
+        if now < self._next_hw_underflow_log:
+            return
+        self._hw_underflow_log_pending = 0
+        self._next_hw_underflow_log = now + 2.0
+        print(
+            f"[audio_device] WARNING: 扬声器硬件输出欠载 (+{pending}, 累计={self._hw_underflow_count})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _run_callback_worker(self) -> None:
+        last_native_sample = 0
+        last_source_rate: "int | None" = None
+        last_source_sample = 0
+
+        def _handle_stop_boundary(rearm_jb: bool) -> None:
+            nonlocal last_native_sample, last_source_sample
+            if self._resampler is not None:
+                self._resampler.reset()
+            self._feed_fade_out_aec(last_native_sample, last_source_rate, last_source_sample)
+            last_native_sample = 0
+            last_source_sample = 0
+            if rearm_jb:
+                self._jitter_buffer.enter_buffering_if_empty()
+
+        def _drain_pending_cb_events(allow_rearm: bool = True) -> bool:
+            with self._ring_cond:
+                udf = self._underflow_pending
+                flushed = self._flush_pending
+                self._underflow_pending = False
+                self._flush_pending = False
+            if flushed:
+                _handle_stop_boundary(rearm_jb=False)
+                return True
+            if udf:
+                _handle_stop_boundary(rearm_jb=allow_rearm)
+                return True
+            return False
+
+        while not self._stop_event.is_set():
+            self._log_hw_underflows_if_needed()
+            _drain_pending_cb_events()
+
+            with self._ring_cond:
+                while (
+                    not self._stop_event.is_set()
+                    and not self._underflow_pending
+                    and not self._flush_pending
+                    and self._ring_bytes_locked() >= self._ring_cap_bytes
+                ):
+                    self._ring_cond.wait(timeout=0.05)
+            if self._stop_event.is_set():
+                break
+            if _drain_pending_cb_events():
+                continue
+
+            with self._ring_lock:
+                flush_gen_before = self._flush_gen
+
+            data, source_rate, event = self._jitter_buffer.pop_ready(timeout=0.02)
+            if event == "closed":
+                break
+            if event == "flushed":
+                with self._ring_cond:
+                    self._flush_pending = False
+                    self._underflow_pending = False
+                _handle_stop_boundary(rearm_jb=False)
+                continue
+            if event in ("buffering", "empty") or data is None:
+                if not getattr(self._stream, "active", True):
+                    if self._diagnostic:
+                        print("[room-audio] 扬声器回调流已停止，播放线程退出", flush=True)
+                    break
+                continue
+
+            # If a callback underflow happened while we were waiting in pop_ready,
+            # reset FIR history before resampling this newly arrived frame without
+            # re-arming buffering mid-frame.
+            _drain_pending_cb_events(allow_rearm=False)
+
+            out_pcm, ref_pcm = self._process_audio_frame(
+                data, source_rate, event, last_native_sample, last_source_sample,
+            )
+            if not out_pcm:
+                continue
+
+            pre_push_delay_ms = self.output_delay_ms()
+            with self._ring_cond:
+                if self._closed or self._stop_event.is_set() or self._flush_gen != flush_gen_before:
+                    # Drop stale frame resampled across a concurrent flush() or close().
+                    continue
+                if event == "audio_resume" and not self._ring_active and self._ring_bytes_locked() == 0:
+                    # _process_audio_frame already applied a clean fade-in from 0.
+                    self._ring_need_fade_in = False
+                self._ring.extend(out_pcm)
+
+            if len(out_pcm) >= 2:
+                last_native_sample = int(np.frombuffer(out_pcm[-2:], dtype=np.int16)[0])
+            last_source_rate = source_rate
+            if len(ref_pcm) >= 2:
+                last_source_sample = int(np.frombuffer(ref_pcm[-2:], dtype=np.int16)[0])
+
+            echo = self.echo
+            if echo is not None:
+                _feed_echo_far_end(echo, ref_pcm, source_rate, output_delay_ms=pre_push_delay_ms)
+
+            self._written_samples += len(out_pcm) // 2
+            self._written_frames += 1
+            if self._diagnostic and time.monotonic() >= self._next_diagnostic:
+                self._next_diagnostic = time.monotonic() + 2.0
+                print(
+                    f"[room-audio] 扬声器回调输出 frames={self._written_frames} "
+                    f"rate={self._native_rate} audio_ms={self._written_samples*1000//self._native_rate} "
+                    f"queue={self._jitter_buffer.qsize()} buf_ms={self.buffered_ms:.0f} "
+                    f"dropped={self._playback_dropped} hw_udf={self._hw_underflow_count}",
+                    flush=True,
+                )
+
+    def _run_blocking_worker(self) -> None:
+        # Fallback path when the audio driver rejects PortAudio callback mode.
+        idle_samples = max(1, self._native_rate * 10 // 1000)
+        silence = bytes(idle_samples * 2)
+        last_native_sample = 0
+        last_source_rate: "int | None" = None
+        last_source_sample = 0
+
+        while not self._stop_event.is_set():
+            wait_sec = (
+                0.010
+                if self._jitter_buffer.is_buffering
+                else self._jitter_buffer.underflow_wait_sec()
+            )
+            data, source_rate, event = self._jitter_buffer.pop(timeout=wait_sec)
+            if event == "closed":
+                break
+            if event in ("underflow", "flushed"):
+                if event == "underflow":
+                    self._buf_underflow_count += 1
+                    media_diag.record_speaker_underflow()
+                if self._resampler is not None:
+                    self._resampler.reset()
+                tail = desktop_sound.make_fade_out_tail(
+                    last_native_sample, self._fade_ms, self._native_rate, idle_samples,
+                )
+                try:
+                    self._feed_fade_out_aec(
+                        last_native_sample, last_source_rate, last_source_sample, native_tail=tail,
+                    )
+                    last_native_sample = 0
+                    last_source_sample = 0
+                    underflowed = self._stream.write(tail)
+                    if underflowed:
+                        self._hw_underflow_count += 1
+                        media_diag.record_speaker_underflow()
+                except sd.PortAudioError:
+                    if self._diagnostic:
+                        print("[room-audio] 扬声器声卡写入失败，播放线程停止", flush=True)
+                    break
+                continue
+            if event == "buffering" or data is None:
+                try:
+                    self._stream.write(silence)
+                except sd.PortAudioError:
+                    if self._diagnostic:
+                        print("[room-audio] 扬声器声卡写入失败，播放线程停止", flush=True)
+                    break
+                continue
+
+            out_pcm, ref_pcm = self._process_audio_frame(
+                data, source_rate, event, last_native_sample, last_source_sample,
+            )
+            if not out_pcm:
+                continue
+
+            if len(out_pcm) >= 2:
+                last_native_sample = int(np.frombuffer(out_pcm[-2:], dtype=np.int16)[0])
+            last_source_rate = source_rate
+            if len(ref_pcm) >= 2:
+                last_source_sample = int(np.frombuffer(ref_pcm[-2:], dtype=np.int16)[0])
+
+            try:
+                echo = self.echo
+                if echo is not None:
+                    _feed_echo_far_end(
+                        echo, ref_pcm, source_rate,
+                        output_delay_ms=self.output_delay_ms(),
+                    )
+                underflowed = self._stream.write(out_pcm)
+                if underflowed:
+                    self._hw_underflow_count += 1
+                    media_diag.record_speaker_underflow()
+                self._written_samples += len(out_pcm) // 2
+                self._written_frames += 1
+                if self._diagnostic and time.monotonic() >= self._next_diagnostic:
+                    self._next_diagnostic = time.monotonic() + 2.0
+                    print(
+                        f"[room-audio] 扬声器声卡写入 frames={self._written_frames} "
+                        f"rate={self._native_rate} audio_ms={self._written_samples*1000//self._native_rate} "
+                        f"queue={self._jitter_buffer.qsize()} buf_ms={self._jitter_buffer.buffered_ms:.0f} "
+                        f"dropped={self._playback_dropped} hw_udf={self._hw_underflow_count}",
+                        flush=True,
+                    )
+            except sd.PortAudioError:
+                if self._diagnostic:
+                    print("[room-audio] 扬声器声卡写入失败，播放线程停止", flush=True)
+                break
 
     def _worker(self):
         dev = self._device if self._device is not None else sd.default.device[1]
         try:
-            s, actual_rate = _open_audio_stream(
-                dev, SAMPLE_RATE, channels=CHANNELS, pkt_ms=0,
-                want_input=False, start_stream=False,
-            )
+            s, actual_rate, callback_mode = self._open_playback_stream(dev)
         except Exception as exc:
             self._open_error = exc
             self._opened.set()
@@ -989,169 +1634,67 @@ class SpeakerPlayback:
 
         self._stream = s
         self._native_rate = actual_rate
+        self._callback_mode = callback_mode
+        self._ring_cap_bytes = max(
+            2, int(round(self._native_rate * self._ring_cap_ms / 1000.0)) * 2,
+        )
         media_diag.record_speaker_rate(actual_rate)
         media_diag.register_speaker_playback(self)
         if actual_rate != SAMPLE_RATE:
             self._resampler = AudioResampler(SAMPLE_RATE, actual_rate, channels=CHANNELS)
             self._current_source_rate = SAMPLE_RATE
 
-        # 10ms silence quantum keeps PortAudio continuously fed without 500ms starvation.
-        idle_samples = max(1, self._native_rate * 10 // 1000)
-        silence = bytes(idle_samples * 2)
-        last_native_sample = 0
-        last_source_rate: "int | None" = None
-        last_source_sample = 0
-
         with self._stream:
             self._opened.set()
-            while not self._stop_event.is_set():
-                wait_sec = (
-                    0.010
-                    if self._jitter_buffer.is_buffering
-                    else self._jitter_buffer.underflow_wait_sec()
-                )
-                data, source_rate, event = self._jitter_buffer.pop(timeout=wait_sec)
-                if event == "closed":
-                    break
-                if event in ("underflow", "flushed"):
-                    if event == "underflow":
-                        media_diag.record_speaker_underflow()
-                    if self._resampler is not None:
-                        self._resampler.reset()
-                    tail = desktop_sound.make_fade_out_tail(
-                        last_native_sample, self._fade_ms, self._native_rate, idle_samples,
-                    )
-                    had_signal = last_native_sample != 0 or last_source_sample != 0
-                    ref_rate = last_source_rate if last_source_rate is not None else self._native_rate
-                    ref_start = last_source_sample if last_source_rate is not None else last_native_sample
-                    last_native_sample = 0
-                    last_source_sample = 0
-                    try:
-                        if had_signal:
-                            echo = self.echo
-                            if echo is not None:
-                                if ref_rate == self._native_rate:
-                                    ref_tail = tail
-                                else:
-                                    ref_samples = max(1, ref_rate * 10 // 1000)
-                                    ref_tail = desktop_sound.make_fade_out_tail(
-                                        ref_start, self._fade_ms, ref_rate, ref_samples,
-                                    )
-                                _feed_echo_far_end(
-                                    echo, ref_tail, ref_rate,
-                                    output_delay_ms=stream_latency_ms(self._stream),
-                                )
-                        self._stream.write(tail)
-                    except sd.PortAudioError:
-                        if self._diagnostic:
-                            print('[room-audio] 扬声器声卡写入失败，播放线程停止', flush=True)
-                        break
-                    continue
-                if event == "buffering" or data is None:
-                    try:
-                        self._stream.write(silence)
-                    except sd.PortAudioError:
-                        if self._diagnostic:
-                            print('[room-audio] 扬声器声卡写入失败，播放线程停止', flush=True)
-                        break
-                    continue
-
-                # Apply smooth volume gain at source_rate so AEC far-end reference
-                # shares exact gain and avoids 16k -> 48k -> 16k roundtrip distortion.
-                target_gain = max(0.0, desktop_sound.volume / 100.0)
-                scaled_src = self._volume_smoother.apply(data, target_gain, sample_rate=source_rate)
-
-                if event == "audio_resume":
-                    scaled_src = desktop_sound.apply_fade_in(
-                        scaled_src, self._fade_ms, source_rate, start_sample=0,
-                    )
-
-                if source_rate != self._native_rate:
-                    if self._resampler is None or self._current_source_rate != source_rate:
-                        if self._resampler is not None:
-                            self._resampler.close()
-                        self._resampler = AudioResampler(source_rate, self._native_rate, channels=CHANNELS)
-                        self._current_source_rate = source_rate
-                    elif event == "audio_splice":
-                        # Flush stale pre-splice FIR history before resampling the post-splice frame.
-                        self._resampler.reset()
-                    if event == "audio_splice":
-                        # Ramp resampler input from 0 to match zero-primed filter state without
-                        # Gibbs step ringing, then crossfade output from last_native_sample.
-                        src_for_resample = desktop_sound.apply_fade_in(
-                            scaled_src, self._fade_ms, source_rate, start_sample=0,
-                        )
-                        out_pcm = self._resampler.process(src_for_resample)
-                        if not out_pcm:
-                            continue
-                        out_pcm = desktop_sound.apply_fade_in(
-                            out_pcm, self._fade_ms, self._native_rate, start_sample=last_native_sample,
-                        )
-                        ref_pcm = desktop_sound.apply_fade_in(
-                            scaled_src, self._fade_ms, source_rate, start_sample=last_source_sample,
-                        )
-                    else:
-                        out_pcm = self._resampler.process(scaled_src)
-                        if not out_pcm:
-                            continue
-                        ref_pcm = scaled_src
-                else:
-                    if self._resampler is not None:
-                        self._resampler.close()
-                        self._resampler = None
-                    self._current_source_rate = None
-                    if event == "audio_splice":
-                        out_pcm = desktop_sound.apply_fade_in(
-                            scaled_src, self._fade_ms, source_rate, start_sample=last_native_sample,
-                        )
-                    else:
-                        out_pcm = scaled_src
-                    ref_pcm = out_pcm
-
-                if len(out_pcm) >= 2:
-                    last_native_sample = int(np.frombuffer(out_pcm[-2:], dtype=np.int16)[0])
-                last_source_rate = source_rate
-                if len(ref_pcm) >= 2:
-                    last_source_sample = int(np.frombuffer(ref_pcm[-2:], dtype=np.int16)[0])
-
-                try:
-                    echo = self.echo
-                    if echo is not None:
-                        _feed_echo_far_end(
-                            echo, ref_pcm, source_rate,
-                            output_delay_ms=self.output_delay_ms(),
-                        )
-                    self._stream.write(out_pcm)
-                    self._written_samples += len(out_pcm) // 2
-                    self._written_frames += 1
-                    if self._diagnostic and time.monotonic() >= self._next_diagnostic:
-                        self._next_diagnostic = time.monotonic() + 2
-                        print(f'[room-audio] 扬声器声卡写入 frames={self._written_frames} '
-                              f'rate={self._native_rate} audio_ms={self._written_samples*1000//self._native_rate} '
-                              f'queue={self._jitter_buffer.qsize()} buf_ms={self._jitter_buffer.buffered_ms:.0f} '
-                              f'dropped={self._playback_dropped}', flush=True)
-                except sd.PortAudioError:
-                    if self._diagnostic:
-                        print('[room-audio] 扬声器声卡写入失败，播放线程停止', flush=True)
-                    break
+            if self._callback_mode:
+                self._run_callback_worker()
+            else:
+                self._run_blocking_worker()
 
     def play(self, data: bytes, source_rate: int = 16000):
         """推入抖动缓冲队列。source_rate: 输入数据的采样率（默认 16kHz）。"""
         if not self._opened.is_set() or not self._thread or not self._thread.is_alive():
             if self._diagnostic and time.monotonic() >= self._next_diagnostic:
-                self._next_diagnostic = time.monotonic() + 2
-                print('[room-audio] 扬声器未就绪或播放线程已停止，音频未入队', flush=True)
+                self._next_diagnostic = time.monotonic() + 2.0
+                print("[room-audio] 扬声器未就绪或播放线程已停止，音频未入队", flush=True)
             return
+        if data and source_rate > 0 and self._callback_mode and self._burst_start_cushion_ms > 0.0:
+            frame_ms = len(data) * 1000.0 / (2.0 * source_rate)
+            cushion_ms = (
+                self._burst_start_cushion_ms
+                if frame_ms >= self._jitter_buffer.jitter_buffer_ms
+                else self._start_cushion_ms
+            )
+            if cushion_ms > 0.0:
+                with self._ring_lock:
+                    if (
+                        not self._ring_active
+                        and self._ring_bytes_locked() == 0
+                        and self._play_not_before is None
+                    ):
+                        self._play_not_before = self._clock() + (cushion_ms / 1000.0)
         dropped = self._jitter_buffer.push(data, source_rate)
         if dropped:
             self._playback_dropped += dropped
             media_diag.record_speaker_dropped(dropped)
 
     def flush(self):
-        """Drop queued audio after the last remote talkback sender leaves."""
+        """Drop queued audio immediately with a smooth fade-out tail."""
         jb = getattr(self, "_jitter_buffer", None)
         if jb is not None:
             jb.flush()
+        ring_cond = getattr(self, "_ring_cond", None)
+        if ring_cond is not None:
+            with ring_cond:
+                self._flush_gen += 1
+                had_buffered = self._ring_active or self._ring_bytes_locked() > 0
+                self._ring.clear()
+                self._ring_pos = 0
+                self._play_not_before = None
+                if had_buffered:
+                    self._flush_requested = True
+                    self._flush_pending = True
+                ring_cond.notify_all()
         legacy_q = getattr(self, "_queue", None)
         if legacy_q is not None:
             while True:
@@ -1165,6 +1708,16 @@ class SpeakerPlayback:
         jb = getattr(self, "_jitter_buffer", None)
         if jb is not None:
             jb.close()
+        ring_cond = getattr(self, "_ring_cond", None)
+        if ring_cond is not None:
+            with ring_cond:
+                self._closed = True
+                self._ring.clear()
+                self._ring_pos = 0
+                self._ring_active = False
+                self._flush_requested = False
+                self._play_not_before = None
+                ring_cond.notify_all()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5.0)
         if self._stream:
