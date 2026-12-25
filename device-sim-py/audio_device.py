@@ -44,6 +44,7 @@ DEFAULT_TARGET_WATER_MS = 60
 DEFAULT_FADE_MS = 4
 CALLBACK_BLOCK_MS = 10
 DEFAULT_START_CUSHION_MS = 40.0
+DEFAULT_BURST_START_CUSHION_MS = 60.0
 DEFAULT_MAX_BUFFER_WAIT_MS = 80
 DEFAULT_UNDERFLOW_GRACE_MS = 80
 DEFAULT_UNDERFLOW_GRACE_MAX_MS = 320
@@ -1087,6 +1088,10 @@ class SpeakerPlayback:
             float(DEFAULT_START_CUSHION_MS),
             max(0.0, float(self._jitter_buffer.jitter_buffer_ms)),
         )
+        self._burst_start_cushion_ms = min(
+            float(DEFAULT_BURST_START_CUSHION_MS),
+            max(0.0, float(self._jitter_buffer.jitter_buffer_ms)),
+        )
         self._play_not_before: "float | None" = None
         self._ring_active = False
         self._ring_need_fade_in = False
@@ -1653,14 +1658,21 @@ class SpeakerPlayback:
                 self._next_diagnostic = time.monotonic() + 2.0
                 print("[room-audio] 扬声器未就绪或播放线程已停止，音频未入队", flush=True)
             return
-        if data and source_rate > 0 and self._callback_mode and self._start_cushion_ms > 0.0:
-            with self._ring_lock:
-                if (
-                    not self._ring_active
-                    and self._ring_bytes_locked() == 0
-                    and self._play_not_before is None
-                ):
-                    self._play_not_before = self._clock() + (self._start_cushion_ms / 1000.0)
+        if data and source_rate > 0 and self._callback_mode and self._burst_start_cushion_ms > 0.0:
+            frame_ms = len(data) * 1000.0 / (2.0 * source_rate)
+            cushion_ms = (
+                self._burst_start_cushion_ms
+                if frame_ms >= self._jitter_buffer.jitter_buffer_ms
+                else self._start_cushion_ms
+            )
+            if cushion_ms > 0.0:
+                with self._ring_lock:
+                    if (
+                        not self._ring_active
+                        and self._ring_bytes_locked() == 0
+                        and self._play_not_before is None
+                    ):
+                        self._play_not_before = self._clock() + (cushion_ms / 1000.0)
         dropped = self._jitter_buffer.push(data, source_rate)
         if dropped:
             self._playback_dropped += dropped

@@ -1385,6 +1385,7 @@ class SpeakerPlaybackCallbackArchitectureTests(unittest.TestCase):
             ("46.4ms_web_371", [371], 0.0),
             ("[80,5.25]ms_web", [640, 42], 0.0),
             ("[80,48]ms+15ms_jitter", [640, 384], 15.0),
+            ("[80,48]ms+30ms_weak_net", [640, 384], 30.0),
             ("[80x3,16]ms_web", [640, 640, 640, 128], 0.0),
         ]
         jitter_seq = [0.0, 1.0, -1.0, 0.8, -0.7, 0.5, -0.5]
@@ -1435,11 +1436,12 @@ class SpeakerPlaybackCallbackArchitectureTests(unittest.TestCase):
                                 spk.play(events[ev_idx][1], source_rate=8000)
                                 pushed_total += 1
                                 ev_idx += 1
-                            # Let worker thread settle any ready frames into the ring (bounded by cap).
+                            # Wait deterministically until worker has finished resampling every
+                            # eligible arrived frame into the ring (not merely popped from jb).
                             deadline = time.monotonic() + 0.5
                             while (
                                 not spk._jitter_buffer.is_buffering
-                                and not spk._jitter_buffer.empty()
+                                and spk._written_frames < (pushed_total - spk._playback_dropped)
                                 and spk._ring_buffered_ms() < spk._ring_cap_ms
                                 and time.monotonic() < deadline
                             ):
