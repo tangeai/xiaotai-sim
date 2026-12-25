@@ -868,6 +868,297 @@ class Wave2PlaybackAndDeviceTests(unittest.TestCase):
         self.assertLess(result[0][0], 0.15)
         self.assertTrue(jb.is_buffering)
 
+    def test_adaptive_burst_jitter_buffer_six_traffic_profiles_zero_false_underflow_and_zero_drop(self):
+        # Covers 20ms, 40ms, 42.6ms, [80, 5.25]ms, [80, 48]ms + 15-30ms jitter, and [80x3, 16]ms.
+        profiles = [
+            ("20ms", 16000, [320], 0.0, 80.0, 180.0),
+            ("40ms", 16000, [640], 0.0, 120.0, 180.0),
+            ("42.6ms", 8000, [341], 0.0, 125.25, 180.0),
+            ("[80,5.25]ms", 8000, [640, 42], 0.0, 210.5, 180.0),
+            ("[80,48]ms+jitter", 8000, [640, 384], 25.0, 296.0, 208.0),
+            ("[80x3,16]ms", 8000, [640, 640, 640, 128], 0.0, 320.0, 336.0),
+        ]
+        jitter_seq = [0.0, 1.0, -1.0, 0.8, -0.6]
+
+        for name, rate, sample_slices, jitter_ms, exp_grace_ms, exp_hw_ms in profiles:
+            with self.subTest(profile=name):
+                now = [0.0]
+                jb = audio_device.PlaybackJitterBuffer(clock=lambda: now[0])
+                burst_period_s = sum(sample_slices) / float(rate)
+                total_dropped = 0
+                false_underflows = 0
+                pushed_bytes = 0
+                popped_bytes = 0
+
+                for burst_idx in range(16):
+                    jit_s = (
+                        jitter_seq[burst_idx % len(jitter_seq)] * (jitter_ms / 1000.0)
+                        if burst_idx > 0
+                        else 0.0
+                    )
+                    arrive_t = max(now[0], burst_idx * burst_period_s + jit_s)
+                    if burst_idx > 0 and not jb.is_buffering:
+                        if arrive_t - now[0] > jb.underflow_wait_sec():
+                            false_underflows += 1
+                            jb.pop(timeout=0)
+                    now[0] = arrive_t
+                    for frag_idx, n_samples in enumerate(sample_slices):
+                        if frag_idx > 0:
+                            now[0] += 0.0005
+                        payload = b"\x11\x22" * n_samples
+                        total_dropped += jb.push(payload, rate)
+                        pushed_bytes += len(payload)
+                    while not jb.is_buffering and not jb.empty():
+                        data, popped_rate, _ev = jb.pop(timeout=0)
+                        self.assertEqual(popped_rate, rate)
+                        popped_bytes += len(data)
+
+                self.assertEqual(total_dropped, 0)
+                self.assertEqual(false_underflows, 0)
+                self.assertEqual(popped_bytes, pushed_bytes)
+                self.assertAlmostEqual(jb.underflow_wait_sec() * 1000.0, exp_grace_ms, places=1)
+                self.assertAlmostEqual(jb.effective_high_water_ms, exp_hw_ms, places=1)
+
+                # Real silence past grace triggers a single underflow and re-arms buffering.
+                now[0] += jb.underflow_wait_sec() + 0.020
+                self.assertEqual(jb.pop(timeout=0)[2], "underflow")
+                self.assertTrue(jb.is_buffering)
+
+        # Safety cap: runaway 80ms flood exceeding 500ms cap still trims backlog.
+        now = [0.0]
+        jb_cap = audio_device.PlaybackJitterBuffer(clock=lambda: now[0])
+        frame_80ms = b"\x01\x02" * 640
+        dropped = 0
+        for _ in range(8):  # 640ms > 500ms cap
+            now[0] += 0.0005
+            dropped += jb_cap.push(frame_80ms, 8000)
+        self.assertGreater(dropped, 0)
+        self.assertLessEqual(jb_cap.effective_high_water_ms, audio_device.DEFAULT_HIGH_WATER_MAX_MS)
+
+        # flush() resets burst tracking so a subsequent 20ms stream reverts to 80ms grace / 180ms high water.
+        jb_cap.flush()
+        self.assertEqual(jb_cap.pop(timeout=0)[2], "flushed")
+        jb_cap.push(b"\x01\x02" * 320, 16000)  # 20ms
+        self.assertAlmostEqual(jb_cap.underflow_wait_sec(), 0.080, places=3)
+        self.assertAlmostEqual(jb_cap.effective_high_water_ms, 180.0, places=1)
+
+    def test_speaker_playback_underflow_and_flush_keep_aec_source_rate_without_resampler_rebuild(self):
+        import sys
+        import threading
+        import time
+        import numpy as np
+        import rtc_aec
+
+        apm = mock.Mock()
+        frame = mock.Mock(side_effect=lambda pcm, *_args: types.SimpleNamespace(data=memoryview(pcm)))
+        fake_rtc = types.SimpleNamespace(
+            AudioFrame=frame,
+            AudioProcessingModule=mock.Mock(return_value=apm),
+        )
+        with mock.patch.dict(sys.modules, {"livekit.rtc": fake_rtc}):
+            echo = rtc_aec.AcousticEchoCanceller(sample_rate=16000)
+        self.addCleanup(echo.close)
+
+        written = []
+        active_count = [0]
+        tail_count = [0]
+        phase1_active = threading.Event()
+        phase1_underflow = threading.Event()
+        phase2_active = threading.Event()
+        phase2_flushed = threading.Event()
+
+        class _FakeOutputStream:
+            latency = 0.040
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def write(self, data):
+                arr = np.frombuffer(data, dtype=np.int16).copy()
+                written.append(arr)
+                if len(arr) == 960 and int(np.max(np.abs(arr))) > 1000:
+                    active_count[0] += 1
+                    if active_count[0] >= 3:
+                        phase1_active.set()
+                    if active_count[0] >= 6:
+                        phase2_active.set()
+                elif len(arr) == 480 and int(np.max(np.abs(arr))) > 0:
+                    tail_count[0] += 1
+                    if tail_count[0] >= 1 and phase1_active.is_set():
+                        phase1_underflow.set()
+                    if tail_count[0] >= 2 and phase2_active.is_set():
+                        phase2_flushed.set()
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        def fake_raw_output(**kwargs):
+            if kwargs["samplerate"] == 16000:
+                raise _FakePortAudioError("16k unsupported")
+            return _FakeOutputStream()
+
+        fake_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawOutputStream=fake_raw_output,
+            query_devices=lambda dev=None, kind=None: {"default_samplerate": 48000.0, "max_output_channels": 2},
+            query_hostapis=lambda: [{"name": "Windows WASAPI"}],
+            default=types.SimpleNamespace(device=(0, 1)),
+        )
+
+        created_aec_resamplers = []
+        orig_resampler = rtc_aec.AudioResampler
+
+        def spy_resampler(src_rate, dst_rate, channels=1, **kwargs):
+            created_aec_resamplers.append((src_rate, dst_rate))
+            return orig_resampler(src_rate, dst_rate, channels=channels, **kwargs)
+
+        tone_8k_20ms = np.full(160, 14000, dtype=np.int16).tobytes()
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True), \
+                mock.patch.object(rtc_aec, "AudioResampler", side_effect=spy_resampler):
+            spk = audio_device.SpeakerPlayback(1, jitter_buffer_ms=60, fade_ms=4)
+            spk.echo = echo
+            try:
+                # Phase 1: play 3 frames @ 8kHz then stop to induce real underflow.
+                for _ in range(3):
+                    spk.play(tone_8k_20ms, source_rate=8000)
+                self.assertTrue(phase1_active.wait(timeout=2.0))
+                self.assertTrue(phase1_underflow.wait(timeout=2.0))
+
+                # Phase 2: resume 8kHz audio then call flush() while active.
+                for _ in range(3):
+                    spk.play(tone_8k_20ms, source_rate=8000)
+                self.assertTrue(phase2_active.wait(timeout=2.0))
+                spk.flush()
+                self.assertTrue(phase2_flushed.wait(timeout=2.0))
+                time.sleep(0.02)
+            finally:
+                spk.close()
+
+        # AEC3 resampler must stay locked on 8000 -> 16000 and NEVER rebuild at 48000 -> 16000.
+        self.assertEqual(created_aec_resamplers, [(8000, 16000)])
+        self.assertEqual(echo._source_rate, 8000)
+
+    def test_speaker_playback_audio_splice_resets_resampler_and_fades_smoothly_in_output_domain(self):
+        import threading
+        import numpy as np
+
+        written_active = []
+        gate_post_first = threading.Event()
+        release_worker = threading.Event()
+        splice_written = threading.Event()
+
+        class _ControlledOutputStream:
+            latency = 0.030
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def write(self, data):
+                arr = np.frombuffer(data, dtype=np.int16).copy()
+                if len(arr) == 960:
+                    written_active.append(arr)
+                    if len(written_active) == 1:
+                        gate_post_first.set()
+                        release_worker.wait(timeout=2.0)
+                    elif int(arr[-1]) < -10000:
+                        splice_written.set()
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        def fake_raw_output(**kwargs):
+            if kwargs["samplerate"] == 16000:
+                raise _FakePortAudioError("16k unsupported")
+            return _ControlledOutputStream()
+
+        fake_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawOutputStream=fake_raw_output,
+            query_devices=lambda dev=None, kind=None: {"default_samplerate": 48000.0, "max_output_channels": 2},
+            query_hostapis=lambda: [{"name": "Windows WASAPI"}],
+            default=types.SimpleNamespace(device=(0, 1)),
+        )
+
+        pos_20ms = np.full(160, 16000, dtype=np.int16).tobytes()
+        neg_20ms = np.full(160, -16000, dtype=np.int16).tobytes()
+        with mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            spk = audio_device.SpeakerPlayback(
+                1, jitter_buffer_ms=40, high_water_ms=80, target_water_ms=20, fade_ms=4,
+            )
+            try:
+                # Start playback with positive DC frames.
+                spk.play(pos_20ms, source_rate=8000)
+                spk.play(pos_20ms, source_rate=8000)
+                self.assertTrue(gate_post_first.wait(timeout=2.0))
+                # While worker is paused inside write(), overflow high_water with negative DC frames.
+                with mock.patch.object(
+                    spk._resampler, "reset", wraps=spk._resampler.reset
+                ) as reset_spy:
+                    for _ in range(6):
+                        spk.play(neg_20ms, source_rate=8000)
+                    self.assertGreater(spk._playback_dropped, 0)
+                    release_worker.set()
+                    self.assertTrue(splice_written.wait(timeout=2.0))
+                    # Resampler must have been reset on audio_splice before processing post-splice frame.
+                    self.assertGreaterEqual(reset_spy.call_count, 1)
+            finally:
+                release_worker.set()
+                spk.close()
+
+        self.assertGreaterEqual(len(written_active), 2)
+        prev_frame = written_active[0]
+        spliced_frame = written_active[1]
+        # Seam from previous frame end (+16000) into spliced frame start must be smooth (no 32000 step click).
+        seam = np.concatenate([prev_frame[-4:], spliced_frame[:240]]).astype(np.int32)
+        self.assertLess(int(np.max(np.abs(np.diff(seam)))), 600)
+        self.assertLess(int(spliced_frame[-1]), -14000)
+
+    def test_odd_341_and_371_sample_frames_resample_cleanly_at_48k_and_44100(self):
+        import numpy as np
+        from audio_resampler import AudioResampler, HAS_AV
+
+        backends = ("av", "numpy") if HAS_AV else ("numpy",)
+        t = np.arange(8000, dtype=np.float64) / 8000.0
+        sig = (np.sin(2.0 * np.pi * 440.0 * t) * 14000.0).astype(np.int16).tobytes()
+        for backend in backends:
+            for dst_rate in (48000, 44100):
+                for chunk_samples in (341, 371):
+                    with self.subTest(backend=backend, dst_rate=dst_rate, chunk=chunk_samples):
+                        r_whole = AudioResampler(8000, dst_rate, 1, backend=backend)
+                        whole = r_whole.process(sig)
+                        r_whole.close()
+
+                        r_stream = AudioResampler(8000, dst_rate, 1, backend=backend)
+                        step = chunk_samples * 2
+                        out_chunks = []
+                        for i in range(0, len(sig), step):
+                            out = r_stream.process(sig[i:i + step])
+                            self.assertEqual(len(out) % 2, 0)
+                            out_chunks.append(out)
+                        r_stream.close()
+                        streamed = b"".join(out_chunks)
+
+                        self.assertEqual(len(streamed), len(whole))
+                        diff = np.abs(
+                            np.frombuffer(streamed, dtype=np.int16).astype(np.int32)
+                            - np.frombuffer(whole, dtype=np.int16).astype(np.int32)
+                        )
+                        self.assertLessEqual(int(np.max(diff)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

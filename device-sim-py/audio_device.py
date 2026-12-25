@@ -39,11 +39,16 @@ AUDIO_PKT_BYTES = SAMPLE_RATE * 2 * CHANNELS * AUDIO_PKT_MS // 1000  # 1280 byte
 
 DEFAULT_JITTER_BUFFER_MS = 60
 DEFAULT_HIGH_WATER_MS = 180
+DEFAULT_HIGH_WATER_MAX_MS = 500
 DEFAULT_TARGET_WATER_MS = 60
 DEFAULT_FADE_MS = 4
 DEFAULT_MAX_BUFFER_WAIT_MS = 80
 DEFAULT_UNDERFLOW_GRACE_MS = 80
-DEFAULT_UNDERFLOW_GRACE_MAX_MS = 180
+DEFAULT_UNDERFLOW_GRACE_MAX_MS = 320
+DEFAULT_BURST_GAP_MS = 15.0
+DEFAULT_BURST_TAIL_GAP_MS = 30.0
+DEFAULT_BURST_HEAD_MIN_MS = 50.0
+DEFAULT_BURST_HIGH_WATER_MARGIN_MS = 80.0
 
 # ── 设备选择关键词 ────────────────────────────────────────────────────────
 _MIC_PREFER = [
@@ -642,20 +647,57 @@ class PlaybackJitterBuffer:
         self._buffering = self.jitter_buffer_ms > 0.0
         self._buffering_since: "float | None" = None
         self._last_frame_ms = 0.0
+        self._last_push_time: "float | None" = None
+        self._burst_head_ms = 0.0
+        self._cur_burst_ms = 0.0
+        self._prev_burst_ms = 0.0
+        self._burst_open = False
         self._dropped = 0
         self._closed = False
         self._splice_occurred = False
         self._flushed = False
         self._need_resume_fade = True
 
+    def _reset_burst_state_locked(self) -> None:
+        self._last_frame_ms = 0.0
+        self._last_push_time = None
+        self._burst_head_ms = 0.0
+        self._cur_burst_ms = 0.0
+        self._prev_burst_ms = 0.0
+        self._burst_open = False
+
+    def _effective_burst_ms_locked(self) -> float:
+        return max(self._cur_burst_ms, self._prev_burst_ms)
+
+    def _effective_high_water_ms_locked(self) -> float:
+        burst_ms = self._effective_burst_ms_locked()
+        if burst_ms < DEFAULT_BURST_HEAD_MIN_MS:
+            return self.high_water_ms
+        cap = max(self.high_water_ms, float(DEFAULT_HIGH_WATER_MAX_MS))
+        return min(
+            cap,
+            max(self.high_water_ms, burst_ms + float(DEFAULT_BURST_HIGH_WATER_MARGIN_MS)),
+        )
+
+    @property
+    def effective_burst_ms(self) -> float:
+        with self._lock:
+            return self._effective_burst_ms_locked()
+
+    @property
+    def effective_high_water_ms(self) -> float:
+        with self._lock:
+            return self._effective_high_water_ms_locked()
+
     def underflow_wait_sec(self) -> float:
         """Grace wait duration (seconds) before declaring underflow while playing."""
         with self._lock:
             if self._underflow_grace_ms is not None:
                 return self._underflow_grace_ms / 1000.0
+            cadence_ms = self._effective_burst_ms_locked()
             frame_based_ms = (
-                self._last_frame_ms * 2.0 + 40.0
-                if self._last_frame_ms > 0.0
+                cadence_ms * 2.0 + 40.0
+                if cadence_ms > 0.0
                 else 0.0
             )
             grace_ms = min(
@@ -695,12 +737,53 @@ class PlaybackJitterBuffer:
         with self._cond:
             if self._closed:
                 return 0
+            now = self._clock()
             if self._buffering and self._buffering_since is None:
-                self._buffering_since = self._clock()
+                self._buffering_since = now
+            dt_ms = (
+                max(0.0, (now - self._last_push_time) * 1000.0)
+                if self._last_push_time is not None
+                else float("inf")
+            )
+            self._last_push_time = now
+
+            tail_gap_ms = (
+                DEFAULT_BURST_TAIL_GAP_MS
+                if self._burst_head_ms >= DEFAULT_BURST_HEAD_MIN_MS
+                else DEFAULT_BURST_GAP_MS
+            )
+            is_short_tail = (
+                self._burst_open
+                and dt_ms < tail_gap_ms
+                and frame_ms < self._burst_head_ms - 0.5
+            )
+            is_large_continuation = (
+                self._burst_open
+                and self._burst_head_ms >= DEFAULT_BURST_HEAD_MIN_MS
+                and dt_ms < DEFAULT_BURST_GAP_MS
+                and frame_ms <= self._burst_head_ms + 0.5
+            )
+            if is_short_tail or is_large_continuation:
+                self._cur_burst_ms += frame_ms
+                if is_short_tail:
+                    self._burst_open = False
+            else:
+                if (
+                    self._cur_burst_ms >= DEFAULT_BURST_HEAD_MIN_MS
+                    and frame_ms >= DEFAULT_BURST_HEAD_MIN_MS
+                ):
+                    self._prev_burst_ms = self._cur_burst_ms
+                else:
+                    self._prev_burst_ms = 0.0
+                self._burst_head_ms = frame_ms
+                self._cur_burst_ms = frame_ms
+                self._burst_open = frame_ms >= 20.0 - 0.5
+
             self._frames.append((data, int(source_rate), frame_ms))
             self._buffered_ms += frame_ms
             self._last_frame_ms = frame_ms
-            if self._buffered_ms > self.high_water_ms:
+            effective_high_water = self._effective_high_water_ms_locked()
+            if self._buffered_ms > effective_high_water:
                 while len(self._frames) > 1 and self._buffered_ms > self.target_water_ms:
                     _, _, old_ms = self._frames.popleft()
                     self._buffered_ms = max(0.0, self._buffered_ms - old_ms)
@@ -789,6 +872,7 @@ class PlaybackJitterBuffer:
                     self._buffering_since = None
                     self._splice_occurred = False
                     self._need_resume_fade = True
+                    self._reset_burst_state_locked()
                     return None, 0, "underflow"
 
             data, source_rate, frame_ms = self._frames.popleft()
@@ -811,6 +895,7 @@ class PlaybackJitterBuffer:
             self._buffering_since = None
             self._splice_occurred = False
             self._need_resume_fade = True
+            self._reset_burst_state_locked()
             if was_playing:
                 self._flushed = True
             self._cond.notify_all()
@@ -821,6 +906,7 @@ class PlaybackJitterBuffer:
             self._frames.clear()
             self._buffered_ms = 0.0
             self._buffering_since = None
+            self._reset_burst_state_locked()
             self._cond.notify_all()
 
 
@@ -913,6 +999,8 @@ class SpeakerPlayback:
         idle_samples = max(1, self._native_rate * 10 // 1000)
         silence = bytes(idle_samples * 2)
         last_native_sample = 0
+        last_source_rate: "int | None" = None
+        last_source_sample = 0
 
         with self._stream:
             self._opened.set()
@@ -933,14 +1021,24 @@ class SpeakerPlayback:
                     tail = desktop_sound.make_fade_out_tail(
                         last_native_sample, self._fade_ms, self._native_rate, idle_samples,
                     )
-                    had_signal = last_native_sample != 0
+                    had_signal = last_native_sample != 0 or last_source_sample != 0
+                    ref_rate = last_source_rate if last_source_rate is not None else self._native_rate
+                    ref_start = last_source_sample if last_source_rate is not None else last_native_sample
                     last_native_sample = 0
+                    last_source_sample = 0
                     try:
                         if had_signal:
                             echo = self.echo
                             if echo is not None:
+                                if ref_rate == self._native_rate:
+                                    ref_tail = tail
+                                else:
+                                    ref_samples = max(1, ref_rate * 10 // 1000)
+                                    ref_tail = desktop_sound.make_fade_out_tail(
+                                        ref_start, self._fade_ms, ref_rate, ref_samples,
+                                    )
                                 _feed_echo_far_end(
-                                    echo, tail, self._native_rate,
+                                    echo, ref_tail, ref_rate,
                                     output_delay_ms=stream_latency_ms(self._stream),
                                 )
                         self._stream.write(tail)
@@ -967,30 +1065,54 @@ class SpeakerPlayback:
                     scaled_src = desktop_sound.apply_fade_in(
                         scaled_src, self._fade_ms, source_rate, start_sample=0,
                     )
-                elif event == "audio_splice":
-                    scaled_src = desktop_sound.apply_fade_in(
-                        scaled_src, self._fade_ms, source_rate, start_sample=last_native_sample,
-                    )
 
-                ref_pcm = scaled_src
                 if source_rate != self._native_rate:
                     if self._resampler is None or self._current_source_rate != source_rate:
                         if self._resampler is not None:
                             self._resampler.close()
                         self._resampler = AudioResampler(source_rate, self._native_rate, channels=CHANNELS)
                         self._current_source_rate = source_rate
-                    out_pcm = self._resampler.process(scaled_src)
-                    if not out_pcm:
-                        continue
+                    elif event == "audio_splice":
+                        # Flush stale pre-splice FIR history before resampling the post-splice frame.
+                        self._resampler.reset()
+                    if event == "audio_splice":
+                        # Ramp resampler input from 0 to match zero-primed filter state without
+                        # Gibbs step ringing, then crossfade output from last_native_sample.
+                        src_for_resample = desktop_sound.apply_fade_in(
+                            scaled_src, self._fade_ms, source_rate, start_sample=0,
+                        )
+                        out_pcm = self._resampler.process(src_for_resample)
+                        if not out_pcm:
+                            continue
+                        out_pcm = desktop_sound.apply_fade_in(
+                            out_pcm, self._fade_ms, self._native_rate, start_sample=last_native_sample,
+                        )
+                        ref_pcm = desktop_sound.apply_fade_in(
+                            scaled_src, self._fade_ms, source_rate, start_sample=last_source_sample,
+                        )
+                    else:
+                        out_pcm = self._resampler.process(scaled_src)
+                        if not out_pcm:
+                            continue
+                        ref_pcm = scaled_src
                 else:
                     if self._resampler is not None:
                         self._resampler.close()
                         self._resampler = None
                     self._current_source_rate = None
-                    out_pcm = scaled_src
+                    if event == "audio_splice":
+                        out_pcm = desktop_sound.apply_fade_in(
+                            scaled_src, self._fade_ms, source_rate, start_sample=last_native_sample,
+                        )
+                    else:
+                        out_pcm = scaled_src
+                    ref_pcm = out_pcm
 
                 if len(out_pcm) >= 2:
                     last_native_sample = int(np.frombuffer(out_pcm[-2:], dtype=np.int16)[0])
+                last_source_rate = source_rate
+                if len(ref_pcm) >= 2:
+                    last_source_sample = int(np.frombuffer(ref_pcm[-2:], dtype=np.int16)[0])
 
                 try:
                     echo = self.echo

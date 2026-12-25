@@ -433,6 +433,100 @@ class SdkLifecycleTests(unittest.TestCase):
         speaker.play.assert_called_once_with(
             alaw_decode(payload), source_rate=16000)
 
+    def test_stream_talkback_first_packet_logs_flags_and_rate(self):
+        old_recorder = rtc_stream._talkback_recorder
+        old_speaker = rtc_stream._talkback_speaker
+        old_warns = rtc_stream._talkback_warn_last.copy()
+        rtc_stream._talkback_warn_last.clear()
+        recorder = mock.Mock(is_open=True, frame_count=1)
+        frame = rtc_stream.TIRTCFRAMEINFO()
+        frame.stream_id = rtc_stream.TALKBACK_STREAM_ID
+        frame.media = rtc_stream.TIRTC_AUDIO_ALAW
+        frame.flags = rtc_stream.TIRTC_AUDIOSAMPLE_8K16B1C
+        frame.length = 341
+        payload = b"\xd5" * 341
+        rtc_stream._talkback_recorder = recorder
+        rtc_stream._talkback_speaker = None
+        try:
+            with mock.patch.object(rtc_stream, "_info") as info_mock:
+                rtc_stream._process_talkback_item((frame, payload))
+            info_mock.assert_called_once()
+            msg = info_mock.call_args.args[0]
+            self.assertIn("flags=0", msg)
+            self.assertIn("rate=8000", msg)
+            self.assertIn("341bytes/帧", msg)
+        finally:
+            rtc_stream._talkback_recorder = old_recorder
+            rtc_stream._talkback_speaker = old_speaker
+            rtc_stream._talkback_warn_last.clear()
+            rtc_stream._talkback_warn_last.update(old_warns)
+
+    def test_stream_talkback_warns_rate_limited_on_bad_media_and_downmixes_stereo_flags(self):
+        import numpy as np
+
+        old_recorder = rtc_stream._talkback_recorder
+        old_speaker = rtc_stream._talkback_speaker
+        old_warns = rtc_stream._talkback_warn_last.copy()
+        rtc_stream._talkback_warn_last.clear()
+        speaker = mock.Mock()
+        rtc_stream._talkback_recorder = None
+        rtc_stream._talkback_speaker = speaker
+        now = [100.0]
+        try:
+            with mock.patch.object(rtc_stream.time, "monotonic", side_effect=lambda: now[0]), \
+                    mock.patch.object(rtc_stream, "_warn") as warn_mock:
+                # Unsupported media (OPUS=4) warns once within rate-limit window, then again after 5s.
+                bad_frame = rtc_stream.TIRTCFRAMEINFO()
+                bad_frame.stream_id = rtc_stream.TALKBACK_STREAM_ID
+                bad_frame.media = 4
+                bad_frame.flags = 0
+                bad_frame.length = 20
+                for _ in range(4):
+                    rtc_stream._process_talkback_item((bad_frame, b"\x00" * 20))
+                    now[0] += 0.5
+                self.assertEqual(warn_mock.call_count, 1)
+                self.assertIn("media=4", warn_mock.call_args.args[0])
+                speaker.play.assert_not_called()
+
+                now[0] += 5.0
+                rtc_stream._process_talkback_item((bad_frame, b"\x00" * 20))
+                self.assertEqual(warn_mock.call_count, 2)
+
+                # Stereo 16kHz PCM (flags=3) emits rate-limited warning and plays downmixed mono at 16kHz.
+                stereo_frame = rtc_stream.TIRTCFRAMEINFO()
+                stereo_frame.stream_id = rtc_stream.TALKBACK_STREAM_ID
+                stereo_frame.media = rtc_stream.TIRTC_AUDIO_PCM
+                stereo_frame.flags = rtc_stream.TIRTC_AUDIOSAMPLE_16K16B2C
+                stereo_pcm = np.array([2000, 6000, -4000, -8000], dtype=np.int16).tobytes()
+                stereo_frame.length = len(stereo_pcm)
+                rtc_stream._process_talkback_item((stereo_frame, stereo_pcm))
+                rtc_stream._process_talkback_item((stereo_frame, stereo_pcm))
+                self.assertEqual(warn_mock.call_count, 3)
+                self.assertIn("flags=3", warn_mock.call_args.args[0])
+                self.assertEqual(speaker.play.call_count, 2)
+                played_pcm, kwargs = speaker.play.call_args.args[0], speaker.play.call_args.kwargs
+                self.assertEqual(kwargs["source_rate"], 16000)
+                self.assertEqual(
+                    np.frombuffer(played_pcm, dtype=np.int16).tolist(),
+                    [4000, -6000],
+                )
+
+                # Unknown flags (e.g. 9) warns once and falls back to 8000Hz mono.
+                unk_frame = rtc_stream.TIRTCFRAMEINFO()
+                unk_frame.stream_id = rtc_stream.TALKBACK_STREAM_ID
+                unk_frame.media = rtc_stream.TIRTC_AUDIO_PCM
+                unk_frame.flags = 9
+                unk_pcm = np.array([100, 200], dtype=np.int16).tobytes()
+                unk_frame.length = len(unk_pcm)
+                rtc_stream._process_talkback_item((unk_frame, unk_pcm))
+                self.assertEqual(warn_mock.call_count, 4)
+                self.assertEqual(speaker.play.call_args.kwargs["source_rate"], 8000)
+        finally:
+            rtc_stream._talkback_recorder = old_recorder
+            rtc_stream._talkback_speaker = old_speaker
+            rtc_stream._talkback_warn_last.clear()
+            rtc_stream._talkback_warn_last.update(old_warns)
+
     def test_stream_receive_requires_matching_local_subscription(self):
         callbacks = rtc_stream.runtime_callbacks()
         old_connections = rtc_stream._connections.copy()
