@@ -40,7 +40,8 @@ from tirtc_sdk import (
     TIRTC_OPT_DEVICE_SECRET_KEY,
     AUDIO_STREAM_ID, VIDEO_STREAM_ID,
     TIRTC_AUDIO_ALAW, TIRTC_AUDIO_PCM,
-    TIRTC_AUDIOSAMPLE_16K16B1C,
+    TIRTC_AUDIOSAMPLE_8K16B1C, TIRTC_AUDIOSAMPLE_16K16B1C,
+    TIRTC_AUDIOSAMPLE_8K16B2C, TIRTC_AUDIOSAMPLE_16K16B2C,
     TIRTC_FRAME_FLAG_KEY_FRAME,
     CONN_FATAL_ERRORS,
     TIRTC_E_BUSY, TIRTC_E_INVALID_HANDLE, TIRTC_E_CONN_CLOSED,
@@ -54,6 +55,7 @@ _BUSY_KEYFRAME_BACKOFF_MS = 250
 _AUDIO_MAX_CONSECUTIVE_ERRORS = 10
 _MIC_IDLE_RELEASE_SEC = 1.5
 _VIEWER_IDLE_RELEASE_SEC = 3.0
+_TALKBACK_WARN_INTERVAL_SEC = 5.0
 
 
 def _send_buffer_ready(hconn_val: int) -> bool:
@@ -106,6 +108,7 @@ from audio_recorder import AudioRecorder
 _talkback_recorder: AudioRecorder | None = None
 _talkback_work: CallbackWorkQueue | None = None
 _talkback_speaker = None
+_talkback_warn_last: dict[tuple[str, int], float] = {}
 
 _LOG_LEVEL = 10  # debug=10 info=20 warn=30 error=40
 
@@ -119,6 +122,7 @@ def configure_talkback(enabled: bool = False, recv_dir: str = "",
     """配置 H5 录音和播放，返回可共享给麦克风采集的 AEC。"""
     global _talkback_recorder, _talkback_speaker
     _close_talkback_playback()
+    _talkback_warn_last.clear()
     if enabled:
         _talkback_recorder = AudioRecorder(
             recv_dir, device_id, "received_audio.raw", _info, _warn)
@@ -152,6 +156,7 @@ def _close_talkback_playback() -> None:
 
 
 def _open_talkback_file() -> None:
+    _talkback_warn_last.clear()
     if _talkback_recorder is None or _talkback_recorder.is_open:
         return
     path = _talkback_recorder.open()
@@ -452,6 +457,7 @@ def stop_service() -> None:
     if _talkback_work is not None:
         _talkback_work.stop()
     _close_talkback_playback()
+    _talkback_warn_last.clear()
     _info("实时流业务已停止")
 
 
@@ -869,11 +875,57 @@ def _stream_worker(source: MediaSource) -> None:
         _log("共享推流线程退出")
 
 
+def _decode_talkback_audio_flags(flags: int) -> tuple[int, int, bool]:
+    """Decode TiRTC TIRTCAUDIOSAMPLE flags into (sample_rate, channels, known)."""
+    if flags == TIRTC_AUDIOSAMPLE_8K16B1C:
+        return 8000, 1, True
+    if flags == TIRTC_AUDIOSAMPLE_16K16B1C:
+        return 16000, 1, True
+    if flags == TIRTC_AUDIOSAMPLE_8K16B2C:
+        return 8000, 2, True
+    if flags == TIRTC_AUDIOSAMPLE_16K16B2C:
+        return 16000, 2, True
+    return 8000, 1, False
+
+
+def _warn_talkback_rate_limited(kind: str, code: int, msg: str) -> None:
+    now = time.monotonic()
+    key = (kind, int(code))
+    last = _talkback_warn_last.get(key)
+    if last is not None and now - last < _TALKBACK_WARN_INTERVAL_SEC:
+        return
+    _talkback_warn_last[key] = now
+    _warn(msg)
+
+
 def _process_talkback_item(item) -> None:
     frame, buf = item
+    sample_rate, channels, flags_known = _decode_talkback_audio_flags(frame.flags)
     recorder = _talkback_recorder
     if recorder is not None and recorder.is_open:
         recorder.write_frame(frame, buf)
+    if frame.media not in (TIRTC_AUDIO_ALAW, TIRTC_AUDIO_PCM):
+        _warn_talkback_rate_limited(
+            "media",
+            frame.media,
+            f"H5 对讲收到不支持的音频编码，已跳过播放: stream={frame.stream_id} "
+            f"media={frame.media} flags={frame.flags} bytes={len(buf)}",
+        )
+    elif channels > 1:
+        _warn_talkback_rate_limited(
+            "stereo_flags",
+            frame.flags,
+            f"H5 对讲收到双声道音频帧，已降混单声道播放: stream={frame.stream_id} "
+            f"media={frame.media} flags={frame.flags} rate={sample_rate}",
+        )
+    elif not flags_known:
+        _warn_talkback_rate_limited(
+            "unknown_flags",
+            frame.flags,
+            f"H5 对讲收到未知音频采样标志，按 {sample_rate}Hz 单声道处理: "
+            f"stream={frame.stream_id} media={frame.media} flags={frame.flags}",
+        )
+
     speaker = _talkback_speaker
     if speaker is not None:
         if frame.media == TIRTC_AUDIO_ALAW:
@@ -884,13 +936,15 @@ def _process_talkback_item(item) -> None:
         else:
             pcm = None
         if pcm is not None:
-            sample_rate = (16000 if frame.flags == TIRTC_AUDIOSAMPLE_16K16B1C
-                           else 8000)
+            if channels > 1:
+                from audio_device import downmix_to_mono
+                pcm = downmix_to_mono(pcm, channels)
             speaker.play(pcm, source_rate=sample_rate)
     if recorder is not None and recorder.frame_count == 1:
         _info(
             f"H5 对讲音频流检测到: stream={frame.stream_id} "
-            f"media={frame.media} {frame.length}bytes/帧"
+            f"media={frame.media} flags={frame.flags} rate={sample_rate} "
+            f"{frame.length}bytes/帧"
         )
 
 
