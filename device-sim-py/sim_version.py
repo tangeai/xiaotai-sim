@@ -1,3 +1,3 @@
 """Version reported by the Python simulator and its desktop packages."""
 
-DEVICE_SIM_VERSION = "1.2.5"
+DEVICE_SIM_VERSION = "1.2.6"
