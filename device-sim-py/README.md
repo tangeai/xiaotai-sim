@@ -134,7 +134,7 @@ pacman -S mingw-w64-ucrt-x86_64-opencore-amr mingw-w64-ucrt-x86_64-vo-amrwbenc m
 
 | 场景 | 操作 |
 |---|---|
-| H5 实时查看 | [在浏览器中打开已绑定的设备](../README.md#绑定设备并查看实时画面) |
+| H5 实时查看 | [在浏览器中打开已绑定的设备](../README.md#绑定设备并查看实时画面)。播放页展开按键后通过 TiRTC P2P 发送 `0x00018004` 硬件控制指令，模拟器在终端和桌面「设备日志」中打印字段与状态，并按 `0x00018005` 回送回执，协议见[硬件控制](https://github.com/tangeai/xiaotai-server/blob/main/thing-connect/device-h5-live.md#硬件控制) |
 | AI 语音对讲 | 点击设备屏幕或「AI 对话」。左侧屏幕底部显示当前的用户或 AI 字幕，最多两行。也可用 `ai-start` 和 `ai-stop` |
 | 微信 VoIP | 打开「呼叫微信」，选择已授权联系人，再点「语音呼叫」或「视频呼叫」。列表为空时，用微信扫码登录小程序，选择这台设备并授权呼叫。也可用 `wechat-call "联系人名称"` |
 | 设备互呼 | 在「呼叫设备」选择联系人，或输入 `device-call "联系人名称"` |

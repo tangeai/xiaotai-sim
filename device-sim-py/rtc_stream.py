@@ -25,6 +25,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 from callback_work_queue import CallbackWorkQueue
+from hardware_control import HardwareControlManager
 import media_diag
 from media_source import MediaSource, VIDEO_FRAME_MS
 from sdk_callback_guard import SdkCallbackGuard, join_worker_before_uninit
@@ -39,6 +40,7 @@ from tirtc_sdk import (
     TIRTC_OPT_SERVICE_ENDPOINT, TIRTC_OPT_MAX_SEND_BUFFER,
     TIRTC_OPT_DEVICE_SECRET_KEY,
     AUDIO_STREAM_ID, VIDEO_STREAM_ID,
+    TIRTC_CMD_HARDWARE_CONTROL, TIRTC_CMD_HARDWARE_CONTROL_RECEIPT,
     TIRTC_AUDIO_ALAW, TIRTC_AUDIO_PCM,
     TIRTC_AUDIOSAMPLE_8K16B1C, TIRTC_AUDIOSAMPLE_16K16B1C,
     TIRTC_AUDIOSAMPLE_8K16B2C, TIRTC_AUDIOSAMPLE_16K16B2C,
@@ -84,6 +86,7 @@ class _StreamConnection:
     consecutive_send_failures: int = 0
     bitrate_params_configured: bool = False
     estimated_bitrate_bps: int = 0
+    closed: bool = False
 
 # ── 模块状态 ──────────────────────────────────────────────────────────────────
 _state_lock   = threading.Lock()
@@ -109,6 +112,9 @@ _talkback_recorder: AudioRecorder | None = None
 _talkback_work: CallbackWorkQueue | None = None
 _talkback_speaker = None
 _talkback_warn_last: dict[tuple[str, int], float] = {}
+
+# P2P 硬件控制（0x00018004 / 0x00018005）
+_control_work: CallbackWorkQueue | None = None
 
 _LOG_LEVEL = 10  # debug=10 info=20 warn=30 error=40
 
@@ -217,6 +223,47 @@ def _err(msg):
 
 def _sdk_err(fn_name, rc):
     _err(f"{fn_name} failed: rc={rc} ({sdk.TiRtcGetErrorStr(rc).decode()})")
+
+
+def _send_hardware_control_receipt(hconn_val: int, payload: bytes) -> int:
+    with _send_lock:
+        with _state_lock:
+            connection = _connections.get(hconn_val)
+            if not _service_active or connection is None or connection.closed:
+                return TIRTC_E_INVALID_HANDLE
+        return int(
+            sdk.TiRtcSendCommand(
+                ctypes.c_void_p(hconn_val),
+                TIRTC_CMD_HARDWARE_CONTROL_RECEIPT,
+                payload,
+                len(payload),
+            )
+        )
+
+
+_hardware_control = HardwareControlManager(
+    send_receipt=_send_hardware_control_receipt,
+    log_info=lambda msg: _info(msg),
+    log_warn=lambda msg: _warn(msg),
+    log_debug=lambda msg: _log(msg),
+)
+
+
+def _process_hardware_control_item(item) -> None:
+    hconn_val, expected_connection, raw = item
+    with _state_lock:
+        current = (
+            _service_active
+            and _connections.get(hconn_val) is expected_connection
+            and not expected_connection.closed
+        )
+    if not current:
+        return
+    _hardware_control.handle_command(
+        hconn_val,
+        raw,
+        is_closed=lambda: expected_connection.closed or not _service_active,
+    )
 
 
 def _request_key_frame() -> None:
@@ -334,7 +381,10 @@ def _activate_connection_after_callback(hconn_val: int) -> None:
                 _err(f"创建媒体源失败 hconn={hconn_val:#x}: {exc}")
                 with _state_lock:
                     connection = _connections.pop(hconn_val, None)
+                    if connection is not None:
+                        connection.closed = True
                 if connection is not None:
+                    _hardware_control.on_disconnect(hconn_val)
                     with _send_lock:
                         sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
                 return
@@ -415,7 +465,7 @@ def callback_guard() -> SdkCallbackGuard:
 def start_service(
     media_factory: "Callable[[], MediaSource]",
 ) -> None:
-    global _media_factory, _service_active, _talkback_work
+    global _media_factory, _service_active, _talkback_work, _control_work
 
     if _service_active:
         return
@@ -428,6 +478,13 @@ def start_service(
             _warn,
         )
     _talkback_work.start()
+    if _control_work is None:
+        _control_work = CallbackWorkQueue(
+            "stream-hw-control",
+            _process_hardware_control_item,
+            _warn,
+        )
+    _control_work.start()
     _stop_event.clear()
     media_diag.register_stream_live_provider(_stream_diag_live)
     _service_active = True
@@ -435,15 +492,18 @@ def start_service(
 
 
 def stop_service() -> None:
-    global _service_active, _active_thread, _talkback_work
+    global _service_active, _active_thread, _talkback_work, _control_work
     with _activation_lock:
         if not _service_active:
+            _hardware_control.close()
             _close_talkback_playback()
             return
         _service_active = False
         with _state_lock:
             _stop_event.set()
             connections = tuple(_connections)
+            for conn in _connections.values():
+                conn.closed = True
             _connections.clear()
             _active_thread_local = _active_thread
             _active_thread = None
@@ -453,6 +513,9 @@ def stop_service() -> None:
         sdk.TiRtcDisconnect(ctypes.c_void_p(hconn_val))
 
     _callback_guard.wait_for_all()
+    if _control_work is not None:
+        _control_work.stop(discard_pending=True)
+    _hardware_control.close()
     _close_talkback_file()
     if _talkback_work is not None:
         _talkback_work.stop()
@@ -577,7 +640,10 @@ def _stream_worker(source: MediaSource) -> None:
                 _warn(f"单个实时流连接发送失败，断开 hconn={hconn_val:#x}")
                 with _state_lock:
                     connection = _connections.pop(hconn_val, None)
+                    if connection is not None:
+                        connection.closed = True
                 if connection is not None:
+                    _hardware_control.on_disconnect(hconn_val)
                     if connection.estimated_bitrate_bps > 0:
                         _apply_effective_bitrate_unlocked()
                     _schedule_flush_talkback_if_unused()
@@ -975,13 +1041,20 @@ def _build_callbacks() -> TIRTCCALLBACKS:
             with _state_lock:
                 connection = _connections.get(hconn_val)
                 if added and connection is not None and connection.pending:
+                    connection.closed = True
                     _connections.pop(hconn_val, None)
+            if added:
+                _hardware_control.on_disconnect(hconn_val)
             _schedule_disconnect_after_callback(hconn_val)
 
 
     def remove_viewer(hconn_val):
         with _state_lock:
             connection = _connections.pop(hconn_val, None)
+            if connection is not None:
+                connection.closed = True
+        if connection is not None:
+            _hardware_control.on_disconnect(hconn_val)
         if connection is not None and not connection.received_video_subscription:
             _info(f"H5 连接结束前未收到视频订阅 hconn={hconn_val:#x} stream={VIDEO_STREAM_ID}")
         if connection is not None and connection.estimated_bitrate_bps > 0:
@@ -1056,7 +1129,21 @@ def _build_callbacks() -> TIRTCCALLBACKS:
         pass
 
     def on_command(hconn, cmdw, data, length):
-        pass
+        hconn_val = ctypes.cast(hconn, ctypes.c_void_p).value
+        if not hconn_val:
+            return
+        if cmdw != TIRTC_CMD_HARDWARE_CONTROL:
+            _log(f"忽略未知命令 cmdw={cmdw:#x} hconn={hconn_val:#x} length={length}")
+            return
+        with _state_lock:
+            connection = _connections.get(hconn_val)
+            accepted = _service_active and connection is not None and not connection.closed
+        if not accepted:
+            return
+        raw = ctypes.string_at(data, length) if (data and length > 0) else b""
+        work = _control_work
+        if work is not None:
+            work.submit((hconn_val, connection, raw))
 
     def on_request_key_frame(hconn, stream_id):
         _log(f"on_request_key_frame: 收到关键帧请求 hconn={ctypes.cast(hconn, ctypes.c_void_p).value:#x} stream_id={stream_id}")
