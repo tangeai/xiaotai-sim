@@ -270,8 +270,17 @@ class HardwareControlUnitTests(unittest.TestCase):
             (raw_late_ping, ("control=dpad_up", "action=hold_ping", "field=move", "value=向前走", "status=ignored_late_ping")),
         ]
         for raw_text, tokens in expectations:
-            self.manager.handle_command(0x101, raw_text.encode("utf-8"))
-            line = self.infos[-1]
+            before = len(self.infos)
+            result = self.manager.handle_command(0x101, raw_text.encode("utf-8"))
+            line = self.infos[before]
+            self.assertIn("command_id=0x00018004", line)
+            if result.receipt is None:
+                self.assertEqual(len(self.infos), before + 1)
+            else:
+                payload = result.receipt.to_json_bytes()
+                sent = self.infos[before + 1]
+                self.assertIn("回执发送成功 conn_id=0x101 command_id=0x00018005", sent)
+                self.assertIn(f"rc={len(payload)} raw_json={payload.decode('utf-8')}", sent)
             for token in tokens:
                 self.assertIn(token, line)
             self.assertIn(f"raw_json={raw_text}", line)
@@ -292,7 +301,7 @@ class HardwareControlUnitTests(unittest.TestCase):
             indent=2,
         )
         self.manager.handle_command(0x101, pretty_json.encode("utf-8"))
-        line = self.infos[-1]
+        line = self.infos[-2]
         self.assertNotIn("\n", line)
         self.assertNotIn("\r", line)
         self.assertIn("value=重置", line)
@@ -314,7 +323,7 @@ class HardwareControlUnitTests(unittest.TestCase):
             separators=(",", ":"),
         )
         self.manager.handle_command(0x101, oversized.encode("utf-8"))
-        big_line = self.infos[-1]
+        big_line = self.infos[-2]
         self.assertIn("control=k2", big_line)
         self.assertIn("raw_json={", big_line)
         self.assertIn("...(truncated)", big_line)
@@ -377,8 +386,8 @@ class HardwareControlUnitTests(unittest.TestCase):
         self.assertEqual(self.manager.active_controls(0x201), {0x201: []})
         self.assertEqual(self.scheduler.active_timer_count(), 0)
         self.assertEqual(self.receipts[-1][1]["active"], False)
-        self.assertIn("value=brake", self.infos[-1])
-        self.assertIn("action=hold_stop", self.infos[-1])
+        self.assertIn("value=brake", self.infos[-2])
+        self.assertIn("action=hold_stop", self.infos[-2])
 
         # Advancing further produces no spurious timeout.
         info_count = len(self.infos)
@@ -397,7 +406,7 @@ class HardwareControlUnitTests(unittest.TestCase):
         self.assertEqual(res.status, "ok")
         self.assertIsNotNone(res.command)
         self.assertEqual(res.command.value, "stop")
-        self.assertIn("value=stop", self.infos[-1])
+        self.assertIn("value=stop", self.infos[-2])
 
     def test_duplicate_and_out_of_order_seq_filtered_and_isolated(self) -> None:
         self.manager.handle_command(
@@ -448,7 +457,7 @@ class HardwareControlUnitTests(unittest.TestCase):
         self.assertEqual(res_unstarted.status, "ignored_late_ping")
         self.assertFalse(res_unstarted.active)
         self.assertEqual(self.scheduler.active_timer_count(), 0)
-        self.assertIn("ignored_late_ping", self.infos[-1])
+        self.assertIn("ignored_late_ping", self.infos[-2])
         self.assertEqual(self.receipts[-1][1]["ok"], False)
         self.assertEqual(self.receipts[-1][1]["active"], False)
 
@@ -574,7 +583,7 @@ class HardwareControlUnitTests(unittest.TestCase):
                 res = self.manager.handle_command(0x303, raw)
                 self.assertTrue(res.status.startswith(f"invalid:{expected_prefix}"), res.status)
                 self.assertIn(expected_prefix, self.warns[-1])
-                self.assertIn("conn_id=0x303", self.warns[-1])
+                self.assertIn("conn_id=0x303 command_id=0x00018004", self.warns[-1])
 
         # Missing required fields (e.g. no seq / no control / no action)
         for missing_key in ("req_id", "control", "action", "field", "value", "seq"):
@@ -597,13 +606,15 @@ class HardwareControlUnitTests(unittest.TestCase):
         self.assertEqual(self.receipts[0][1]["control"], "k1")
         self.assertIs(self.receipts[0][1]["ok"], False)
         self.assertEqual(self.receipts[0][1]["code"], 400)
+        self.assertIn("回执发送成功 conn_id=0x303 command_id=0x00018005", self.infos[-1])
+        self.assertIn('"code":400', self.infos[-1])
         self.assertIs(self.receipts[0][1]["active"], False)
 
     def test_receipt_send_failure_is_logged_and_never_raises(self) -> None:
         warns: list[str] = []
         debugs: list[str] = []
         infos: list[str] = []
-        outcomes = [-40006, -40002, RuntimeError("boom")]
+        outcomes = [-40006, -40002, RuntimeError("boom\nretry"), 0, 1, -1]
 
         def flaky_send(_conn_id, _raw):
             outcome = outcomes.pop(0)
@@ -619,7 +630,7 @@ class HardwareControlUnitTests(unittest.TestCase):
             timer_factory=self.scheduler.factory,
         )
         try:
-            for seq in (1, 2, 3):
+            for seq in range(1, len(outcomes) + 1):
                 res = mgr.handle_command(
                     0x404,
                     _cmd_bytes(req_id=f"r-{seq}", control="center", action="click", seq=seq),
@@ -628,11 +639,20 @@ class HardwareControlUnitTests(unittest.TestCase):
         finally:
             mgr.close()
 
-        self.assertEqual(len(infos), 3)
-        self.assertEqual(len(warns), 2)
-        self.assertEqual(len(debugs), 1)
+        self.assertEqual(len(infos), 6)
+        self.assertTrue(all("command_id=0x00018004" in line for line in infos))
+        self.assertEqual(len(warns), 4)
+        self.assertEqual(len(debugs), 2)
+        for line in warns + debugs:
+            self.assertIn("conn_id=0x404 command_id=0x00018005", line)
+            self.assertIn("control=center req_id=r-", line)
+            self.assertIn("raw_json=", line)
+        self.assertIn("rc=0 ", warns[2])
+        self.assertIn("rc=1 ", warns[3])
+        self.assertIn("rc=-1 ", debugs[1])
         self.assertIn("rc=-40006", warns[0])
-        self.assertIn("boom", warns[1])
+        self.assertIn(r"error=boom\nretry raw_json=", warns[1])
+        self.assertNotIn("\n", warns[1])
         self.assertIn("rc=-40002", debugs[0])
 
     def test_default_python_logger_fallback(self) -> None:
@@ -793,7 +813,11 @@ class HardwareControlStreamIntegrationTests(unittest.TestCase):
             rtc_stream.stop_service()
 
         self.assertEqual(len(sent_commands), 4)
-        for conn_val, cmdw, raw in sent_commands:
+        receipt_logs = [line for line in info_logs if "command_id=0x00018005" in line]
+        self.assertEqual(len(receipt_logs), len(sent_commands))
+        for (conn_val, cmdw, raw), line in zip(sent_commands, receipt_logs):
+            self.assertIn(f"回执发送成功 conn_id={conn_val:#x} command_id=0x{cmdw:08X}", line)
+            self.assertTrue(line.endswith(f"bytes={len(raw)} rc={len(raw)} raw_json={raw.decode('utf-8')}"))
             self.assertEqual(conn_val, 0x505)
             self.assertEqual(cmdw, HARDWARE_CONTROL_RECEIPT_CMD)
             parsed = json.loads(raw.decode("utf-8"))
@@ -820,7 +844,7 @@ class HardwareControlStreamIntegrationTests(unittest.TestCase):
         )
 
         with mock.patch.object(rtc_stream, "_info", side_effect=info_logs.append), \
-                mock.patch.object(rtc_stream.sdk, "TiRtcSendCommand", return_value=1), \
+                mock.patch.object(rtc_stream.sdk, "TiRtcSendCommand", side_effect=lambda conn, cmd, data, length: length), \
                 mock.patch.object(rtc_stream.sdk, "TiRtcDisconnect", return_value=0):
             callbacks = rtc_stream._build_callbacks()
             rtc_stream.start_service(lambda: mock.Mock())
@@ -857,6 +881,7 @@ class HardwareControlStreamIntegrationTests(unittest.TestCase):
             rtc_stream.set_log_level("info")
             try:
                 mgr = HardwareControlManager(
+                    send_receipt=lambda conn, payload: len(payload),
                     log_info=rtc_stream._info,
                     log_warn=rtc_stream._warn,
                     log_debug=rtc_stream._log,
@@ -871,9 +896,14 @@ class HardwareControlStreamIntegrationTests(unittest.TestCase):
             finally:
                 rtc_stream._LOG_LEVEL = old_level
 
-        self.assertEqual(len(captured), 1)
-        self.assertNotIn(PREFIX, captured[0])
-        plain = ansi.sub("", captured[0])
+        self.assertEqual(len(captured), 2)
+        for line, cmd in zip(captured, (HARDWARE_CONTROL_CMD, HARDWARE_CONTROL_RECEIPT_CMD)):
+            self.assertNotIn(PREFIX, line)
+            self.assertIn(f"command_id=0x{cmd:08X}", line)
+        plain, sent = [ansi.sub("", line) for line in captured]
+        self.assertIn("command_id=0x00018004", plain)
+        self.assertIn("回执发送成功 conn_id=0x808 command_id=0x00018005", sent)
+        self.assertIn("control=k2 req_id=ui-1", sent)
         expected_raw = _cmd_bytes(req_id="ui-1", control="k2", action="click", field="lamp", value="toggle", seq=1).decode("utf-8")
         for token in ("[rtc_stream]", "[hw-control]", "conn_id=0x808", "control=k2", "action=click", "field=lamp", "value=toggle", f"raw_json={expected_raw}"):
             self.assertIn(token, plain)
