@@ -156,6 +156,15 @@ class HardwareControlUnitTests(unittest.TestCase):
         self.assertIs(receipt["active"], False)
         self.assertIn("light=on", receipt["message"])
 
+        expected_raw = _cmd_bytes(
+            req_id="ctl-1-1735000000000",
+            control="dpad_up",
+            action="click",
+            field="light",
+            value="on",
+            seq=1,
+            ts=1735000000001,
+        ).decode("utf-8")
         log_line = self.infos[0]
         for token in (
             "conn_id=0x101",
@@ -168,8 +177,147 @@ class HardwareControlUnitTests(unittest.TestCase):
             "ts=1735000000001",
             "active=False",
             "status=ok",
+            f"raw_json={expected_raw}",
         ):
             self.assertIn(token, log_line)
+
+    def test_logs_include_raw_json_with_chinese_utf8_and_all_command_statuses(self) -> None:
+        raw_click = json.dumps(
+            {
+                "req_id": "ctl-cn-1",
+                "control": "k1",
+                "action": "click",
+                "field": "light",
+                "value": "开灯",
+                "seq": 1,
+                "ts": 1735000000100,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        raw_start = json.dumps(
+            {
+                "req_id": "ctl-cn-2",
+                "control": "dpad_up",
+                "action": "hold_start",
+                "field": "move",
+                "value": "向前走",
+                "seq": 1,
+                "ts": 1735000000200,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        raw_ping = json.dumps(
+            {
+                "req_id": "ctl-cn-3",
+                "control": "dpad_up",
+                "action": "hold_ping",
+                "field": "move",
+                "value": "向前走",
+                "seq": 2,
+                "ts": 1735000000450,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        raw_stale = json.dumps(
+            {
+                "req_id": "ctl-cn-3-dup",
+                "control": "dpad_up",
+                "action": "hold_ping",
+                "field": "move",
+                "value": "向前走",
+                "seq": 2,
+                "ts": 1735000000460,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        raw_stop = json.dumps(
+            {
+                "req_id": "ctl-cn-4",
+                "control": "dpad_up",
+                "action": "hold_stop",
+                "field": "move",
+                "value": "停下",
+                "seq": 3,
+                "ts": 1735000000700,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        raw_late_ping = json.dumps(
+            {
+                "req_id": "ctl-cn-5",
+                "control": "dpad_up",
+                "action": "hold_ping",
+                "field": "move",
+                "value": "向前走",
+                "seq": 4,
+                "ts": 1735000000900,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+        expectations = [
+            (raw_click, ("control=k1", "action=click", "field=light", "value=开灯", "status=ok")),
+            (raw_start, ("control=dpad_up", "action=hold_start", "field=move", "value=向前走", "status=ok")),
+            (raw_ping, ("control=dpad_up", "action=hold_ping", "field=move", "value=向前走", "status=ok")),
+            (raw_stale, ("control=dpad_up", "action=hold_ping", "field=move", "value=向前走", "status=ignored_stale_seq")),
+            (raw_stop, ("control=dpad_up", "action=hold_stop", "field=move", "value=停下", "status=ok")),
+            (raw_late_ping, ("control=dpad_up", "action=hold_ping", "field=move", "value=向前走", "status=ignored_late_ping")),
+        ]
+        for raw_text, tokens in expectations:
+            self.manager.handle_command(0x101, raw_text.encode("utf-8"))
+            line = self.infos[-1]
+            for token in tokens:
+                self.assertIn(token, line)
+            self.assertIn(f"raw_json={raw_text}", line)
+            self.assertNotIn("\\u", line)
+
+    def test_logs_sanitize_newlines_and_bound_oversized_valid_json(self) -> None:
+        pretty_json = json.dumps(
+            {
+                "req_id": "ctl-pretty-1",
+                "control": "center",
+                "action": "click",
+                "field": "center",
+                "value": "重置",
+                "seq": 1,
+                "ts": 1735000001000,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        self.manager.handle_command(0x101, pretty_json.encode("utf-8"))
+        line = self.infos[-1]
+        self.assertNotIn("\n", line)
+        self.assertNotIn("\r", line)
+        self.assertIn("value=重置", line)
+        self.assertIn("raw_json={\\n", line)
+        self.assertIn('"value": "重置"', line)
+
+        oversized = json.dumps(
+            {
+                "req_id": "ctl-big-1",
+                "control": "k2",
+                "action": "click",
+                "field": "k2",
+                "value": "1",
+                "seq": 1,
+                "ts": 1735000001001,
+                "extra": "X" * (hc.MAX_RAW_JSON_LOG_CHARS + 200),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        self.manager.handle_command(0x101, oversized.encode("utf-8"))
+        big_line = self.infos[-1]
+        self.assertIn("control=k2", big_line)
+        self.assertIn("raw_json={", big_line)
+        self.assertIn("...(truncated)", big_line)
 
     def test_hold_start_ping_stop_lifecycle(self) -> None:
         r1 = self.manager.handle_command(
@@ -726,7 +874,8 @@ class HardwareControlStreamIntegrationTests(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertNotIn(PREFIX, captured[0])
         plain = ansi.sub("", captured[0])
-        for token in ("[rtc_stream]", "[hw-control]", "conn_id=0x808", "control=k2", "action=click", "field=lamp", "value=toggle"):
+        expected_raw = _cmd_bytes(req_id="ui-1", control="k2", action="click", field="lamp", value="toggle", seq=1).decode("utf-8")
+        for token in ("[rtc_stream]", "[hw-control]", "conn_id=0x808", "control=k2", "action=click", "field=lamp", "value=toggle", f"raw_json={expected_raw}"):
             self.assertIn(token, plain)
 
 

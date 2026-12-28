@@ -48,6 +48,7 @@ VALID_ACTIONS: frozenset[str] = frozenset({
 })
 
 MAX_RAW_LOG_CHARS = 200
+MAX_RAW_JSON_LOG_CHARS = 2048
 _RECEIPT_CLOSED_CODES = (-40002, -1)  # TIRTC_E_INVALID_HANDLE, TIRTC_E_CONN_CLOSED
 
 
@@ -118,13 +119,32 @@ def _format_conn_id(conn_id: Any) -> str:
 
 
 def _sanitize_for_log(text: str, max_chars: int = MAX_RAW_LOG_CHARS) -> str:
-    cleaned = "".join(
-        f"\\x{ord(ch):02x}" if (ord(ch) < 0x20 or ord(ch) == 0x7F) else ch
-        for ch in text
-    )
+    parts: list[str] = []
+    for ch in text:
+        if ch == "\n":
+            parts.append("\\n")
+        elif ch == "\r":
+            parts.append("\\r")
+        elif ch == "\t":
+            parts.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            parts.append(f"\\x{ord(ch):02x}")
+        else:
+            parts.append(ch)
+    cleaned = "".join(parts)
     if len(cleaned) > max_chars:
         return cleaned[:max_chars] + "...(truncated)"
     return cleaned
+
+
+def _format_raw_json_for_log(
+    raw: bytes | bytearray | memoryview | str | None,
+    max_chars: int = MAX_RAW_JSON_LOG_CHARS,
+) -> str:
+    if raw is None:
+        return "<none>"
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8", errors="replace")
+    return _sanitize_for_log(text, max_chars=max_chars)
 
 
 def _format_raw_preview(
@@ -561,26 +581,28 @@ class HardwareControlManager:
                     )
 
         ts_part = f" ts={cmd.ts}" if cmd.ts is not None else ""
+        raw_json_log = _format_raw_json_for_log(raw)
         if status == "ignored_stale_seq":
             self._info(
                 f"[hw-control] 忽略重复/迟到指令 conn_id={conn_label} "
                 f"control={cmd.control} action={cmd.action} field={cmd.field} "
                 f"value={cmd.value} seq={cmd.seq} last_seq={last_seq_before} "
-                f"req_id={cmd.req_id}{ts_part} active={active} status={status}"
+                f"req_id={cmd.req_id}{ts_part} active={active} status={status} "
+                f"raw_json={raw_json_log}"
             )
         elif status == "ignored_late_ping":
             self._info(
                 f"[hw-control] 忽略未激活续期 conn_id={conn_label} "
                 f"control={cmd.control} action={cmd.action} field={cmd.field} "
                 f"value={cmd.value} seq={cmd.seq} req_id={cmd.req_id}{ts_part} "
-                f"active={active} status={status}"
+                f"active={active} status={status} raw_json={raw_json_log}"
             )
         else:
             self._info(
                 f"[hw-control] 收到硬件控制指令 conn_id={conn_label} "
                 f"control={cmd.control} action={cmd.action} field={cmd.field} "
                 f"value={cmd.value} seq={cmd.seq} req_id={cmd.req_id}{ts_part} "
-                f"active={active} status={status}"
+                f"active={active} status={status} raw_json={raw_json_log}"
             )
 
         self._emit_event({
