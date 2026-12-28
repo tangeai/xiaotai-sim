@@ -427,25 +427,25 @@ class HardwareControlManager:
         if receipt is None or self._send_receipt is None:
             return
         payload = receipt.to_json_bytes()
+        details = (
+            f"conn_id={_format_conn_id(conn_id)} command_id=0x{HARDWARE_CONTROL_RECEIPT_CMD:08X} "
+            f"control={receipt.control} req_id={receipt.req_id} bytes={len(payload)}"
+        )
+        raw_json = _format_raw_json_for_log(payload)
         try:
             rc = self._send_receipt(conn_id, payload)
         except Exception as exc:
-            self._warn(
-                f"[hw-control] 回执发送异常 conn_id={_format_conn_id(conn_id)} "
-                f"control={receipt.control} req_id={receipt.req_id} error={exc}"
-            )
+            error = _sanitize_for_log(str(exc))
+            self._warn(f"[hw-control] 回执发送异常 {details} error={error} raw_json={raw_json}")
             return
-        if isinstance(rc, int) and rc < 0:
-            if rc in _RECEIPT_CLOSED_CODES:
-                self._debug(
-                    f"[hw-control] 回执跳过（连接已关闭） conn_id={_format_conn_id(conn_id)} "
-                    f"control={receipt.control} req_id={receipt.req_id} rc={rc}"
-                )
-            else:
-                self._warn(
-                    f"[hw-control] 回执发送失败 conn_id={_format_conn_id(conn_id)} "
-                    f"control={receipt.control} req_id={receipt.req_id} rc={rc}"
-                )
+
+        details += f" rc={rc} raw_json={raw_json}"
+        if rc == len(payload):
+            self._info(f"[hw-control] 回执发送成功 {details}")
+        elif rc in _RECEIPT_CLOSED_CODES:
+            self._debug(f"[hw-control] 回执跳过（连接已关闭） {details}")
+        else:
+            self._warn(f"[hw-control] 回执发送失败 {details}")
 
     def handle_command(
         self,
@@ -455,12 +455,12 @@ class HardwareControlManager:
         is_closed: Callable[[], bool] | None = None,
     ) -> HardwareControlResult:
         cmd, error_reason, partial_req_id, partial_control = parse_hardware_control_payload(raw)
-        conn_label = _format_conn_id(conn_id)
+        source = f"conn_id={_format_conn_id(conn_id)} command_id=0x{HARDWARE_CONTROL_CMD:08X}"
 
         if error_reason is not None or cmd is None:
             byte_len, preview = _format_raw_preview(raw)
             self._warn(
-                f"[hw-control] 非法硬件控制指令 conn_id={conn_label} "
+                f"[hw-control] 非法硬件控制指令 {source} "
                 f"reason={error_reason} bytes={byte_len} raw='{preview}'"
             )
             receipt: HardwareControlReceipt | None = None
@@ -584,7 +584,7 @@ class HardwareControlManager:
         raw_json_log = _format_raw_json_for_log(raw)
         if status == "ignored_stale_seq":
             self._info(
-                f"[hw-control] 忽略重复/迟到指令 conn_id={conn_label} "
+                f"[hw-control] 忽略重复/迟到指令 {source} "
                 f"control={cmd.control} action={cmd.action} field={cmd.field} "
                 f"value={cmd.value} seq={cmd.seq} last_seq={last_seq_before} "
                 f"req_id={cmd.req_id}{ts_part} active={active} status={status} "
@@ -592,14 +592,14 @@ class HardwareControlManager:
             )
         elif status == "ignored_late_ping":
             self._info(
-                f"[hw-control] 忽略未激活续期 conn_id={conn_label} "
+                f"[hw-control] 忽略未激活续期 {source} "
                 f"control={cmd.control} action={cmd.action} field={cmd.field} "
                 f"value={cmd.value} seq={cmd.seq} req_id={cmd.req_id}{ts_part} "
                 f"active={active} status={status} raw_json={raw_json_log}"
             )
         else:
             self._info(
-                f"[hw-control] 收到硬件控制指令 conn_id={conn_label} "
+                f"[hw-control] 收到硬件控制指令 {source} "
                 f"control={cmd.control} action={cmd.action} field={cmd.field} "
                 f"value={cmd.value} seq={cmd.seq} req_id={cmd.req_id}{ts_part} "
                 f"active={active} status={status} raw_json={raw_json_log}"
