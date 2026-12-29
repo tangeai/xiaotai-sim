@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import audioop
 import threading
+import time
 import wave
 
 import numpy as np
@@ -227,19 +228,54 @@ def _play_pcm(pcm, source_rate, device, cancelled, volume_percent=None):
     resampler = AudioResampler(source_rate, rate, channels=1) if source_rate != rate else None
     smoother = GainSmoother(ramp_ms=DEFAULT_GAIN_RAMP_MS) if volume_percent is not None else None
     try:
-        data = resampler.process(pcm) if resampler is not None else pcm
-        step = max(1, rate // 50) * 2
+        shaped = pcm
+        if shaped:
+            shaped = apply_fade_in(shaped, DEFAULT_FADE_MS, source_rate, start_sample=0)
+            shaped = apply_fade_out(shaped, DEFAULT_FADE_MS, source_rate)
+        data = resampler.process(shaped) if resampler is not None else shaped
+        if data and resampler is not None:
+            data = apply_fade_in(data, DEFAULT_FADE_MS, rate, start_sample=0)
+            data = apply_fade_out(data, DEFAULT_FADE_MS, rate)
+        step_samples = max(1, rate // 50)
+        step = step_samples * 2
+        silence = bytes(step)
+        gap_chunks = max(1, int(round(0.35 * rate / step_samples)))
+        last_sample = 0
         with stream:
             while not cancelled.is_set():
                 for start in range(0, len(data), step):
                     if cancelled.is_set():
-                        stream.abort()
+                        if last_sample != 0:
+                            tail = make_fade_out_tail(
+                                last_sample, DEFAULT_FADE_MS, rate, step_samples,
+                            )
+                            try:
+                                stream.write(tail)
+                            except Exception:
+                                stream.abort()
                         return
                     frame = data[start:start + step]
                     if smoother is not None:
                         frame = smoother.apply(frame, max(0.0, volume_percent() / 100.0), sample_rate=rate)
                     stream.write(frame)
-                if volume_percent is None or cancelled.wait(0.35):
+                    last_sample = (
+                        int.from_bytes(frame[-2:], "little", signed=True)
+                        if len(frame) >= 2 else 0
+                    )
+                last_sample = 0
+                if volume_percent is None:
+                    if not cancelled.is_set():
+                        stream.write(silence)
+                    break
+                # Keep the output stream fed with silence across the 0.35s ringtone gap
+                # so PortAudio/CoreAudio never triggers write_underflow clicks.
+                gap_start = time.monotonic()
+                for _ in range(gap_chunks):
+                    if cancelled.is_set():
+                        return
+                    stream.write(silence)
+                elapsed = time.monotonic() - gap_start
+                if elapsed < 0.02 and cancelled.wait(max(0.0, 0.35 - elapsed)):
                     break
     finally:
         if resampler is not None:

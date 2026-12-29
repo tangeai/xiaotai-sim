@@ -480,7 +480,8 @@ class Wave2PlaybackAndDeviceTests(unittest.TestCase):
                 aec_calls.append((len(pcm), source_rate, output_delay_ms))
 
         tone_20ms = np.full(320, 16000, dtype=np.int16).tobytes()
-        with mock.patch.object(audio_device, "sd", fake_sd), \
+        with mock.patch.object(audio_device.sys, "platform", "win32"), \
+                mock.patch.object(audio_device, "sd", fake_sd), \
                 mock.patch.object(audio_device, "HAS_SD", True):
             spk = audio_device.SpeakerPlayback(
                 1, jitter_buffer_ms=60, fade_ms=4, clock=lambda: now[0],
@@ -800,7 +801,8 @@ class Wave2PlaybackAndDeviceTests(unittest.TestCase):
             default=types.SimpleNamespace(device=(0, 1)),
         )
 
-        with mock.patch.object(audio_device, "sd", fake_sd), \
+        with mock.patch.object(audio_device.sys, "platform", "win32"), \
+                mock.patch.object(audio_device, "sd", fake_sd), \
                 mock.patch.object(audio_device, "HAS_SD", True):
             spk = audio_device.SpeakerPlayback(
                 1, jitter_buffer_ms=60, fade_ms=4, clock=lambda: now[0],
@@ -1397,7 +1399,8 @@ class SpeakerPlaybackCallbackArchitectureTests(unittest.TestCase):
                 fake_sd, streams, _ = self._make_fake_sd(
                     native_rate=48000, max_channels=2, latency=0.020, now_box=now,
                 )
-                with mock.patch.object(audio_device, "sd", fake_sd), \
+                with mock.patch.object(audio_device.sys, "platform", "win32"), \
+                        mock.patch.object(audio_device, "sd", fake_sd), \
                         mock.patch.object(audio_device, "HAS_SD", True):
                     spk = audio_device.SpeakerPlayback(
                         1, jitter_buffer_ms=60, fade_ms=4, clock=lambda: now[0],
@@ -1611,6 +1614,269 @@ class SpeakerPlaybackCallbackArchitectureTests(unittest.TestCase):
             finally:
                 spk.close()
         self.assertTrue(streams[0].closed)
+
+    def test_macos_prefers_native_48k_2ch_and_20ms_callback_and_forbids_zero_blocksize(self):
+        opened = []
+
+        class _AcceptAllCoreAudioStream:
+            latency = 0.036
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                opened.append((
+                    "in" if kwargs.get("_is_in") else "out",
+                    kwargs["samplerate"],
+                    kwargs["channels"],
+                    kwargs["blocksize"],
+                    kwargs.get("callback") is not None,
+                ))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        def make_in(**kwargs):
+            return _AcceptAllCoreAudioStream(_is_in=True, **kwargs)
+
+        def make_out(**kwargs):
+            return _AcceptAllCoreAudioStream(_is_in=False, **kwargs)
+
+        fake_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawInputStream=make_in,
+            RawOutputStream=make_out,
+            query_devices=lambda dev=None, kind=None: {
+                "default_samplerate": 48000.0,
+                "max_input_channels": 1,
+                "max_output_channels": 2,
+            },
+            query_hostapis=lambda: [{"name": "Core Audio"}],
+            default=types.SimpleNamespace(device=(0, 1)),
+        )
+
+        # Even though CoreAudio would accept 16kHz/8kHz, macOS must open native 48kHz
+        # (2ch stereo for output, 1ch for input) and clamp callback pkt_ms=0 to 20ms.
+        with mock.patch.object(audio_device.sys, "platform", "darwin"), \
+                mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            self.assertEqual(audio_device.callback_block_ms(), 20)
+            out_s, out_rate = audio_device.open_output_stream(
+                1, target_rate=16000, channels=1, pkt_ms=20, callback=lambda *a: None,
+            )
+            in_s, in_rate = audio_device.open_input_stream(
+                0, target_rate=16000, channels=1, pkt_ms=20, callback=lambda *a: None,
+            )
+            out_zero, out_zero_rate = audio_device.open_output_stream(
+                1, target_rate=8000, channels=1, pkt_ms=0, callback=lambda *a: None,
+            )
+
+        self.assertEqual((out_rate, in_rate, out_zero_rate), (48000, 48000, 48000))
+        self.assertIsNotNone(out_s)
+        self.assertIsNotNone(in_s)
+        self.assertIsNotNone(out_zero)
+        self.assertEqual(opened, [
+            ("out", 48000, 2, 960, True),
+            ("in", 48000, 1, 960, True),
+            ("out", 48000, 2, 960, True),
+        ])
+
+        # Minimal mock without query_devices still falls back cleanly to target_rate on darwin.
+        opened.clear()
+        minimal_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawInputStream=make_in,
+            RawOutputStream=make_out,
+            default=types.SimpleNamespace(device=(0, 1)),
+        )
+        with mock.patch.object(audio_device.sys, "platform", "darwin"), \
+                mock.patch.object(audio_device, "sd", minimal_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            _, fallback_rate = audio_device.open_output_stream(1, target_rate=16000, channels=1, pkt_ms=20)
+        self.assertEqual(fallback_rate, 16000)
+        self.assertEqual(opened, [("out", 16000, 1, 320, False)])
+
+    def test_macos_speaker_playback_uses_20ms_blocks_and_never_retries_pkt_ms_zero(self):
+        import time
+        import numpy as np
+
+        cb_attempts = []
+
+        class _RejectCallbackStream:
+            latency = 0.036
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.closed = True
+                return False
+
+            def write(self, _data):
+                return False
+
+            def stop(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        def fake_raw_out(**kwargs):
+            cb_attempts.append((kwargs["samplerate"], kwargs["channels"], kwargs["blocksize"], kwargs.get("callback") is not None))
+            if kwargs.get("callback") is not None:
+                raise _FakePortAudioError("callback rejected")
+            return _RejectCallbackStream(**kwargs)
+
+        fake_sd = types.SimpleNamespace(
+            PortAudioError=_FakePortAudioError,
+            RawOutputStream=fake_raw_out,
+            query_devices=lambda dev=None, kind=None: {
+                "default_samplerate": 48000.0,
+                "max_output_channels": 2,
+            },
+            query_hostapis=lambda: [{"name": "Core Audio"}],
+            default=types.SimpleNamespace(device=(0, 1)),
+        )
+
+        with mock.patch.object(audio_device.sys, "platform", "darwin"), \
+                mock.patch.object(audio_device, "sd", fake_sd), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            spk = audio_device.SpeakerPlayback(1, jitter_buffer_ms=40, fade_ms=4)
+            try:
+                self.assertFalse(spk.callback_mode)
+            finally:
+                spk.close()
+
+        # No attempt on macOS may ever pass blocksize=0 (pkt_ms=0).
+        self.assertTrue(all(bs > 0 for _, _, bs, _ in cb_attempts))
+        # First attempt was 48kHz 2ch 960 (20ms) callback, then blocking fallback with 960.
+        self.assertEqual(cb_attempts[0], (48000, 2, 960, True))
+        self.assertEqual(cb_attempts[-1], (48000, 2, 960, False))
+
+        # Verify macOS 20ms callback mode plays 48kHz/2ch smoothly with 0 underflows.
+        now = [0.0]
+        fake_sd_ok, streams, _ = self._make_fake_sd(
+            native_rate=48000, max_channels=2, latency=0.036, now_box=now,
+        )
+        tone_20ms = np.full(320, 12000, dtype=np.int16).tobytes()
+        with mock.patch.object(audio_device.sys, "platform", "darwin"), \
+                mock.patch.object(audio_device, "sd", fake_sd_ok), \
+                mock.patch.object(audio_device, "HAS_SD", True):
+            spk = audio_device.SpeakerPlayback(1, jitter_buffer_ms=60, fade_ms=4, clock=lambda: now[0])
+            try:
+                self.assertTrue(spk.callback_mode)
+                s = streams[0]
+                self.assertEqual((s.samplerate, s.channels, s.blocksize), (48000, 2, 960))
+                for idx in range(6):
+                    spk.play(tone_20ms, source_rate=16000)
+                    if idx >= 2:
+                        deadline = time.monotonic() + 1.0
+                        while spk._written_frames < idx + 1 and time.monotonic() < deadline:
+                            time.sleep(0.001)
+                    s.tick()
+                self.assertEqual(spk.hw_underflows, 0)
+                self.assertEqual(spk.buf_underflows, 0)
+            finally:
+                spk.close()
+
+    def test_h5_342_byte_five_frame_burst_expands_high_water_without_drops(self):
+        # Real H5 talkback sends 342-byte 8kHz A-law frames (42.75ms each).
+        # A 5-frame (~213.75ms) burst must trigger adaptive high-water expansion instead of
+        # trimming to 60ms and creating silence holes.
+        now = [0.0]
+        jb = audio_device.PlaybackJitterBuffer(clock=lambda: now[0])
+        frame_342 = b"\x11\x22" * 342  # 42.75ms @ 8kHz
+        total_dropped = 0
+        for burst in range(8):
+            base_t = burst * (5 * 0.04275)
+            for frag in range(5):
+                now[0] = base_t + frag * 0.002
+                total_dropped += jb.push(frame_342, 8000)
+            while not jb.is_buffering and not jb.empty():
+                _, _, ev = jb.pop(timeout=0)
+                self.assertNotEqual(ev, "audio_splice")
+        self.assertEqual(total_dropped, 0)
+        self.assertGreaterEqual(jb.effective_high_water_ms, 290.0)
+
+    def test_desktop_sound_play_pcm_fades_edges_feeds_ringtone_gap_silence_and_fades_on_cancel(self):
+        import threading
+        import numpy as np
+        import desktop_sound
+
+        written = []
+        aborted = []
+
+        class _FakeOutStream:
+            def __init__(self):
+                self.closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def write(self, data):
+                written.append(np.frombuffer(data, dtype=np.int16).copy())
+                return False
+
+            def abort(self):
+                aborted.append(True)
+
+            def close(self):
+                self.closed = True
+
+        # 1) One-shot binding announcement: smooth head fade-in, smooth tail fade-out, trailing silence.
+        tone_8k = np.full(800, 16000, dtype=np.int16).tobytes()  # 100ms @ 8kHz
+        cancel = threading.Event()
+        stream = _FakeOutStream()
+        with mock.patch("audio_device.open_output_stream", return_value=(stream, 48000)):
+            desktop_sound.play_binding(tone_8k, 1, cancel)
+        self.assertTrue(stream.closed)
+        self.assertFalse(aborted)
+        full = np.concatenate(written).astype(np.int32)
+        self.assertLess(abs(int(full[0])), 500)
+        self.assertGreater(int(np.max(full)), 14000)
+        self.assertEqual(int(full[-1]), 0)
+        self.assertLess(int(np.max(np.abs(np.diff(full)))), 1200)
+
+        # 2) Looping ringtone: gap between loops writes continuous silence chunks (no underflow!).
+        written.clear()
+        cancel2 = threading.Event()
+        stream2 = _FakeOutStream()
+        writes_seen = [0]
+
+        orig_write = stream2.write
+
+        def cancel_after_gap(data):
+            orig_write(data)
+            writes_seen[0] += 1
+            # 5 active 20ms chunks + 18 silence gap chunks = 23; cancel at start of loop 2.
+            if writes_seen[0] >= 25:
+                cancel2.set()
+            return False
+
+        stream2.write = cancel_after_gap
+        with mock.patch("audio_device.open_output_stream", return_value=(stream2, 48000)):
+            desktop_sound._play_pcm(tone_8k, 8000, 1, cancel2, volume_percent=lambda: 100)
+        self.assertTrue(stream2.closed)
+        # Verify continuous silence chunks were written during the 0.35s gap and cancel emitted fade-out.
+        silent_chunks = [c for c in written if int(np.max(np.abs(c))) == 0]
+        self.assertGreaterEqual(len(silent_chunks), 15)
+        full2 = np.concatenate(written).astype(np.int32)
+        self.assertEqual(int(full2[-1]), 0)
+        self.assertLess(int(np.max(np.abs(np.diff(full2)))), 1200)
 
 
 if __name__ == "__main__":

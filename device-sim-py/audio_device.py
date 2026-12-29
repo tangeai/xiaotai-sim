@@ -43,6 +43,7 @@ DEFAULT_HIGH_WATER_MAX_MS = 500
 DEFAULT_TARGET_WATER_MS = 60
 DEFAULT_FADE_MS = 4
 CALLBACK_BLOCK_MS = 10
+MACOS_CALLBACK_BLOCK_MS = 20
 DEFAULT_START_CUSHION_MS = 40.0
 DEFAULT_BURST_START_CUSHION_MS = 60.0
 DEFAULT_MAX_BUFFER_WAIT_MS = 80
@@ -50,8 +51,14 @@ DEFAULT_UNDERFLOW_GRACE_MS = 80
 DEFAULT_UNDERFLOW_GRACE_MAX_MS = 320
 DEFAULT_BURST_GAP_MS = 15.0
 DEFAULT_BURST_TAIL_GAP_MS = 30.0
-DEFAULT_BURST_HEAD_MIN_MS = 50.0
+DEFAULT_BURST_HEAD_MIN_MS = 38.0
 DEFAULT_BURST_HIGH_WATER_MARGIN_MS = 80.0
+
+
+def callback_block_ms(platform: "str | None" = None) -> int:
+    """Preferred PortAudio callback block duration in ms (20 ms on macOS CoreAudio)."""
+    plat = sys.platform if platform is None else platform
+    return MACOS_CALLBACK_BLOCK_MS if plat == "darwin" else CALLBACK_BLOCK_MS
 
 # ── 设备选择关键词 ────────────────────────────────────────────────────────
 _MIC_PREFER = [
@@ -66,9 +73,11 @@ _SPK_PREFER = [
 
 # ── 多声道降混 / 上混与流延迟工具 ──────────────────────────────────────────
 
-def downmix_to_mono(pcm: bytes, channels: int) -> bytes:
+def downmix_to_mono(pcm, channels: int) -> bytes:
     """Overflow-safe int16 multi-channel average downmix to mono."""
-    if channels <= 1 or not pcm:
+    if not pcm:
+        return b""
+    if channels <= 1:
         return pcm if isinstance(pcm, bytes) else bytes(pcm)
     samples = np.frombuffer(pcm, dtype=np.int16)
     usable = (len(samples) // channels) * channels
@@ -204,31 +213,67 @@ def _open_audio_stream(
     callback=None,
     start_stream: bool = False,
 ) -> "tuple[object, int]":
-    """统一打开策略：目标率 → 本设备原生率（WASAPI/CoreAudio + AudioResampler）→ MME 兜底。
+    """统一打开策略：
+    - macOS (CoreAudio)：优先按设备原生采样率（如 48kHz）与原生输出声道打开，避免 CoreAudio
+      在非原生采样率下引入内部 AudioConverter 并压缩硬件 IO 缓冲；无设备信息时回退 target_rate。
+    - Windows / Linux：目标率 → 本设备原生率（WASAPI/默认 + AudioResampler）→ MME 兜底。
 
-    每个候选采样率均优先尝试 requested channels，失败时自动回退至设备支持的多声道并透明降混/上混。
+    每个候选采样率均支持自动多声道降混/上混以对调用方暴露透明单声道接口。
     """
     if not HAS_SD:
         raise RuntimeError("sounddevice 未安装")
 
     stream_cls = sd.RawInputStream if want_input else sd.RawOutputStream
     last_error: "Exception | None" = None
+    is_macos = sys.platform == "darwin"
+    effective_pkt_ms = (
+        MACOS_CALLBACK_BLOCK_MS
+        if is_macos and callback is not None and pkt_ms <= 0
+        else pkt_ms
+    )
+
+    def _channel_candidates(info: "dict | None", *, prefer_native_output: bool) -> list[int]:
+        extra = _fallback_channel_counts(info, want_input, channels)
+        if prefer_native_output and not want_input and extra:
+            return [*extra, channels]
+        return [channels, *extra]
 
     def _try_one(dev, rate: int, ch: int):
         nonlocal last_error
-        blocksize = (rate * pkt_ms // 1000) if pkt_ms > 0 else 0
+        blocksize = (rate * effective_pkt_ms // 1000) if effective_pkt_ms > 0 else 0
         options = {}
         if callback is not None:
             if channels == 1 and ch > 1:
                 if want_input:
                     def _wrapped_in_cb(indata, frames, timing, status):
-                        callback(downmix_to_mono(bytes(indata), ch), frames, timing, status)
+                        callback(downmix_to_mono(indata, ch), frames, timing, status)
                     options["callback"] = _wrapped_in_cb
                 else:
+                    cached_frames = blocksize if blocksize > 0 else 0
+                    mono_buf = bytearray(cached_frames * 2) if cached_frames > 0 else bytearray()
+                    upmix_arr = (
+                        np.zeros((cached_frames, ch), dtype=np.int16)
+                        if cached_frames > 0
+                        else None
+                    )
+                    upmix_view = (
+                        memoryview(upmix_arr).cast("B")
+                        if upmix_arr is not None
+                        else None
+                    )
+
                     def _wrapped_out_cb(outdata, frames, timing, status):
-                        mono_buf = bytearray(frames * 2)
+                        nonlocal cached_frames, mono_buf, upmix_arr, upmix_view
+                        if frames != cached_frames or upmix_arr is None:
+                            cached_frames = frames
+                            mono_buf = bytearray(frames * 2)
+                            upmix_arr = np.zeros((frames, ch), dtype=np.int16)
+                            upmix_view = memoryview(upmix_arr).cast("B")
                         callback(mono_buf, frames, timing, status)
-                        outdata[:] = upmix_from_mono(mono_buf, ch)
+                        mono_view = np.frombuffer(mono_buf, dtype=np.int16, count=frames)
+                        upmix_arr[:, 0] = mono_view
+                        upmix_arr[:, 1] = mono_view
+                        outdata[:] = upmix_view
                     options["callback"] = _wrapped_out_cb
             else:
                 options["callback"] = callback
@@ -261,28 +306,53 @@ def _open_audio_stream(
                     pass
             return None
 
-    # 1a. 优先直接以目标采样率 + 请求声道数打开（不额外查询设备信息，兼容极简 mock）。
-    s = _try_one(device, target_rate, channels)
-    if s is not None:
-        return s, target_rate
-
-    # 仅在 1a 失败后查询一次当前设备信息（供多声道回退与原生采样率共用）。
-    dev_info = _query_device_info(device, want_input)
-    extra_channels = _fallback_channel_counts(dev_info, want_input, channels)
-
-    # 1b. 同设备目标采样率 + 多声道回退（如仅支持 2ch/4ch/6ch 的 WASAPI/CoreAudio 设备）。
-    for ch in extra_channels:
-        s = _try_one(device, target_rate, ch)
+    if is_macos:
+        dev_info = _query_device_info(device, want_input)
+        native = (
+            int(dev_info["default_samplerate"])
+            if dev_info and dev_info.get("default_samplerate")
+            else 0
+        )
+        if dev_info and native > 0:
+            ch_order = _channel_candidates(dev_info, prefer_native_output=True)
+            for ch in ch_order:
+                s = _try_one(device, native, ch)
+                if s is not None:
+                    return s, native
+            if target_rate != native:
+                for ch in ch_order:
+                    s = _try_one(device, target_rate, ch)
+                    if s is not None:
+                        return s, target_rate
+        else:
+            # 极简 mock 或无法查询设备信息时直接回退 target_rate。
+            for ch in _channel_candidates(dev_info, prefer_native_output=True):
+                s = _try_one(device, target_rate, ch)
+                if s is not None:
+                    return s, target_rate
+    else:
+        # 1a. 优先直接以目标采样率 + 请求声道数打开（不额外查询设备信息，兼容极简 mock）。
+        s = _try_one(device, target_rate, channels)
         if s is not None:
             return s, target_rate
 
-    # 2. 同设备原生采样率（优先保留 WASAPI/CoreAudio 低延迟通路，配合高质量 AudioResampler）。
-    native = int(dev_info["default_samplerate"]) if dev_info and dev_info.get("default_samplerate") else 0
-    if native > 0 and native != target_rate:
-        for ch in [channels, *extra_channels]:
-            s = _try_one(device, native, ch)
+        # 仅在 1a 失败后查询一次当前设备信息（供多声道回退与原生采样率共用）。
+        dev_info = _query_device_info(device, want_input)
+        extra_channels = _fallback_channel_counts(dev_info, want_input, channels)
+
+        # 1b. 同设备目标采样率 + 多声道回退（如仅支持 2ch/4ch/6ch 的 WASAPI/CoreAudio 设备）。
+        for ch in extra_channels:
+            s = _try_one(device, target_rate, ch)
             if s is not None:
-                return s, native
+                return s, target_rate
+
+        # 2. 同设备原生采样率（优先保留 WASAPI/CoreAudio 低延迟通路，配合高质量 AudioResampler）。
+        native = int(dev_info["default_samplerate"]) if dev_info and dev_info.get("default_samplerate") else 0
+        if native > 0 and native != target_rate:
+            for ch in [channels, *extra_channels]:
+                s = _try_one(device, native, ch)
+                if s is not None:
+                    return s, native
 
     # 3. Windows MME 兜底（仅当 WASAPI 目标率与原生率均无法打开时才回退）。
     if device is not None:
@@ -1106,6 +1176,8 @@ class SpeakerPlayback:
         self._hw_underflow_log_pending = 0
         self._next_hw_underflow_log = 0.0
         self._buf_underflow_count = 0
+        self._cb_silence = b""
+        self._cb_scratch = bytearray()
 
         self._opened = threading.Event()
         self._open_error: "Exception | None" = None
@@ -1163,15 +1235,16 @@ class SpeakerPlayback:
         return dac_ms + resampler_ms + extra_ms
 
     def _open_playback_stream(self, dev):
-        """Open 10ms PortAudio callback stream; fall back safely to blocking mode if unsupported."""
+        """Open PortAudio callback stream (20ms on macOS, 10ms elsewhere); fall back safely."""
+        cb_ms = callback_block_ms()
         try:
             s, actual_rate = open_output_stream(
                 dev, SAMPLE_RATE, channels=CHANNELS,
-                pkt_ms=CALLBACK_BLOCK_MS, callback=self._audio_callback,
+                pkt_ms=cb_ms, callback=self._audio_callback,
             )
             return s, actual_rate, True
         except (sd.PortAudioError, TypeError) as cb_exc:
-            if isinstance(cb_exc, sd.PortAudioError):
+            if isinstance(cb_exc, sd.PortAudioError) and sys.platform != "darwin":
                 try:
                     s, actual_rate = open_output_stream(
                         dev, SAMPLE_RATE, channels=CHANNELS,
@@ -1180,18 +1253,21 @@ class SpeakerPlayback:
                     return s, actual_rate, True
                 except (sd.PortAudioError, TypeError):
                     pass
+            fallback_pkt_ms = cb_ms if sys.platform == "darwin" else 0
             s, actual_rate = open_output_stream(
-                dev, SAMPLE_RATE, channels=CHANNELS, pkt_ms=0,
+                dev, SAMPLE_RATE, channels=CHANNELS, pkt_ms=fallback_pkt_ms,
             )
             return s, actual_rate, False
 
     def _audio_callback(self, outdata, _frames, timing, status) -> None:
-        """PortAudio real-time output callback: pulls 10ms mono PCM from _ring in <0.1ms."""
+        """PortAudio real-time output callback: pulls mono PCM from _ring with minimal allocation."""
         size = len(outdata)
         if size <= 0:
             return
         total_samples = size // 2
         rate = self._native_rate
+        if len(self._cb_silence) != size:
+            self._cb_silence = bytes(size)
 
         if timing is not None:
             cur_t = getattr(timing, "currentTime", None)
@@ -1208,6 +1284,7 @@ class SpeakerPlayback:
             media_diag.record_speaker_underflow()
 
         now = self._clock()
+        wrote_direct = False
         pcm = None
         partial = None
         do_fade_in = False
@@ -1217,7 +1294,7 @@ class SpeakerPlayback:
 
         with self._ring_cond:
             if self._closed:
-                outdata[:] = bytes(size)
+                outdata[:] = self._cb_silence
                 return
 
             if self._flush_requested:
@@ -1244,7 +1321,16 @@ class SpeakerPlayback:
                     if avail >= size:
                         start = self._ring_pos
                         end = start + size
-                        pcm = bytes(self._ring[start:end])
+                        do_fade_in = self._ring_need_fade_in
+                        self._ring_need_fade_in = False
+                        if not do_fade_in:
+                            outdata[:] = memoryview(self._ring)[start:end]
+                            wrote_direct = True
+                        else:
+                            if len(self._cb_scratch) != size:
+                                self._cb_scratch = bytearray(size)
+                            self._cb_scratch[:] = memoryview(self._ring)[start:end]
+                            pcm = self._cb_scratch
                         self._ring_pos = end
                         if self._ring_pos == len(self._ring):
                             self._ring.clear()
@@ -1252,8 +1338,6 @@ class SpeakerPlayback:
                         elif self._ring_pos >= 16384:
                             del self._ring[:self._ring_pos]
                             self._ring_pos = 0
-                        do_fade_in = self._ring_need_fade_in
-                        self._ring_need_fade_in = False
                         if self._ring_bytes_locked() < self._ring_cap_bytes:
                             self._ring_cond.notify_all()
                     elif avail > 0:
@@ -1281,12 +1365,14 @@ class SpeakerPlayback:
                         should_wake_jb = True
                         self._ring_cond.notify_all()
 
-        if pcm is not None:
-            if do_fade_in:
-                pcm = desktop_sound.apply_fade_in(pcm, self._fade_ms, rate, start_sample=0)
-            if len(pcm) >= 2:
-                self._last_cb_sample = int(np.frombuffer(pcm[-2:], dtype=np.int16)[0])
-            outdata[:] = pcm
+        if wrote_direct:
+            if size >= 2:
+                self._last_cb_sample = int.from_bytes(outdata[-2:], "little", signed=True)
+        elif pcm is not None:
+            faded = desktop_sound.apply_fade_in(pcm, self._fade_ms, rate, start_sample=0)
+            if len(faded) >= 2:
+                self._last_cb_sample = int.from_bytes(faded[-2:], "little", signed=True)
+            outdata[:] = faded
         elif partial is not None:
             if do_fade_in:
                 partial = desktop_sound.apply_fade_in(partial, self._fade_ms, rate, start_sample=0)
@@ -1299,7 +1385,7 @@ class SpeakerPlayback:
                 else 0
             )
             last_s = (
-                int(np.frombuffer(partial[-2:], dtype=np.int16)[0])
+                int.from_bytes(partial[-2:], "little", signed=True)
                 if len(partial) >= 2
                 else self._last_cb_sample
             )
@@ -1311,7 +1397,7 @@ class SpeakerPlayback:
             else:
                 out_block = partial
             if len(out_block) < size:
-                out_block = out_block + bytes(size - len(out_block))
+                out_block = out_block + self._cb_silence[:size - len(out_block)]
             self._last_cb_sample = 0
             outdata[:] = out_block
         elif fade_out_from != 0:
@@ -1319,7 +1405,7 @@ class SpeakerPlayback:
                 fade_out_from, self._fade_ms, rate, total_samples,
             )
         else:
-            outdata[:] = bytes(size)
+            outdata[:] = self._cb_silence
 
         if underflowed:
             media_diag.record_speaker_underflow()

@@ -170,7 +170,7 @@ class WebRtcAiAudioTests(unittest.TestCase):
 
     def test_timed_playback_reference_cancels_echo_and_preserves_near_end_speech(self):
         try:
-            audio = WebRtcAiAudio()
+            audio = WebRtcAiAudio(jitter_buffer_ms=0)
         except ImportError as exc:
             if sys.platform in ("win32", "darwin"):
                 raise
@@ -220,7 +220,7 @@ class WebRtcAiAudioTests(unittest.TestCase):
         frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
         rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
         with patch.dict(sys.modules, {"livekit.rtc": rtc}):
-            audio = WebRtcAiAudio()
+            audio = WebRtcAiAudio(jitter_buffer_ms=0)
         self.addCleanup(audio.close)
 
         stream = SimpleNamespace(active=True)
@@ -255,7 +255,7 @@ class WebRtcAiAudioTests(unittest.TestCase):
         frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
         rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
         with patch.dict(sys.modules, {"livekit.rtc": rtc}):
-            audio = WebRtcAiAudio()
+            audio = WebRtcAiAudio(jitter_buffer_ms=0)
         self.addCleanup(audio.close)
 
         stream = SimpleNamespace(active=True)
@@ -280,3 +280,96 @@ class WebRtcAiAudioTests(unittest.TestCase):
         # Next callback is pure silence (no stale queued tail!).
         audio.output_callback(out, audio.frame_samples, timing, status)
         self.assertEqual(bytes(out), bytes(audio.frame_bytes))
+
+    def test_default_jitter_prebuffer_absorbs_network_jitter_without_underflow(self):
+        apm = Mock()
+        frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
+        rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
+        now = [0.0]
+        with patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            audio = WebRtcAiAudio(clock=lambda: now[0])
+        self.addCleanup(audio.close)
+
+        stream = SimpleNamespace(active=True)
+        stop = threading.Event()
+        status = SimpleNamespace(input_overflow=False, output_underflow=False)
+
+        # Generate 2 seconds of 1000Hz sine @ 16kHz in 20ms (320-sample) packets with +/-25ms jitter.
+        rng = np.random.default_rng(42)
+        total = 16000 * 2
+        sig = np.rint(10000.0 * np.sin(2.0 * np.pi * 1000.0 * np.arange(total) / 16000.0)).astype(np.int16)
+        sched = []
+        t_prev = 0.0
+        for i in range(total // 320):
+            jit = float(rng.uniform(-15.0, 25.0))
+            if i % 12 == 6:
+                jit += 25.0
+            t = max(t_prev, i * 20.0 + jit)
+            sched.append((t, sig[i * 320:(i + 1) * 320].tobytes()))
+            t_prev = t
+
+        # First 40ms stays buffering (silent) until 60ms pre-buffer is reached.
+        out = bytearray(audio.frame_bytes)
+        captured = bytearray()
+        pkt_idx = 0
+        t_ms = 0.0
+        end_ms = sched[-1][0]
+        while t_ms <= end_ms:
+            now[0] = t_ms / 1000.0
+            while pkt_idx < len(sched) and sched[pkt_idx][0] <= t_ms:
+                audio.queue_playback(sched[pkt_idx][1], stream, stop)
+                pkt_idx += 1
+            timing = SimpleNamespace(currentTime=now[0], outputBufferDacTime=now[0] + 0.02)
+            audio.output_callback(out, audio.frame_samples, timing, status)
+            captured.extend(out)
+            t_ms += 10.0
+
+        self.assertEqual(audio.buf_underflows, 0)
+        self.assertEqual(audio.playback_dropped, 0)
+        samples = np.frombuffer(captured, dtype=np.int16)
+        nz = np.where(np.abs(samples) > 100)[0]
+        self.assertGreater(len(nz), 16000)
+        # First active sample starts smoothly (fade-in from 0).
+        self.assertLess(abs(int(samples[nz[0]])), 3000)
+
+    def test_20ms_callbacks_feed_two_10ms_frames_per_direction_to_aec(self):
+        apm = Mock()
+        frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
+        rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
+        with patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            audio = WebRtcAiAudio()
+        self.addCleanup(audio.close)
+        audio.playback_rate = 48000
+        audio.output_callback(bytearray(960 * 2), 960, None, None)
+        # The capture worker resamples to 16 kHz before handing PCM to AEC.
+        pcm = bytes(320 * 2)
+        self.assertEqual(audio.process_capture(pcm, 0), pcm)
+        self.assertEqual(apm.process_reverse_stream.call_count, 2)
+        self.assertEqual(apm.process_stream.call_count, 2)
+        for call in frame.call_args_list:
+            self.assertEqual(len(call.args[0]), 320)
+            self.assertEqual(call.args[1:], (16000, 1, 160))
+
+    def test_stream_latency_floor_prevents_aec3_delay_underestimation(self):
+        apm = Mock()
+        frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
+        rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
+        with patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            audio = WebRtcAiAudio()
+        self.addCleanup(audio.close)
+
+        # Simulate CoreAudio stream.latency reporting hidden buffering (mic=51ms, spk=37ms)
+        # while PortAudio callback timing only reports smaller intervals (adc_age=11ms, dac_lead=12ms).
+        audio.set_input_latency_ms(51.0)
+        audio.set_output_latency_ms(37.0)
+        pcm = bytes(audio.frame_bytes)
+        status = SimpleNamespace(input_overflow=False, output_underflow=False)
+        input_time = SimpleNamespace(currentTime=10.0, inputBufferAdcTime=9.989)
+        output_time = SimpleNamespace(currentTime=20.0, outputBufferDacTime=20.012)
+        with patch("rtc_ai_aec.time.monotonic", return_value=30.0):
+            audio.output_callback(bytearray(pcm), audio.frame_samples, output_time, status)
+            audio.input_callback(pcm, audio.frame_samples, input_time, status)
+            audio.process_capture(*audio.read_capture())
+
+        # Must use max(timing, stream.latency) = 51 + 37 = 88ms, NOT 11 + 12 = 23ms!
+        apm.set_stream_delay_ms.assert_called_once_with(88)
