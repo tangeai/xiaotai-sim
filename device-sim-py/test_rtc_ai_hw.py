@@ -94,7 +94,7 @@ class AiHardwareFailureTests(unittest.TestCase):
                 spk = mock.MagicMock()
                 if fail:
                     spk.write.side_effect = OSError('speaker disconnected')
-                self.ai._play_queue.put((packet, spec.media, spec.sample_rate, spec.flags))
+                self.ai._handle_audio(packet, spec.media, spec.sample_rate, spec.flags)
                 if not fail:
                     self.ai._play_queue.put(None)
                 with mock.patch('audio_device.open_output_stream', return_value=(spk, 16000)), \
@@ -115,7 +115,7 @@ class AiHardwareFailureTests(unittest.TestCase):
     def test_recording_failure_does_not_interrupt_playback(self):
         spk = mock.MagicMock()
         for _ in range(2):
-            self.ai._play_queue.put((bytes(160), self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0))
+            self.ai._handle_audio(bytes(160), self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0)
         self.ai._play_queue.put(None)
         with mock.patch('audio_device.open_output_stream', return_value=(spk, 16000)), \
                 mock.patch.object(self.ai.sd, 'query_devices', create=True, return_value={'name': 'test'}), \
@@ -190,7 +190,7 @@ class AiHardwareFailureTests(unittest.TestCase):
         with mock.patch.object(self.ai, 'create_webrtc_ai_audio', side_effect=initialize), \
                 mock.patch.object(self.ai.threading, 'Thread'):
             self.ai._start_media_after_callback(7, 123)
-        self.assertEqual(self.ai._play_queue.get_nowait(), frame)
+        self.assertEqual(self.ai._play_queue.get_nowait()[:4], frame)
 
     def test_partial_media_thread_start_cleans_up_started_worker(self):
         self.ai._session_state = 'CONNECTING'
@@ -259,7 +259,7 @@ class AiHardwareFailureTests(unittest.TestCase):
                     packet = encoder.encode(bytes(encoder.samples * 2))
                     spec = encoder.spec
                 spk = mock.MagicMock()
-                self.ai._play_queue.put((packet, spec.media, spec.sample_rate, spec.flags))
+                self.ai._handle_audio(packet, spec.media, spec.sample_rate, spec.flags)
                 self.ai._play_queue.put(None)
                 with mock.patch('audio_device.open_output_stream', return_value=(spk, spec.sample_rate)), \
                         mock.patch.object(self.ai.sd, 'query_devices', create=True, return_value={'name': 'test'}), \
@@ -286,19 +286,20 @@ class AiHardwareFailureTests(unittest.TestCase):
             defer.assert_called_once()
 
     def test_round_end_flushes_pending_play_queue_and_notifies_webrtc_audio(self):
+        cancelled = self.ai._playback_cancelled
         fake_webrtc = mock.Mock()
         self.ai._echo_gate = fake_webrtc
         for i in range(5):
-            self.ai._play_queue.put((bytes([i]) * 160, self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0))
+            self.ai._handle_audio(bytes([i]) * 160, self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0)
 
         self.ai._handle_ai_message(123, {"method": "round_end", "params": {}})
 
         self.assertTrue(self.ai._play_queue.empty())
-        self.assertTrue(self.ai._playback_flush_event.is_set())
+        self.assertTrue(cancelled.is_set())
         fake_webrtc.flush_playback.assert_called_once_with()
 
         # Preserves shutdown sentinel if already queued.
-        self.ai._play_queue.put((b"\x01" * 160, self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0))
+        self.ai._handle_audio(b"\x01" * 160, self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0)
         self.ai._play_queue.put(None)
         self.ai._handle_ai_message(123, {"method": "round_end", "params": {}})
         self.assertIsNone(self.ai._play_queue.get_nowait())
@@ -323,9 +324,9 @@ class AiHardwareFailureTests(unittest.TestCase):
                 written.append(np.frombuffer(data, dtype=np.int16).copy())
 
         items = [
-            (tone_20ms, self.ai.sdk.TIRTC_AUDIO_PCM, 16000, self.ai.TIRTC_AUDIOSAMPLE_16K16B1C),
+            (tone_20ms, self.ai.sdk.TIRTC_AUDIO_PCM, 16000, self.ai.TIRTC_AUDIOSAMPLE_16K16B1C, self.ai._playback_cancelled),
             _q.Empty(),
-            (tone_20ms, self.ai.sdk.TIRTC_AUDIO_PCM, 16000, self.ai.TIRTC_AUDIOSAMPLE_16K16B1C),
+            (tone_20ms, self.ai.sdk.TIRTC_AUDIO_PCM, 16000, self.ai.TIRTC_AUDIOSAMPLE_16K16B1C, self.ai._playback_cancelled),
             None,
         ]
 
@@ -385,6 +386,44 @@ class AiHardwareFailureTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         # Single direct 48k -> 8k resampler, never 48k -> 16k -> 8k!
         self.assertEqual(resampler_rates, [(48000, 8000)])
+
+    def test_round_end_cancels_backpressured_frame_but_keeps_next_round(self):
+        rtc = types.SimpleNamespace(AudioFrame=mock.Mock(), AudioProcessingModule=mock.Mock())
+        with mock.patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            audio = self.ai.WebRtcAiAudio(jitter_buffer_ms=0, queue_cap_ms=20)
+        self.addCleanup(audio.close)
+        self.ai._echo_gate = audio
+        self.ai._down_audio_format = "pcm_s16le_16khz"
+        spec = self.ai.AUDIO_FORMATS[self.ai._down_audio_format]
+
+        def send(sample):
+            data = sample.to_bytes(2, "little", signed=True) * 320
+            self.ai._handle_audio(data, spec.media, spec.sample_rate, spec.flags)
+
+        send(12000)
+        send(12000)
+
+        def interrupt(timeout):
+            if wait.call_count > 1:
+                self.ai._stream_stop.set()
+                return
+            self.ai._handle_ai_message(123, {"method": "round_end", "params": {}})
+            send(-12000)
+            self.ai._play_queue.put(None)
+
+        spk = mock.MagicMock(active=True, latency=0.02)
+        with mock.patch("audio_device.open_output_stream", return_value=(spk, 16000)), \
+                mock.patch.object(self.ai.sd, "query_devices", create=True, return_value={"name": "test"}), \
+                mock.patch.object(audio._playback_space_event, "wait") as wait, \
+                mock.patch.object(self.ai, "_media_failed") as failed:
+            wait.side_effect = interrupt
+            self.ai._speaker_play_worker(7)
+        failed.assert_not_called()
+        self.assertEqual(wait.call_count, 1)
+        out = bytearray(640)
+        audio.output_callback(out, 320, None, None)
+        self.assertEqual(int.from_bytes(out[-2:], "little", signed=True), -12000)
+        self.assertEqual(audio.playback_buffered_ms(), 0)
 
     def test_play_queue_accepts_long_tts_burst_without_dropping_packets(self):
         # 300 x 20ms = 6.0s TTS burst must fit cleanly without dropping earliest packets.

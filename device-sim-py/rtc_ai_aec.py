@@ -166,8 +166,8 @@ class WebRtcAiAudio:
 
     def flush_playback(self) -> None:
         """Clear queued AI playback audio immediately (e.g. on user barge-in / round_end)."""
-        self._jitter_buffer.flush()
         with self._playback_lock:
+            self._jitter_buffer.flush()
             had_audio = self._playback_active or self._pending_bytes_locked() > 0
             self._playback_pending.clear()
             self._playback_pos = 0
@@ -335,24 +335,28 @@ class WebRtcAiAudio:
         self._next_capture = sequence + 1
         return pcm, adc_time, overflowed or gap
 
-    def queue_playback(self, pcm, stream, stop):
+    def queue_playback(self, pcm, stream, stop, *, cancelled=None):
         if not pcm:
             return
         while not stop.is_set():
             if not stream.active:
                 raise RuntimeError("AI audio output stream stopped")
+            if cancelled is not None and cancelled.is_set():
+                return
             if self.playback_buffered_ms() < self._queue_cap_ms:
                 rate = self.playback_rate or self.sample_rate
-                if self._start_cushion_ms > 0.0:
-                    with self._playback_lock:
-                        if (
-                            not self._playback_active
-                            and self._pending_bytes_locked() == 0
-                            and self._play_not_before is None
-                        ):
-                            self._play_not_before = self._now() + (self._start_cushion_ms / 1000.0)
-                dropped = self._jitter_buffer.push(pcm, rate)
-                if dropped:
+                with self._playback_lock:
+                    # Serialize the final cancellation check and push with flush_playback.
+                    if cancelled is not None and cancelled.is_set():
+                        return
+                    if (
+                        self._start_cushion_ms > 0.0
+                        and not self._playback_active
+                        and self._pending_bytes_locked() == 0
+                        and self._play_not_before is None
+                    ):
+                        self._play_not_before = self._now() + (self._start_cushion_ms / 1000.0)
+                    dropped = self._jitter_buffer.push(pcm, rate)
                     self._playback_dropped += dropped
                 if self.playback_buffered_ms() >= self._queue_cap_ms:
                     self._playback_space_event.clear()

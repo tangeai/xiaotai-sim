@@ -83,8 +83,10 @@ AI_CONNECT_TIMEOUT_SEC = 10.0
 AI_START_RESPONSE_TIMEOUT_SEC = 10.0
 
 # 下行播放队列：on_audio 回调只复制帧，播放线程负责日志、解码和声卡 I/O
-_play_queue: "queue.Queue[tuple[bytes, int, int, int] | None]" = queue.Queue(maxsize=AI_PLAY_QUEUE_MAX_PACKETS)
-_playback_flush_event = threading.Event()
+_play_queue: "queue.Queue[tuple[bytes, int, int, int, threading.Event] | None]" = queue.Queue(maxsize=AI_PLAY_QUEUE_MAX_PACKETS)
+# A packet keeps its cancellation token even while decoding or waiting for space.
+_playback_round_lock = threading.Lock()
+_playback_cancelled = threading.Event()
 
 # 音频设备（由 _select_audio_devices 在 AI 业务激活时自动选定）
 _mic_device: "int | None" = None
@@ -568,41 +570,46 @@ def _handle_ai_message(hconn_val: int, msg: dict) -> None:
 
 def _flush_ai_playback() -> None:
     """Drain queued AI downlink audio immediately on user barge-in / round_end."""
-    saw_sentinel = False
-    while True:
-        try:
-            item = _play_queue.get_nowait()
-        except queue.Empty:
-            break
-        if item is None:
-            saw_sentinel = True
-            break
-    if saw_sentinel:
-        try:
-            _play_queue.put_nowait(None)
-        except queue.Full:
-            pass
-    _playback_flush_event.set()
-    echo = _echo_gate
-    if echo is not None and hasattr(echo, "flush_playback"):
-        echo.flush_playback()
+    global _playback_cancelled
+    with _playback_round_lock:
+        saw_sentinel = False
+        while True:
+            try:
+                item = _play_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                saw_sentinel = True
+                break
+        if saw_sentinel:
+            try:
+                _play_queue.put_nowait(None)
+            except queue.Full:
+                pass
+        _playback_cancelled.set()
+        _playback_cancelled = threading.Event()
+        echo = _echo_gate
+        if echo is not None and hasattr(echo, "flush_playback"):
+            echo.flush_playback()
 
 
 def _handle_audio(
     data: bytes, media: int, sample_rate: int, flags: int
 ) -> None:
-    try:
-        _play_queue.put_nowait((data, media, sample_rate, flags))
-    except queue.Full:
-        # 队列满时丢最旧的帧再入队，防止累积延迟
+    with _playback_round_lock:
+        packet = (data, media, sample_rate, flags, _playback_cancelled)
         try:
-            _play_queue.get_nowait()
-        except queue.Empty:
-            pass
-        try:
-            _play_queue.put_nowait((data, media, sample_rate, flags))
+            _play_queue.put_nowait(packet)
         except queue.Full:
-            pass
+            # 队列满时丢最旧的帧再入队，防止累积延迟
+            try:
+                _play_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                _play_queue.put_nowait(packet)
+            except queue.Full:
+                pass
 
 
 def _handle_disconnect(hconn_val: int) -> None:
@@ -816,10 +823,11 @@ def _speaker_play_worker(generation: int) -> None:
         need_fade_in = False
         fade_ms = 4.0
 
+        cancelled = _playback_cancelled
         with spk:
             while not _stream_stop.is_set():
-                if _playback_flush_event.is_set():
-                    _playback_flush_event.clear()
+                if cancelled.is_set():
+                    cancelled = _playback_cancelled
                     if playback_resampler is not None:
                         playback_resampler.reset()
                     if webrtc_audio is None and last_sample != 0:
@@ -845,7 +853,16 @@ def _speaker_play_worker(generation: int) -> None:
                     continue
                 if item is None:
                     break
-                data, media, source_rate, flags = item
+                data, media, source_rate, flags, packet_cancelled = item
+                if packet_cancelled.is_set():
+                    continue
+                if packet_cancelled is not cancelled:
+                    # round_end arrived during the blocking queue read.
+                    cancelled = packet_cancelled
+                    if playback_resampler is not None:
+                        playback_resampler.reset()
+                    need_fade_in = True
+                    last_sample = 0
                 _audio_recv_count += 1
                 count = _audio_recv_count
                 if _round_first_frame and _round_end_ts is not None:
@@ -914,9 +931,9 @@ def _speaker_play_worker(generation: int) -> None:
                     playback_resample_rates = None
                     pcm = scaled_src
 
-                if pcm:
+                if pcm and not cancelled.is_set():
                     if webrtc_audio is not None:
-                        webrtc_audio.queue_playback(pcm, spk, _stream_stop)
+                        webrtc_audio.queue_playback(pcm, spk, _stream_stop, cancelled=cancelled)
                     else:
                         if len(pcm) >= 2:
                             last_sample = int(np.frombuffer(pcm[-2:], dtype=np.int16)[0])
@@ -1011,7 +1028,6 @@ def start_session(peer_id: str, token: str, audio_file: str = "", device_id: str
                 _play_queue.get_nowait()
             except queue.Empty:
                 break
-        _playback_flush_event.clear()
         _session_state = "CONNECTING"
         _device_id = device_id
 

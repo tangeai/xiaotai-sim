@@ -332,6 +332,24 @@ class WebRtcAiAudioTests(unittest.TestCase):
         # First active sample starts smoothly (fade-in from 0).
         self.assertLess(abs(int(samples[nz[0]])), 3000)
 
+    def test_20ms_callbacks_feed_two_10ms_frames_per_direction_to_aec(self):
+        apm = Mock()
+        frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
+        rtc = SimpleNamespace(AudioFrame=frame, AudioProcessingModule=Mock(return_value=apm))
+        with patch.dict(sys.modules, {"livekit.rtc": rtc}):
+            audio = WebRtcAiAudio()
+        self.addCleanup(audio.close)
+        audio.playback_rate = 48000
+        audio.output_callback(bytearray(960 * 2), 960, None, None)
+        # The capture worker resamples to 16 kHz before handing PCM to AEC.
+        pcm = bytes(320 * 2)
+        self.assertEqual(audio.process_capture(pcm, 0), pcm)
+        self.assertEqual(apm.process_reverse_stream.call_count, 2)
+        self.assertEqual(apm.process_stream.call_count, 2)
+        for call in frame.call_args_list:
+            self.assertEqual(len(call.args[0]), 320)
+            self.assertEqual(call.args[1:], (16000, 1, 160))
+
     def test_stream_latency_floor_prevents_aec3_delay_underestimation(self):
         apm = Mock()
         frame = Mock(side_effect=lambda pcm, *_args: SimpleNamespace(data=memoryview(pcm)))
