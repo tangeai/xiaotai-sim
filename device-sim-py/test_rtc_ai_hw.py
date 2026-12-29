@@ -385,3 +385,58 @@ class AiHardwareFailureTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         # Single direct 48k -> 8k resampler, never 48k -> 16k -> 8k!
         self.assertEqual(resampler_rates, [(48000, 8000)])
+
+    def test_play_queue_accepts_long_tts_burst_without_dropping_packets(self):
+        # 300 x 20ms = 6.0s TTS burst must fit cleanly without dropping earliest packets.
+        for idx in range(300):
+            self.ai._handle_audio(bytes([idx % 251]) * 40, self.ai.sdk.TIRTC_AUDIO_ALAW, 8000, 0)
+        self.assertEqual(self.ai._play_queue.qsize(), 300)
+        first = self.ai._play_queue.get_nowait()
+        self.assertEqual(first[0][0], 0)
+
+    def test_webrtc_workers_use_platform_callback_block_ms_and_propagate_stream_latency(self):
+        import audio_device
+
+        apm = mock.Mock()
+        frame = mock.Mock(side_effect=lambda pcm, *_args: types.SimpleNamespace(data=memoryview(pcm)))
+        fake_rtc = types.SimpleNamespace(
+            AudioFrame=frame,
+            AudioProcessingModule=mock.Mock(return_value=apm),
+        )
+        with mock.patch.dict(sys.modules, {"livekit.rtc": fake_rtc}):
+            webrtc = self.ai.WebRtcAiAudio()
+        self.addCleanup(webrtc.close)
+        self.ai._echo_gate = webrtc
+        self.ai._stream_stop.clear()
+
+        mic = mock.MagicMock()
+        mic.latency = 0.051
+        mic.active = True
+        mic.__enter__.return_value = mic
+
+        spk = mock.MagicMock()
+        spk.latency = 0.037
+        spk.active = True
+        spk.__enter__.return_value = spk
+
+        def stop_on_wait(_timeout=0.005):
+            self.ai._stream_stop.set()
+            return False
+
+        self.ai._play_queue.put(None)
+        with mock.patch.object(audio_device.sys, "platform", "darwin"), \
+                mock.patch("audio_device.open_input_stream", return_value=(mic, 48000)) as open_in, \
+                mock.patch("audio_device.open_output_stream", return_value=(spk, 48000)) as open_out, \
+                mock.patch.object(webrtc, "wait_capture", side_effect=stop_on_wait), \
+                mock.patch.object(self.ai.sd, "query_devices", create=True, return_value={"name": "MacBook Pro"}), \
+                mock.patch.object(self.ai, "_media_failed") as failed:
+            self.ai._mic_stream_worker(123, 7)
+            self.ai._stream_stop.clear()
+            self.ai._speaker_play_worker(7)
+
+        failed.assert_not_called()
+        self.assertEqual(open_in.call_args.args[3], 20)
+        self.assertEqual(open_out.call_args.args[3], 20)
+        self.assertEqual(webrtc.playback_rate, 48000)
+        self.assertAlmostEqual(webrtc.input_latency_ms, 51.0, places=1)
+        self.assertAlmostEqual(webrtc.output_latency_ms, 37.0, places=1)

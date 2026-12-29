@@ -76,13 +76,14 @@ DTYPE             = "int16"
 AUDIO_PKT_MS      = 20
 AUDIO_PKT_SIZE    = SAMPLE_RATE * 2 * CHANNELS * AUDIO_PKT_MS // 1000   # 640 字节
 AI_PLAYBACK_PKT_MS = 40
+AI_PLAY_QUEUE_MAX_PACKETS = 1000  # ~20s @ 20ms/pkt，避免长 TTS 突发静默丢包
 AI_CMD            = 0x2100
 AI_AUDIO_STREAM_ID = 1
 AI_CONNECT_TIMEOUT_SEC = 10.0
 AI_START_RESPONSE_TIMEOUT_SEC = 10.0
 
 # 下行播放队列：on_audio 回调只复制帧，播放线程负责日志、解码和声卡 I/O
-_play_queue: "queue.Queue[tuple[bytes, int, int, int] | None]" = queue.Queue(maxsize=100)
+_play_queue: "queue.Queue[tuple[bytes, int, int, int] | None]" = queue.Queue(maxsize=AI_PLAY_QUEUE_MAX_PACKETS)
 _playback_flush_event = threading.Event()
 
 # 音频设备（由 _select_audio_devices 在 AI 业务激活时自动选定）
@@ -669,10 +670,13 @@ def _mic_stream_worker(hconn_val: int, generation: int) -> None:
         if webrtc_audio is None:
             mic, actual = open_input_stream(device, SAMPLE_RATE, CHANNELS, AUDIO_PKT_MS)
         else:
+            cb_pkt_ms = getattr(_audio_device, "callback_block_ms", lambda: webrtc_audio.frame_ms)()
             mic, actual = open_input_stream(
-                device, SAMPLE_RATE, CHANNELS, webrtc_audio.frame_ms,
+                device, SAMPLE_RATE, CHANNELS, cb_pkt_ms,
                 callback=webrtc_audio.input_callback,
             )
+            if hasattr(webrtc_audio, "set_input_latency_ms"):
+                webrtc_audio.set_input_latency_ms(_stream_latency_ms(mic))
         wire = AUDIO_FORMATS[_up_audio_format]
         direct_wire = echo is None
         capture_target_rate = wire.sample_rate if direct_wire else SAMPLE_RATE
@@ -719,7 +723,12 @@ def _mic_stream_worker(hconn_val: int, generation: int) -> None:
                 if capture_resampler is not None:
                     raw = capture_resampler.process(raw)
                 if webrtc_audio is not None:
-                    raw = webrtc_audio.process_capture(raw, adc_time, overflowed)
+                    resampler_delay = (
+                        float(getattr(capture_resampler, "latency_ms", 0.0) or 0.0) / 1000.0
+                        if capture_resampler is not None
+                        else 0.0
+                    )
+                    raw = webrtc_audio.process_capture(raw, adc_time - resampler_delay, overflowed)
 
                 pending_pcm.extend(raw)
                 while len(pending_pcm) >= pkt_pcm_bytes and not _stream_stop.is_set():
@@ -788,11 +797,14 @@ def _speaker_play_worker(generation: int) -> None:
         if webrtc_audio is None:
             spk, actual = open_output_stream(device, SAMPLE_RATE, CHANNELS, AI_PLAYBACK_PKT_MS)
         else:
+            cb_pkt_ms = getattr(_audio_device, "callback_block_ms", lambda: webrtc_audio.frame_ms)()
             spk, actual = open_output_stream(
-                device, SAMPLE_RATE, CHANNELS, webrtc_audio.frame_ms,
+                device, SAMPLE_RATE, CHANNELS, cb_pkt_ms,
                 callback=webrtc_audio.output_callback,
             )
             webrtc_audio.playback_rate = actual
+            if hasattr(webrtc_audio, "set_output_latency_ms"):
+                webrtc_audio.set_output_latency_ms(_stream_latency_ms(spk))
         rate_note = f"{actual}Hz" if actual == SAMPLE_RATE else f"{SAMPLE_RATE}Hz → AudioResampler → {actual}Hz"
         _info(f"扬声器播放线程启动  设备=[{device}] {sd.query_devices(device)['name']}  {rate_note}")
 
