@@ -49,7 +49,8 @@ VALID_ACTIONS: frozenset[str] = frozenset({
 
 MAX_RAW_LOG_CHARS = 200
 MAX_RAW_JSON_LOG_CHARS = 2048
-_RECEIPT_CLOSED_CODES = (-40002, -1)  # TIRTC_E_INVALID_HANDLE, TIRTC_E_CONN_CLOSED
+_TIRTC_E_INVALID_HANDLE = -40002
+_COMMAND_WORD_BYTES = 4  # uint32_t cmdw
 
 
 @dataclass(frozen=True)
@@ -440,10 +441,15 @@ class HardwareControlManager:
             return
 
         details += f" rc={rc} raw_json={raw_json}"
-        if rc == len(payload):
-            self._info(f"[hw-control] 回执发送成功 {details}")
-        elif rc in _RECEIPT_CLOSED_CODES:
-            self._debug(f"[hw-control] 回执跳过（连接已关闭） {details}")
+        # TiRTC 2.6.3 on macOS counts cmdw too. Neither count confirms peer delivery.
+        if rc in (len(payload), len(payload) + _COMMAND_WORD_BYTES):
+            self._info(f"[hw-control] SDK 已接受回执 {details}")
+        elif rc == _TIRTC_E_INVALID_HANDLE:
+            self._debug(f"[hw-control] 回执跳过（连接句柄无效） {details}")
+        elif 0 < rc < len(payload):
+            self._warn(f"[hw-control] 回执短写 {details}")
+        elif rc > 0:
+            self._warn(f"[hw-control] 回执返回长度异常 {details}")
         else:
             self._warn(f"[hw-control] 回执发送失败 {details}")
 

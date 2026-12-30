@@ -279,7 +279,7 @@ class HardwareControlUnitTests(unittest.TestCase):
             else:
                 payload = result.receipt.to_json_bytes()
                 sent = self.infos[before + 1]
-                self.assertIn("回执发送成功 conn_id=0x101 command_id=0x00018005", sent)
+                self.assertIn("SDK 已接受回执 conn_id=0x101 command_id=0x00018005", sent)
                 self.assertIn(f"rc={len(payload)} raw_json={payload.decode('utf-8')}", sent)
             for token in tokens:
                 self.assertIn(token, line)
@@ -606,9 +606,39 @@ class HardwareControlUnitTests(unittest.TestCase):
         self.assertEqual(self.receipts[0][1]["control"], "k1")
         self.assertIs(self.receipts[0][1]["ok"], False)
         self.assertEqual(self.receipts[0][1]["code"], 400)
-        self.assertIn("回执发送成功 conn_id=0x303 command_id=0x00018005", self.infos[-1])
+        self.assertIn("SDK 已接受回执 conn_id=0x303 command_id=0x00018005", self.infos[-1])
         self.assertIn('"code":400', self.infos[-1])
         self.assertIs(self.receipts[0][1]["active"], False)
+
+    def test_utf8_error_receipt_sdk_byte_counts(self) -> None:
+        for extra in (0, 4, 1, 5):
+            with self.subTest(extra=extra):
+                send = mock.Mock(side_effect=lambda conn, raw: len(raw) + extra)
+                mgr = HardwareControlManager(
+                    send_receipt=send,
+                    log_info=self.infos.append,
+                    log_warn=self.warns.append,
+                    timer_factory=self.scheduler.factory,
+                )
+                self.infos.clear()
+                self.warns.clear()
+                try:
+                    result = mgr.handle_command(0x404, _cmd_bytes(req_id="测试", action="spin"))
+                finally:
+                    mgr.close()
+                self.assertFalse(result.receipt.ok)
+                raw = result.receipt.to_json_bytes()
+                self.assertGreater(len(raw), len(raw.decode("utf-8")))
+                send.assert_called_once_with(0x404, raw)
+                logs = [line for line in self.infos + self.warns if "command_id=0x00018005" in line]
+                self.assertEqual(len(logs), 1)
+                self.assertIn(f"bytes={len(raw)} rc={len(raw) + extra} ", logs[0])
+                if extra in (0, 4):
+                    self.assertIn("SDK 已接受回执", logs[0])
+                    self.assertIn(logs[0], self.infos)
+                else:
+                    self.assertIn("回执返回长度异常", logs[0])
+                    self.assertIn(logs[0], self.warns)
 
     def test_receipt_send_failure_is_logged_and_never_raises(self) -> None:
         warns: list[str] = []
@@ -641,15 +671,16 @@ class HardwareControlUnitTests(unittest.TestCase):
 
         self.assertEqual(len(infos), 6)
         self.assertTrue(all("command_id=0x00018004" in line for line in infos))
-        self.assertEqual(len(warns), 4)
-        self.assertEqual(len(debugs), 2)
+        self.assertEqual(len(warns), 5)
+        self.assertEqual(len(debugs), 1)
         for line in warns + debugs:
             self.assertIn("conn_id=0x404 command_id=0x00018005", line)
             self.assertIn("control=center req_id=r-", line)
             self.assertIn("raw_json=", line)
         self.assertIn("rc=0 ", warns[2])
         self.assertIn("rc=1 ", warns[3])
-        self.assertIn("rc=-1 ", debugs[1])
+        self.assertIn("回执短写", warns[3])
+        self.assertIn("rc=-1 ", warns[4])
         self.assertIn("rc=-40006", warns[0])
         self.assertIn(r"error=boom\nretry raw_json=", warns[1])
         self.assertNotIn("\n", warns[1])
@@ -744,9 +775,9 @@ class HardwareControlStreamIntegrationTests(unittest.TestCase):
         warn_logs: list[str] = []
 
         def fake_send_cmd(hconn, cmdw, data, length):
-            raw = ctypes.string_at(data, length) if isinstance(data, ctypes.c_void_p) else bytes(data[:length])
-            sent_commands.append((hconn.value, int(cmdw), raw))
-            return length
+            self.assertEqual(length, len(data))
+            sent_commands.append((hconn.value, int(cmdw), bytes(data)))
+            return length + 4
 
         rtc_stream._hardware_control = HardwareControlManager(
             send_receipt=rtc_stream._send_hardware_control_receipt,
@@ -816,8 +847,8 @@ class HardwareControlStreamIntegrationTests(unittest.TestCase):
         receipt_logs = [line for line in info_logs if "command_id=0x00018005" in line]
         self.assertEqual(len(receipt_logs), len(sent_commands))
         for (conn_val, cmdw, raw), line in zip(sent_commands, receipt_logs):
-            self.assertIn(f"回执发送成功 conn_id={conn_val:#x} command_id=0x{cmdw:08X}", line)
-            self.assertTrue(line.endswith(f"bytes={len(raw)} rc={len(raw)} raw_json={raw.decode('utf-8')}"))
+            self.assertIn(f"SDK 已接受回执 conn_id={conn_val:#x} command_id=0x{cmdw:08X}", line)
+            self.assertTrue(line.endswith(f"bytes={len(raw)} rc={len(raw) + 4} raw_json={raw.decode('utf-8')}"))
             self.assertEqual(conn_val, 0x505)
             self.assertEqual(cmdw, HARDWARE_CONTROL_RECEIPT_CMD)
             parsed = json.loads(raw.decode("utf-8"))
@@ -902,7 +933,7 @@ class HardwareControlStreamIntegrationTests(unittest.TestCase):
             self.assertIn(f"command_id=0x{cmd:08X}", line)
         plain, sent = [ansi.sub("", line) for line in captured]
         self.assertIn("command_id=0x00018004", plain)
-        self.assertIn("回执发送成功 conn_id=0x808 command_id=0x00018005", sent)
+        self.assertIn("SDK 已接受回执 conn_id=0x808 command_id=0x00018005", sent)
         self.assertIn("control=k2 req_id=ui-1", sent)
         expected_raw = _cmd_bytes(req_id="ui-1", control="k2", action="click", field="lamp", value="toggle", seq=1).decode("utf-8")
         for token in ("[rtc_stream]", "[hw-control]", "conn_id=0x808", "control=k2", "action=click", "field=lamp", "value=toggle", f"raw_json={expected_raw}"):
